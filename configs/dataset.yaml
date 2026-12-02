@@ -1,0 +1,19 @@
+# 公开的数据来源模板；从项目根目录复制为 configs/datasets.yaml 后编辑。
+# raw_data_dir 直接包含 transcriptions.csv 与 wavs/，不根据目录名猜测语言或身份。
+# 录音、标签及实际歌手配置均由使用者自行准备，不随源码仓库发布。
+datasets:
+  - name: example_zh
+    raw_data_dir: data/raw/YourSinger
+    speaker: YourSinger
+    language: zh
+    # 默认以单份录音为分组，不能把它当作完整歌曲隔离的证明。
+    # 同曲切片、成对唱法请用真实歌曲列或显式规则统一 group 后再划分。
+    group:
+      mode: recording
+      namespace: example_zh
+
+# 日语、英语各自添加 language: ja / en 的显式条目。
+# 多歌手可以使用 speaker: {mode: column, column: speaker}，并填写唯一的 name。
+# 若 CSV 已有真实 song 列，可将 group 改为：
+# group: {mode: column, column: song, namespace: example_zh, verified_song_identity: false}
+# verified_song_identity 只有在实际核对歌曲身份后才能置为 true。

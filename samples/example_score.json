@@ -1,0 +1,18 @@
+{
+  "schema_version": 2,
+  "title": "日语 ka-a 语音与延音示例；需完成训练并选择真实歌手",
+  "speaker": "YourSinger",
+  "language": "ja",
+  "controls": {
+    "breathiness": 0.25,
+    "vibrato_rate_hz": 5.5,
+    "vibrato_extent_cents": [[0.0, 0.0], [0.5, 0.0], [1.0, 25.0], [2.0, 30.0]],
+    "onset": "balanced"
+  },
+  "notes": [
+    {"midi": null, "duration": 0.2},
+    {"midi": 60, "duration": 0.9, "phonemes": ["k", "a"], "phone_durations": [0.1, 0.8]},
+    {"midi": 62, "duration": 0.9, "tie": true},
+    {"midi": null, "duration": 0.3}
+  ]
+}

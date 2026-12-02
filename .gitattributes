@@ -1,0 +1,9 @@
+# 文本统一 UTF-8 编写；Git 只规范换行，不对二进制安装库做文本转换。
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.ps1 text eol=lf
+*.whl binary

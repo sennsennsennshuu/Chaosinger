@@ -1,0 +1,61 @@
+# 与基础二值化数据共用同一音素、歌手和原音高标注；检查点独立保存。
+base_config:
+  - configs/base.yaml
+task: acoustic
+output_dir: checkpoints/test_v2_acoustic
+model:
+  # 0%为本模型完整训练歌手表的等权平均身份；100%保持目标原始身份。
+  speaker_base_revision: 2
+  # PC-NSF 为主发声器；声门只在同一内部相位和激励上作有界补充。
+  source_filter_revision: 2
+  # 同一目标歌手直接进入声学/Reflow，并在六层发声器归一化后有界调制。
+  # 新训使用版本2；严格续训仍读取断点内嵌版本，不能靠更改YAML升级旧结构。
+  acoustic_identity_revision: 2
+loss:
+  # v5 过渡期连续混合声学条件；旧 v4 实验恢复时沿用各自冻结配置。
+  objective_version: 5
+  # 波形只训练补充声门参数头；Mel／ACO 仍由 Mel 和 Flow 目标学习。
+  waveform_gradient_mode: source_only
+  # 沿用已用于正式60k权重的高频纹理保护，分开约束粗谱与Reflow。
+  # 新训先让基础Mel/Flow建立，再平滑加入；微调日程由独立配置明确重置。
+  singing_texture: 0.15
+  flow_singing_texture: 0.15
+  singing_texture_frequency_hz: 5000
+  singing_texture_start_step: 3000
+  singing_texture_warmup_steps: 6000
+  flow_velocity_terminal: 0.2
+  flow_velocity_terminal_revision: 2
+  flow_velocity_terminal_start_step: 3000
+  flow_velocity_terminal_warmup_steps: 6000
+  # 正式Flow纹理直接监督真实八步输出，每步抽取1条完整乐句；替换原位置，
+  # 不再叠加同权重目标。起量只沿用上面的3000/6000纹理预热，避免重复渐入。
+  # 60000/64是旧父短对照的接续日程，不能带入从零训练。
+  flow_singing_endpoint_samples: 1
+  flow_singing_endpoint_start_step: 0
+  flow_singing_endpoint_warmup_steps: 0
+# 通过 hparams 显式绑定已验收的 Variance，优先使用固定的 .pt 文件。
+# 初期用原录音 F0 和清浊。纯录音条件诊断须显式将 teacher_min_ratio 设为 1。
+training:
+  # 不新增学习型中立参数；Mel/Flow/source_only仍使用原身份，不采样平均身份。
+  speaker_base_probability: 0.0
+  speaker_interpolation_probability: 0.0
+  # 用户指定默认采用已核CPU数值/梯度的执行优化；GPU整步速度与峰值显存待实测。
+  flow_singing_endpoint_execution: direct_trimmed
+  # 新训直接沿用已实测的CUDA FP32完整验证；与媒体共用GPU评估锁和4GiB上限。
+  # CPU环境可显式覆盖为cpu；严格续训仍用断点内嵌配置及现有队列执行策略。
+  validation_device: cuda:0
+  validation_cpu_threads: 12
+  # scripts.prepare_training_cache 将冻结条件和波形写入共享 features.data。
+  acoustic_condition_mode: embedded
+  variance_checkpoint: null
+  teacher_hold_steps: 2000
+  teacher_decay_steps: 8000
+  teacher_min_ratio: 0.2
+  # 将已采用的单卡K=1声门辅助抽样纳入新训配置；主Mel/Flow每步仍使用全批。
+  # 旧checkpoint缺省为0且恢复其已保存策略，不会因更新YAML静默改训练目标。
+  waveform_samples: 1
+  # p=.25语言去相关已由用户长试听淘汰：几乎无区别且极其轻微音色退化。
+  # 用户明确不考虑，本轮正式从零重训默认保持0；候选配置及音频仅留作历史证据。
+  acoustic_identity_language_augmentation: 0.0
+  acoustic_identity_state_dropout: 0.0
+  acoustic_identity_timing_augmentation: 0.0

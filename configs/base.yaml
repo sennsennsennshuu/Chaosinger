@@ -1,0 +1,171 @@
+# 唯一的共同数据、模型与训练默认配置；直接使用时对应历史统一模型。
+# acoustic.yaml 与 variance.yaml 仅继承本文件；所有路径均相对项目根。
+schema_version: 2
+
+# datasets 列表只指定数据来源；两种独立模型共享相同二值化工件。
+dataset_config: configs/datasets.yaml
+# 预处理、训练过程和最终声库各有独立目录；声库由 scripts.export 写入 artifacts/test_v2。
+binary_data_dir: data/test_v2
+output_dir: checkpoints/test_v2
+
+# 与现有 PC-NSF-HiFiGAN 权重一致的音频规格。这里只配置路径，不加载权重。
+audio_sample_rate: 44100
+audio_num_mel_bins: 128
+hop_size: 512
+fft_size: 2048
+win_size: 2048
+fmin: 40
+fmax: 16000
+vocoder_ckpt: checkpoints/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.ckpt
+pe_ckpt: checkpoints/rmvpe/model.pt
+
+# 附加声乐观测只需配置两份 ONNX；配套元信息沿用程序默认路径。
+analysis:
+  analyzer_model: checkpoints/analyzer/analyzer.onnx
+  pitch_model: checkpoints/analyzer/pitch.onnx
+
+# 同一网络的内部组成；模型默认值完整保留在本文件，隐藏大小保持原始 256。
+hidden_size: 256
+num_heads: 4
+encoder_layers: 4
+state_layers: 3
+phonator_layers: 6
+flow_layers: 4
+# 默认避免整层反向重算；完整多头注意力与整句上下文保持。
+gradient_checkpointing: false
+
+# 不常改动的模型参数仍显式列出，合并默认层不依赖隐式回退。
+model:
+  ffn_multiplier: 3
+  kernel_size: 15
+  dropout: 0.1
+  state_stride: 4
+  pitch_limit_cents: 1200
+  mel_mean: -5
+  mel_std: 3
+  flow_steps: 8
+  # 存量模型不增加身份结构；ACO 新训由 acoustic.yaml 显式启用。
+  acoustic_identity_revision: 0
+
+# 公共目标默认值；两种独立任务在各自配置中覆盖需要变动的项目。
+loss:
+  objective_version: 3
+  posterior_mel: 1
+  prior_mel: 1
+  pitch: 0.2
+  voicing: 0.1
+  duration: 0.05
+  kl: 0.001
+  kl_free_nats: 0.02
+  kl_warmup_steps: 6000
+  state_smoothness: 0.001
+  flow: 0.5
+  flow_start_step: 3000
+  flow_warmup_steps: 6000
+  # 只缩放速度目标返回隐藏表示及发声状态的主干梯度。
+  flow_backbone_grad: 1.0
+
+# 默认使用项目自定义 Muon＋AdamW，独立任务各自有优化器与学习率调度。
+seed: 20261121
+device: cuda
+precision: bf16
+max_updates: 100000
+optimizer_args:
+  optimizer_cls: modules.optimizer.muon.Muon_AdamW
+  lr: 0.0002
+  weight_decay: 0.01
+  muon_args:
+    weight_decay: 0.1
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+  adamw_args:
+    weight_decay: 0.0
+# 如需纯旧版 AdamW，显式改 optimizer_cls 为 torch.optim.AdamW，并将
+# adamw_args.weight_decay 设为 0.01；已有 Muon 断点不能冒充 AdamW 严格续训。
+min_learning_rate: 0.0
+warmup_steps: 2000
+# 20k前沿固定100k参考余弦缓降，之后每5000步乘0.8，长期趋近0。
+# 两个时间尺度均固定，与最终max_updates无关。
+lr_scheduler: warmup_step
+lr_decay_steps: 5000
+lr_decay_gamma: 0.8
+lr_slow_start_steps: 20000
+lr_slow_start_reference_steps: 100000
+grad_clip: 1.0
+accumulate_grad_batches: 1
+max_batch_frames: 50000
+max_batch_size: 48
+# 上述为每 rank 的原完整微批上限；多卡每个全局微步最多合并 world_size 个微批。
+# 不自动增减逻辑批量、梯度累积、音频规格或完整乐句注意力。
+ds_workers: 0
+val_check_interval: 2000
+save_every: 1000
+log_every: 25
+num_ckpt_keep: 5
+# ACO/VAR 共用：10k 的正整数倍永久保留，另保留最近 5 次完整提交（含 latest）。
+# 两者取并集，永久点与最近 5 次重叠时只保留同一文件；interval=0 关闭永久点。
+permanent_ckpt_start: 10000
+permanent_ckpt_interval: 10000
+ema_decay: 0.999
+
+# 同一实验的 Scalars、Images、Audio 共用一个 TensorBoard run；续训接续该 run。
+# 媒体按真实优化器更新数每 4000 步发布；val_with_vocoder=false 仅关闭试听生成。
+# 通用TensorBoard启动器按preview/sample编号折叠图像，音频每组aux/diff/gt。
+# 异步valid按step排序显示，原事件与数值不变；三联齐全后隐藏早期独立GT。
+tensorboard: true
+tensorboard_media_interval: 4000
+num_valid_plots: 5
+val_with_vocoder: true
+training:
+  # 真实八步终点：保留完整有效上下文，默认省去无效尾填充和局部反向重算。
+  # 如需回退原完整填充/重算路径，显式设为checkpointed。
+  flow_singing_endpoint_execution: direct_trimmed
+  # 快照入队后继续优化；CPU为通用缺省，ACO配置显式启用已验收CUDA路径。
+  async_validation: true
+  validation_device: cpu
+  validation_cpu_threads: 4
+  waveform_batch_size: 8
+  waveform_batch_frames: 8192
+
+# 微调只初始化网络权重，优化器/调度/RNG/步数重新开始；不等于严格断点恢复。
+# 需使用项目内相对 checkpoint 路径；--reset 与 finetune_enabled=true 互斥。
+finetune_enabled: false
+finetune_ckpt_path: null
+finetune_ignored_params: []
+finetune_strict_shapes: true
+finetune_use_ema: false
+# 冻结规则支持完整前缀和 glob；未命中或全部冻结会报错，不静默忽略。
+freezing_enabled: false
+frozen_params: []
+
+# 按实际 CPU、RAM、GPU 余量及取批等待自动调节执行资源；不是盲目占满设备。
+# workers 在 min/max 内变化，读取器变更在旧队列/stream 回收后的安全边界提交。
+# 关闭 adaptive_resources 后使用 ds_workers；cpu_threads=0 按可用 CPU 自动选起点。
+adaptive_resources: true
+resource_interval: 50
+min_workers: 0
+max_workers: 8
+prefetch_factor: 2
+pin_memory: true
+cpu_threads: 0
+# 内存比例用于压力/队列预算，不预分配 80% RAM；保留至少指定 MiB 的显存余量。
+resource_memory_fraction: 0.8
+gpu_memory_reserve_mb: 1024
+gpu_prefetch: true
+
+# auto 仅在启动时按可见 GPU 决定进程数；运行中不改变拓扑。
+# auto 后端：可用的 Linux CUDA NCCL，否则 Gloo；显式指定不可用后端则报错。
+pl_trainer_devices: auto
+distributed_backend: auto
+
+data:
+  max_phrase_seconds: 12.0
+  min_phrase_seconds: 0.25
+  validation_fraction: 0.05
+  channel_policy: reject
+  alignment_tolerance_seconds: 0.05
+  missing_score: reject
+  pitch_device: cpu
+  # 保留原 F0/清浊观察；冲突帧退出监督与验收，也可用 reject 要求先修正对齐。
+  rest_voicing_policy: mask
