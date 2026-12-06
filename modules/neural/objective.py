@@ -61,12 +61,14 @@ class NativeObjective(nn.Module):
                     (mean_q - mean_p).square() * torch.exp(-2 * log_p) - 1)
         # free nats 按维度施加，避免早期把所有音频反演信息立即压掉。
         raw['kl_continuous'] = masked_mean((gaussian - config.kl_free_nats).clamp_min(0), valid)
-        # 类别概率是内部混合状态；KL 只比较两路分布，不构造类别真值。
-        category_kl = mean_q.sum() * 0
-        for name in CATEGORIES:
-            qlog = q[f'{name}_logits'].float().log_softmax(-1)
-            plog = p[f'{name}_logits'].float().log_softmax(-1)
-            category_kl = category_kl + masked_mean((qlog.exp() * (qlog - plog)).sum(-1), valid)
+        # 四条声区是独立潜在操作轴，一致性比较事件及补事件，不伪造生理真值。
+        from modules.neural.registration_objective import bernoulli_kl_logits
+        independent = bernoulli_kl_logits(q['registration_logits'], p['registration_logits'])
+        raw['kl_registration_independent'] = masked_mean(independent, valid)
+        qlog = q['onset_logits'].float().log_softmax(-1)
+        plog = p['onset_logits'].float().log_softmax(-1)
+        category_kl = masked_mean((qlog.exp() * (qlog - plog)).sum(-1), valid)
+        category_kl = category_kl + masked_mean(independent.sum(-1), valid)
         raw['kl_categorical'] = category_kl
         # 平滑有界中心轨迹；独立采样噪声不代表发声动作。
         adjacent = valid[:, 1:] & valid[:, :-1]

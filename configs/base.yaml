@@ -36,6 +36,8 @@ gradient_checkpointing: false
 
 # 不常改动的模型参数仍显式列出，合并默认层不依赖隐式回退。
 model:
+  # 新正式训练只允许revision2；旧声库由2.3.5独立产品维护。
+  registration_control_revision: 2
   ffn_multiplier: 3
   kernel_size: 15
   dropout: 0.1

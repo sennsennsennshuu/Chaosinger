@@ -70,7 +70,7 @@ flowchart TB
 
 Chaosinger v2 是一个歌声合成（Singing Voice Synthesis）源码仓库。当前正式流程拆分为两个任务：
 
-- **VAR（VarianceSinger）**：接收乐谱、带语言前缀的已对齐音素与目标歌手身份，输出逐音素时长、F0、清浊标记，以及 19 维发声状态（12 个连续操作轴 + 4 个声区权重 + 3 个起音权重）。
+- **VAR（VarianceSinger）**：接收乐谱、带语言前缀的已对齐音素与目标歌手身份，输出逐音素时长、F0、清浊标记，以及 19 维发声状态（12 个连续操作轴 + 4 个独立声区强度 + 3 个起音权重）。
 - **ACO（AcousticSinger）**：使用同一份乐谱与音素时间轴，接收外部传入的 F0、清浊与发声状态，并另有独立的歌手身份条件进入声学网络与 Reflow/归一化调制，生成粗 Mel；随后经全谱 Flow / Heun 细化，交由**独立且冻结的声码器**合成波形。声门补充头在声码器内部激励之上做**有界补充**。
 
 仓库提供数据声明、预处理、训练、缓存准备、导出与双 ONNX 推理的完整脚本链路，以及可编辑的配置示例。
@@ -109,8 +109,17 @@ Chaosinger v2 是一个歌声合成（Singing Voice Synthesis）源码仓库。�
 
 `breath_support`、`vocal_effort`、`adduction`、`breathiness`、`vocal_weight`、`vowel_openness`、`resonance_brightness`、`twang`、`nasality`、`legato`、`vibrato_rate_hz`、`vibrato_extent_cents`
 
-**4 个声区权重**：`chest`、`head`、`mix`、`falsetto`
+**4 个独立声区强度**：`chest`、`head`、`mix`、`falsetto`
 **3 个起音权重**：`balanced`、`breathy`、`glottal`
+
+正式新流程仅接受 `model.registration_control_revision: 2`。四个声区分别取
+0..1，可以同时为 1，彼此不按总和归一化，也不分配剩余份额。图接口中的
+`registration_strengths` 和 `registration_mask` 均为 `[B,T,4]`；每一项的
+mask 独立表示是否覆盖，显式 0 与自动预测不同。起音仍采用原三类分布。
+新 VAR／ACO 导出接口分别为 `chaosinger.v2.onnx.variance.v4` 和
+`chaosinger.v2.onnx.acoustic.v4`，供 TLX 2.4.1 使用。旧凸权重声库仅由
+独立的 TLX 2.3.5 支持；旧 checkpoint、缓存与状态锚不能用于新流程，
+也不能通过修改清单冒充新声库。完整合同见 `docs/registration_independent_v2.md`。
 
 关于这 19 维，必须明确以下限制：
 

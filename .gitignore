@@ -73,6 +73,7 @@
 !/docs/
 /docs/**
 !/docs/github_upload.md
+!/docs/registration_independent_v2.md
 
 # 公开通用检查及其夹具；真实外部模型检查在使用者自备匹配资产后启用。
 # 不发布历史测试现场与研究目录。
@@ -86,6 +87,11 @@
 !/test/test_training_upgrade.py
 !/test/test_indexed_training.py
 !/test/test_native_system.py
+!/test/test_registration_v2_fixtures.py
+!/test/test_registration_v2_suite.py
+!/test/test_registration_independent_v2.py
+!/test/test_registration_v2_rejection.py
+!/test/test_registration_v2_export.py
 
 # 本机编译的运行库和整个 Python 环境不发布；安装前按 README 自行准备。
 # 运行库归档也可能内含示例模型，不因扩展名是 wheel 而放行。

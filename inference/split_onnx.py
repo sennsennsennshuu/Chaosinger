@@ -11,8 +11,8 @@ import soundfile as sf
 import torch
 
 from basics.config import Config, project_path
-from basics.controls import (CATEGORIES, CONTROL_DIM, REGISTRATION_WEIGHTS,
-                             REGISTRATION_WEIGHT_TOLERANCE, registration_control)
+from basics.controls import (CATEGORIES, CONTROL_DIM, registration_control, REGISTRATION_STRENGTHS,
+                             registration_revision, require_registration_compatible, registry_hash)
 from deployment.native import sha256_file
 from inference.native_score import load_score, plan_score
 
@@ -23,13 +23,14 @@ class _Voicebank:
 
         directory = project_path(path, output=True)
         metadata = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
-        accepted = {f'chaosinger.v2.onnx.{task}.v1'}
-        if task == 'variance':
-            accepted.update(('chaosinger.v2.onnx.variance.v2', 'chaosinger.v2.onnx.variance.v3'))
-        elif task == 'acoustic':
-            accepted.update(('chaosinger.v2.onnx.acoustic.v2', 'chaosinger.v2.onnx.acoustic.v3'))
-        if metadata.get('interface') not in accepted or metadata.get('model') != 'model.onnx':
-            raise ValueError(f'指定目录不含 {task} 的正式公开接口')
+        expected = f'chaosinger.v2.onnx.{task}.v4' if task in ('variance', 'acoustic') else f'chaosinger.v2.onnx.{task}.v1'
+        if metadata.get('interface') != expected or metadata.get('model') != 'model.onnx':
+            raise ValueError(f'新正式程序只接受{task}新接口，旧声库请使用2.3.5独立产品')
+        self.registration_control_revision = None
+        if task in ('variance', 'acoustic'):
+            self.registration_control_revision = registration_revision(metadata.get('controls', {}).get('registration_control'))
+            if metadata['controls'].get('registry_hash') != registry_hash():
+                raise ValueError('新声库注册表不是独立声区revision2')
         files = metadata['files']
         if 'model.onnx' not in files:
             raise ValueError('发布清单没有模型摘要')
@@ -77,29 +78,23 @@ class _Voicebank:
                 raise ValueError('声学身份manifest与真实ONNX图版本或Flow支路不一致')
         self.metadata = metadata
         self.input_shapes = {value.name: tuple(value.shape) for value in self.session.get_inputs()}
-        self.continuous_registration = metadata['interface'] in (
-            'chaosinger.v2.onnx.variance.v2', 'chaosinger.v2.onnx.variance.v3')
-        if task == 'variance':
-            if metadata['interface'] == 'chaosinger.v2.onnx.variance.v3':
-                from basics.vocal_outputs import VARIANCE_OUTPUT_NAMES, vocal_output_contract
-                if (self.outputs != VARIANCE_OUTPUT_NAMES
-                        or metadata.get('vocal_outputs') != vocal_output_contract()):
-                    self.close()
-                    raise ValueError('Variance 具名声乐输出与 v3 控制契约不一致')
-            declared = metadata['controls'].get('registration_control')
-            if self.continuous_registration:
-                shape = self.input_shapes.get(REGISTRATION_WEIGHTS, ())
-                mask_shape = self.input_shapes.get('registration_mask', ())
-                types = {value.name: value.type for value in self.session.get_inputs()}
-                if (declared != registration_control() or 'registration' in self.inputs
-                        or shape[-1:] != (len(CATEGORIES['registration']),) or len(shape) != 3
-                        or mask_shape != shape[:2] or types[REGISTRATION_WEIGHTS] != 'tensor(float)'
-                        or types['registration_mask'] != 'tensor(float)'):
-                    self.close()
-                    raise ValueError('Variance 连续声区声明与图输入不一致')
-            elif declared is not None or REGISTRATION_WEIGHTS in self.inputs or 'registration' not in self.inputs:
+        if task in ('variance', 'acoustic'):
+            declared = self.session.get_modelmeta().custom_metadata_map.get('chaosinger.registration_control_revision')
+            if declared != '2':
                 self.close()
-                raise ValueError('Variance 单选声区声明与图输入不一致')
+                raise ValueError('新声库合同与真实ONNX独立声区版本不一致，禁止只改manifest')
+        if task == 'variance':
+            from basics.vocal_outputs import VARIANCE_OUTPUT_NAMES, vocal_output_contract
+            shape = self.input_shapes.get(REGISTRATION_STRENGTHS, ())
+            types = {value.name: value.type for value in self.session.get_inputs()}
+            if (self.outputs != VARIANCE_OUTPUT_NAMES or metadata.get('vocal_outputs') != vocal_output_contract()
+                    or shape[-1:] != (4,) or len(shape) != 3
+                    or self.input_shapes.get('registration_mask') != shape
+                    or types.get(REGISTRATION_STRENGTHS) != 'tensor(float)'
+                    or types.get('registration_mask') != 'tensor(float)'
+                    or 'registration' in self.inputs or 'registration_weights' in self.inputs):
+                self.close()
+                raise ValueError('Variance v4具名输出或独立声区[B,T,4]图输入不一致')
 
     def close(self):
         # 移除 Python 持有的会话引用，及时解除 ORT 对外部权重文件的映射。
@@ -108,17 +103,24 @@ class _Voicebank:
     def evaluate(self, values):
         if self.session is None:
             raise RuntimeError('ONNX 会话已关闭')
-        if self.continuous_registration:
-            # 低层接口也要拒绝非法凸权重，不能只依赖上层乐谱编码。
-            weights, mask = values[REGISTRATION_WEIGHTS], values['registration_mask']
-            frames = values['frame_mask'].shape
-            if (weights.dtype != np.float32 or mask.dtype != np.float32 or mask.shape != frames
-                    or weights.shape != (*frames, len(CATEGORIES['registration']))):
-                raise ValueError('Variance 声区权重或掩码的类型与时间轴不一致')
-            if (not np.isfinite(weights).all() or not np.isfinite(mask).all()
-                    or ((weights < 0) | (weights > 1)).any() or ((mask < 0) | (mask > 1)).any()
-                    or ((np.abs(weights.sum(axis=-1) - 1.) > REGISTRATION_WEIGHT_TOLERANCE) & (mask > 0)).any()):
-                raise ValueError('Variance 声区需要有限的凸权重与有效掩码')
+        if self.metadata.get('task') == 'variance':
+            if REGISTRATION_STRENGTHS not in values or 'registration_mask' not in values:
+                raise ValueError('Variance v4必须使用独立声区强度和逐轴mask')
+            strengths, mask = values[REGISTRATION_STRENGTHS], values['registration_mask']
+            expected = (*values['frame_mask'].shape, 4)
+            if (strengths.dtype != np.float32 or mask.dtype != np.float32
+                    or strengths.shape != expected or mask.shape != expected
+                    or not np.isfinite(strengths).all() or not np.isfinite(mask).all()
+                    or ((strengths < 0) | (strengths > 1)).any() or ((mask != 0) & (mask != 1)).any()
+                    or 'registration_weights' in values or 'registration' in values):
+                raise ValueError('Variance v4声区必须为有限[0,1]强度及0/1逐轴mask，NaN仅允许在谱面层')
+        elif self.metadata.get('task') == 'acoustic':
+            state, mask = values['condition_state'], values['frame_mask']
+            if (state.dtype != np.float32 or state.shape != (*mask.shape, 19)
+                    or not np.isfinite(state).all() or (np.abs(state[..., :12]) > 1.000002).any()
+                    or ((state[..., 12:] < 0) | (state[..., 12:] > 1.000002)).any()
+                    or not np.allclose(state[..., 16:19].sum(-1)[mask], 1., rtol=2e-6, atol=2e-6)):
+                raise ValueError('Acoustic v4条件必须保持独立声区和onset概率合同，禁止重标旧缓存')
         result = self.session.run(list(self.outputs), {name: np.ascontiguousarray(values[name]) for name in self.inputs})
         if not all(np.isfinite(value).all() for value in result):
             raise FloatingPointError('ORT 合成产生非有限值')
@@ -138,6 +140,7 @@ class SplitOnnxSinger:
             for key in ('audio', 'languages', 'vocabulary'):
                 if v[key] != a[key]:
                     raise ValueError(f'Acoustic 与 Variance 的 {key} 契约不一致')
+            require_registration_compatible(a['controls'].get('registration_control'), self.variance.registration_control_revision)
             if v['controls']['registry_hash'] != a['controls']['registry_hash']:
                 raise ValueError('两模型使用不同声乐状态顺序')
             from deployment.variance_carrier import validate_carrier_contract
@@ -147,7 +150,7 @@ class SplitOnnxSinger:
                 v.get('acoustic_conditioning'), source_manifest=v, acoustic_manifest=a)
             if 'waveform' not in self.acoustic.outputs:
                 reference = a.get('vocoder')
-                if (a['interface'] not in ('chaosinger.v2.onnx.acoustic.v2', 'chaosinger.v2.onnx.acoustic.v3')
+                if (a['interface'] != 'chaosinger.v2.onnx.acoustic.v4'
                         or not isinstance(reference, dict)
                         or set(reference) != {'directory', 'manifest_sha256'}
                         or not isinstance(reference.get('directory'), str)
@@ -197,10 +200,7 @@ class SplitOnnxSinger:
         # 为同一图提供一帧合法占位；其余输出丢弃，实际合成重用真实乐谱帧。
         batch = tokens.shape[0]
         shape = (batch, 1)
-        if self.variance.continuous_registration:
-            registration = {REGISTRATION_WEIGHTS: np.zeros((*shape, len(CATEGORIES['registration'])), np.float32)}
-        else:
-            registration = {'registration': np.full(shape, -1, np.int64)}
+        registration = {REGISTRATION_STRENGTHS: np.zeros((*shape, 4), np.float32)}
         observed = self.variance.evaluate({**registration, 'tokens': tokens.numpy(), 'speaker_id': speaker.numpy(),
             'language_id': language.numpy(), 'mel2ph': np.ones(shape, np.int64),
             'frame_mask': np.ones(shape, bool), 'note_midi': note_midi[:, :1].numpy().astype(np.float32),
@@ -208,7 +208,7 @@ class SplitOnnxSinger:
             'phone_phase': np.zeros(shape, np.float32), 'note_duration': np.ones(shape, np.float32),
             'controls': np.zeros((*shape, CONTROL_DIM), np.float32),
             'control_mask': np.zeros((*shape, CONTROL_DIM), np.float32),
-            'registration_mask': np.zeros(shape, np.float32),
+            'registration_mask': np.zeros((*shape, 4), np.float32),
             'onset': np.full(shape, -1, np.int64), 'onset_mask': np.zeros(shape, np.float32)})
         return torch.from_numpy(observed['durations'])
 
@@ -216,7 +216,7 @@ class SplitOnnxSinger:
         v, a = self.variance.metadata, self.acoustic.metadata
         plan = plan_score(score, self, self.config, v['vocabulary'], self.speakers,
                           v['languages'], torch.device('cpu'),
-                          continuous_registration=self.variance.continuous_registration)
+                          registration_control_revision=self.variance.registration_control_revision)
         base = {name: value.numpy() for name, value in plan.batch.items()}
         var_feed = {**base, **{name: value.numpy() for name, value in plan.overrides.items()}}
         conditions = self.variance.evaluate(var_feed)

@@ -25,7 +25,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from basics.config import PROJECT_ROOT, project_path
-from basics.controls import CATEGORIES, CONTINUOUS, CONTROL_DIM, CONTROL_SEMANTICS, registration_control, registry_hash
+from basics.controls import CATEGORIES, CONTINUOUS, CONTROL_DIM, CONTROL_SEMANTICS, registration_control, registry_hash, REGISTRATION_STRENGTHS
 from deployment.native import sha256_file
 from modules.neural.blocks import apply_mask
 from modules.neural.model import NeuralSinger, state_code
@@ -36,7 +36,7 @@ OPSET = 18
 _EXPORT_LOCK = threading.RLock()
 _BATCH_FIELDS = ('tokens', 'mel2ph', 'speaker_id', 'language_id', 'frame_mask',
                  'note_midi', 'note_rest', 'note_phase', 'phone_phase', 'note_duration')
-_OVERRIDE_FIELDS = ('controls', 'control_mask', 'registration', 'registration_mask',
+_OVERRIDE_FIELDS = ('controls', 'control_mask', 'registration_strengths', 'registration_mask',
                     'onset', 'onset_mask')
 _OUTPUT_NAMES = ('mel', 'f0', 'voiced', 'controls_out', 'registration_out', 'onset_out',
                  'base_cents', 'transition_cents', 'vibrato_cents')
@@ -54,9 +54,11 @@ class _AcousticGraph(nn.Module):
         super().__init__()
         self.model, self.steps, self.use_flow = model, steps, use_flow
         self.frozen_speaker = frozen_speaker
+        self.registration_control_revision = model.config.model.registration_control_revision
+        self.override_names = _OVERRIDE_FIELDS
         self.input_names = tuple(name for name in _BATCH_FIELDS
                                  if name != 'speaker_id' or frozen_speaker is None)
-        self.input_names += _OVERRIDE_FIELDS + (('noise',) if use_flow else ())
+        self.input_names += self.override_names + (('noise',) if use_flow else ())
 
     def forward(self, *arguments):
         values = dict(zip(self.input_names, arguments, strict=True))
@@ -70,8 +72,9 @@ class _AcousticGraph(nn.Module):
         batch = {name: values[name] for name in _BATCH_FIELDS}
         mask = batch['frame_mask']
         content, log_duration = self.model.encode_score(batch)
-        code = state_code(self.model.prior(content, mask))
-        code = self.model._override(code, {name: values[name] for name in _OVERRIDE_FIELDS})
+        code = state_code(self.model.prior(content, mask),
+                          registration_control_revision=self.registration_control_revision)
+        code = self.model._override(code, {name: values[name] for name in self.override_names})
         rendered = self.model.render(content, code, batch)
         coarse, code = rendered['normalized_mel'], rendered['code']
         normalized = coarse
@@ -374,8 +377,8 @@ def _example(model, batch_size=1, frames=37, tokens=4, seed=19):
         'note_duration': torch.ones(batch_size, frames),
         'controls': torch.zeros(batch_size, frames, CONTROL_DIM),
         'control_mask': torch.zeros(batch_size, frames, CONTROL_DIM),
-        'registration': torch.full((batch_size, frames), -1, dtype=torch.int64),
-        'registration_mask': torch.zeros(batch_size, frames),
+        'registration_strengths': torch.zeros(batch_size, frames, 4),
+        'registration_mask': torch.zeros(batch_size, frames, 4),
         'onset': torch.full((batch_size, frames), -1, dtype=torch.int64),
         'onset_mask': torch.zeros(batch_size, frames),
         'noise': torch.randn(batch_size, frames, model.config.audio['num_mels'],
@@ -384,7 +387,7 @@ def _example(model, batch_size=1, frames=37, tokens=4, seed=19):
     if seed % 2 == 0:
         values['control_mask'][..., 3] = .7
         values['controls'][..., 3] = .5
-        values['registration'].fill_(2)
+        values['registration_strengths'][...] = torch.tensor([1., 1., 0., .6])
         values['registration_mask'].fill_(1)
         values['onset'].fill_(1)
         values['onset_mask'].fill_(1)
@@ -430,6 +433,9 @@ def _export_graph(module, path: Path, example: dict, outputs: tuple[str, ...], *
     graph = onnx.load(str(path), load_external_data=True)
     _replace_cummax(graph)
     _sanitize_graph(graph, set(module.input_names) | set(outputs))
+    if getattr(module, 'registration_control_revision', None) == 2:
+        # 图内版本标记与实际字段/宿主合同一起校验，禁止只换manifest冒充新能力。
+        graph.metadata_props.add(key='chaosinger.registration_control_revision', value='2')
     if getattr(module, 'acoustic_identity_revision', 0) in (1, 2):
         # 仅保留由代码生成的数值协议标记，不携带训练路径或歌手名称。
         # TLX据此核对全部投影是否被适配，包括零初始化导致的CSE合并。
@@ -611,9 +617,8 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
         frozen = selection.frozen_id
         examples = [_example(model, b, t, n, seed) for b, t, n, seed in (
             (1, 37, 4, 19), (2, 57, 5, 20), (1, 73, 3, 21), (1, 1, 1, 22))]
-        if config.task != 'unified':
-            from deployment.split_onnx import prepare_examples
-            prepare_examples(model, examples)
+        from deployment.split_onnx import prepare_examples
+        prepare_examples(model, examples)
         if frozen is not None:
             for item in examples:
                 item['speaker_id'].fill_(frozen)
@@ -674,7 +679,7 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
                 population_embeddings=population_embeddings)
             # 公开模型不是项目源码分发，不再复制源码树的 LICENSE 冒充模型许可。
             manifest = {'schema_version': 2, 'format': 'onnx', 'model_version': '2',
-                'interface': 'chaosinger.v2.onnx.v2', 'model': 'model.onnx',
+                'interface': 'chaosinger.v2.onnx.v3', 'model': 'model.onnx',
                 'graphs': {'model': 'model.onnx'}, 'audio': dict(config.audio), 'opset': OPSET,
                 'vocabulary': tables['vocabulary'], 'languages': tables['languages'],
                 'speakers': selection.speakers, 'speaker_mode': selection.mode,
@@ -687,7 +692,8 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
                 'controls': {'continuous': [dict(name=s.name, lower=s.lower, upper=s.upper, unit=s.unit)
                                              for s in CONTINUOUS],
                              'encoding': 'continuous_normalized_minus_one_to_one_with_mask',
-                             'categorical': CATEGORIES, 'registry_hash': registry_hash(),
+                             'categorical': {'onset': CATEGORIES['onset']},
+                             'registry_hash': registry_hash(config.model.registration_control_revision),
                              'semantics': CONTROL_SEMANTICS},
                 'input_contract': {'time_axis': 'frame_start', 'tokens': 'int64_B_N; pad=0',
                     'mel2ph': 'int64_B_T; 1_based_token_index; padding=0',
@@ -696,21 +702,23 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
                     'note_phase': 'float32_B_T_in_0_1', 'phone_phase': 'float32_B_T_in_0_1',
                     'note_duration': 'float32_B_T_seconds', 'language_id': 'int64_B',
                     'speaker_id': 'int64_B_exported_embedding_row; absent_when_frozen',
-                    'overrides': 'controls/control_mask B_T_12; registration/onset int64_B_T; masks float32_B_T',
+                    'overrides': 'controls/control_mask float32_B_T_12; registration_strengths/registration_mask float32_B_T_4; onset int64_B_T; onset_mask float32_B_T',
                     'durations': 'float32_B_N_positive_frame_proportions; caller_times_take_precedence',
                     'waveform': 'optional_float32_B_samples; samples=frames*hop_size',
                     'host_validation_required': True},
                 'validation': validation,
                 'files': {p.name: sha256_file(p) for p in stage.iterdir() if p.is_file()}}
+            registration_revision = config.model.registration_control_revision
+            manifest['controls']['registration_control'] = registration_control()
             if base_contract is not None:
                 manifest['speaker_base'] = base_contract
             if config.task != 'unified':
                 from basics.controls import STATE_DIM
                 manifest['task'] = config.task
-                manifest['interface'] = f'chaosinger.v2.onnx.{config.task}.v1'
+                manifest['interface'] = f'chaosinger.v2.onnx.{config.task}.v4'
                 manifest['graphs'] = {config.task: 'model.onnx'}
                 contract = manifest['input_contract']
-                contract['condition_state'] = f'float32_B_T_{STATE_DIM}; continuous ±1 followed by registration and onset weights'
+                contract['condition_state'] = f'float32_B_T_{STATE_DIM}; continuous +/-1; independent registration strengths[12:16]; onset simplex[16:19]'
                 if config.task == 'acoustic':
                     contract.pop('overrides')
                     contract.pop('durations')
@@ -725,12 +733,10 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
                             manifest['source_filter_role'] = 'bounded_pcnsf_excitation_residual'
                             manifest['source_phase_clock'] = 'pcnsf_internal_linear_f0_v1'
                     if expose_source_filter:
-                        manifest['interface'] = 'chaosinger.v2.onnx.acoustic.v2'
                         contract['source_filter'] = 'float32_B_T_8_predicted_excitation_parameters'
                     revision = getattr(config.model, 'acoustic_identity_revision', 0)
                     manifest['acoustic_identity_revision'] = revision
                     if revision in (1, 2):
-                        manifest['interface'] = 'chaosinger.v2.onnx.acoustic.v3'
                         manifest['speaker_embeddings']['shared_injections'] = (
                             ['encoder', 'acoustic'] + (['phonator_film'] if revision == 2 else [])
                             + (['flow'] if use_flow else []))
@@ -743,12 +749,11 @@ def export_onnx(checkpoint_path: str, output_dir: str, *, include_vocoder: bool 
                 else:
                     from basics.vocal_outputs import VARIANCE_INTERFACE, vocal_output_contract
                     manifest['interface'] = VARIANCE_INTERFACE
-                    manifest['vocal_outputs'] = vocal_output_contract()
+                    manifest['vocal_outputs'] = vocal_output_contract(registration_revision)
                     contract['vocal_parameters'] = 'named float32_B_T outputs; units and state indices in vocal_outputs'
-                    manifest['controls']['registration_control'] = registration_control()
+                    manifest['controls']['registration_control'] = registration_control(registration_revision)
                     contract['overrides'] = ('controls/control_mask float32_B_T_12; '
-                        'registration_weights float32_B_T_4, sum=1 on active frames; '
-                        'onset int64_B_T; registration_mask/onset_mask float32_B_T')
+                        'registration_strengths/registration_mask float32_B_T_4; onset int64_B_T; onset_mask float32_B_T')
                     contract.pop('waveform')
                     contract['periodicity_proxy'] = 'float32_B_T; uncalibrated acoustic periodicity proxy'
                     manifest['voicing_threshold'] = config.model.voicing_threshold

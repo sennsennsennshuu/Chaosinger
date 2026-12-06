@@ -18,7 +18,7 @@ from uuid import uuid4
 import numpy as np
 
 from basics.config import Config, PROJECT_ROOT, config_fingerprint, config_from_dict, project_path
-from basics.controls import registry_hash
+from basics.controls import feature_registry_hash as registry_hash
 from preprocessing.adapters import dataset_paths, iter_dataset, relative_project_path
 from preprocessing.dataset_config import claim_csv_source, load_sources
 from training.data import table_fingerprint, validate_feature_arrays

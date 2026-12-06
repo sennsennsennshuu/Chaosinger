@@ -47,10 +47,23 @@ def load_score(path: str) -> dict[str, Any]:
     return validate_score(score)
 
 
+def _report_controls(value):
+    """仅用于审计JSON：自动NaN写为null，绝不把null再送回图内当强度。"""
+    if isinstance(value, dict):
+        return {key: _report_controls(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_report_controls(item) for item in value]
+    if type(value) is float and math.isnan(value):
+        return None
+    return value
+
+
 def plan_score(score: dict[str, Any], model, config: Config, vocabulary: dict[str, int],
                speakers: dict[str, int], languages: dict[str, int], device: torch.device, *,
-               continuous_registration: bool = True) -> ScorePlan:
+               registration_control_revision: int | None = None) -> ScorePlan:
     validate_score(score)
+    if registration_control_revision is None:
+        registration_control_revision = config.model.registration_control_revision
     speaker, language = score.get('speaker'), score.get('language')
     if speaker not in speakers:
         raise ValueError(f'未知歌手 {speaker!r}；可选：{sorted(speakers)}')
@@ -171,8 +184,8 @@ def plan_score(score: dict[str, Any], model, config: Config, vocabulary: dict[st
     batch = {key: torch.from_numpy(value).unsqueeze(0).to(device) for key, value in arrays.items()}
     batch.update(tokens=tokens, speaker_id=speaker_id, language_id=language_id)
     encoded = encode_overrides(score.get('controls'), frames, hop / sample_rate,
-                               continuous_registration=continuous_registration)
+                               registration_control_revision=registration_control_revision)
     overrides = {key: torch.from_numpy(value).unsqueeze(0).to(device) for key, value in encoded.items()}
     return ScorePlan(batch, overrides, samples, {'duration_seconds': elapsed, 'frames': frames,
         'phonemes': phones, 'zero_frame_note_events': zero_events, 'time_origin': 'frame_start',
-        'note_pitch_unit': 'MIDI_semitones', 'controls_requested': score.get('controls', {})})
+        'note_pitch_unit': 'MIDI_semitones', 'controls_requested': _report_controls(score.get('controls', {}))})

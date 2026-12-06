@@ -55,6 +55,9 @@ class ModelConfig:
     voicing_threshold: float = .5
     # 0/1 保留旧检查点；2 在 PC-NSF 同一相位及内部激励上提供有界补充。
     source_filter_revision: int = 0
+    # 新正式程序只支持四轴独立声区；旧产品冻结在test归档，不经此训练入口。
+    # 旧checkpoint必须由读取器显式拒绝，不能以数据类默认值冒充新能力。
+    registration_control_revision: int = 2
     # 1为ACO增加独立歌手残差：声学读出和Reflow均直接读取同一歌手向量。
     # 旧断点未保存此键时仍为0；不能把新增结构冒充原配置严格续训。
     acoustic_identity_revision: int = 0
@@ -527,6 +530,8 @@ def config_from_dict(values: dict[str, Any]) -> Config:
         raise ValueError('model.reflow_t0 必须在 [0,1)')
     if not 0. < m.voicing_threshold < 1.:
         raise ValueError('model.voicing_threshold 必须在 (0,1)')
+    if type(m.registration_control_revision) is not int or m.registration_control_revision != 2:
+        raise ValueError('新正式程序仅允许model.registration_control_revision=2，旧模型请使用2.3.5')
     if m.source_filter_revision not in (0, 1, 2) or (m.source_filter_revision and config.task != 'acoustic'):
         raise ValueError('model.source_filter_revision 仅支持 0 或 Acoustic 的版本 1/2')
     if (type(m.acoustic_identity_revision) is not int or m.acoustic_identity_revision not in (0, 1, 2)

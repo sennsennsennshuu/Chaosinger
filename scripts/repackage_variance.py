@@ -18,7 +18,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from basics.config import PROJECT_ROOT, project_path
-from basics.controls import registry_hash
+from basics.controls import registry_hash, require_registration_compatible
 from basics.vocal_outputs import VARIANCE_INTERFACE, VARIANCE_OUTPUT_NAMES, vocal_output_contract
 from deployment.native import sha256_file
 from deployment.voicebank_config import (
@@ -127,9 +127,9 @@ def _verify_files(directory, manifest):
 
 
 def _verify_spec(directory, manifest):
-    """沿用既有 VAR v3 与公开 config，不接受训练配置或不同任务的伪装包。"""
+    """沿用既有 VAR v4 与公开 config，不接受训练配置或不同任务的伪装包。"""
     if not isinstance(manifest, dict) or set(manifest) != _FIELDS:
-        raise ValueError('只接受完整既有 VAR v3 公开 manifest 字段，不允许额外训练字段')
+        raise ValueError('只接受完整既有 VAR v4 公开 manifest 字段，不允许额外训练字段')
     expected = {'schema_version': 2, 'format': 'onnx', 'model_version': '2',
                 'task': 'variance', 'interface': VARIANCE_INTERFACE,
                 'model': 'model.onnx', 'graphs': {'variance': 'model.onnx'},
@@ -186,10 +186,11 @@ def _verify_spec(directory, manifest):
         raise ValueError('包缺少模型、embedding、公开配置或 LICENSE')
     if set(manifest['files']) - allowed:
         raise ValueError('manifest 登记了未知额外文件')
+    require_registration_compatible(manifest['controls'].get('registration_control'))
     if (manifest['controls'].get('registry_hash') != registry_hash()
             or tuple(manifest['outputs']) != VARIANCE_OUTPUT_NAMES
             or manifest['vocal_outputs'] != vocal_output_contract()):
-        raise ValueError('VAR v3 控制及输出契约错误')
+        raise ValueError('VAR v4 控制及输出契约错误')
     if not verify_voicebank_config(directory, manifest):
         raise ValueError('现有 VAR 包必须包含已绑定的公开 config')
 
@@ -205,6 +206,8 @@ def _verify_graph(directory, manifest, forbidden):
     import onnx
 
     graph = onnx.load_model(str(directory / 'model.onnx'), load_external_data=False)
+    if {item.key: item.value for item in graph.metadata_props}.get('chaosinger.registration_control_revision') != '2':
+        raise ValueError('实际图缺少独立声区revision2标记，不能只改manifest重包旧图')
     if ([item.name for item in graph.graph.input] != manifest['inputs']
             or [item.name for item in graph.graph.output] != manifest['outputs']):
         raise ValueError('ONNX 实际输入输出与公开 manifest 不一致')
@@ -302,7 +305,7 @@ def repackage_variance(source_dir: str, output_dir: str, speaker_map: dict[str, 
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='现有 VAR v3 中性重包；不改变 ONNX 或 embedding 数值')
+    parser = argparse.ArgumentParser(description='现有 VAR v4 中性重包；不改变 ONNX 或 embedding 数值')
     parser.add_argument('--source', required=True, help='项目内现有 VAR 包目录')
     parser.add_argument('--out', '--output', dest='out', required=True, help='父目录已存在、目标尚不存在的项目相对目录')
     parser.add_argument('--speaker', action='append', required=True, metavar='OLD=NEUTRAL',

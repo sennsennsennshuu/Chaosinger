@@ -122,6 +122,8 @@ class SplitObjective(nn.Module):
         state = output['state'][..., :CONTROL_DIM]
         adjacent = batch['frame_mask'][:, 1:] & batch['frame_mask'][:, :-1]
         smoothness = masked_mean(state.diff(dim=1).square(), adjacent)
+        # 四轴只做各自时间一致性，既不互斥，也不人为指定胸/头/混/假标签。
+        smoothness = smoothness + masked_mean(output['state'][..., 12:16].diff(dim=1).square(), adjacent)
         proxy_scale = warmup(step, cfg.proxy_start_step, cfg.proxy_warmup_steps)
         total = (cfg.pitch * pitch + cfg.voicing * voicing + cfg.duration * duration
                  + proxy_scale * (cfg.proxy_voicing * proxy_voice + cfg.acoustic_proxy * proxy
@@ -145,10 +147,17 @@ class SplitObjective(nn.Module):
             anchor = batch['variance_state_anchor'].detach().float()
             if anchor.shape != output['state'].shape:
                 raise ValueError('冻结状态锚必须与完整19维输出同形，禁止广播替代')
-            # 颤音10/11明确排除；连续工作轴和类别概率保留原ACO坐标。
-            predicted_anchor = torch.cat((output['state'][..., :10], output['state'][..., 12:]), -1).float()
-            expected_anchor = torch.cat((anchor[..., :10], anchor[..., 12:]), -1)
-            anchor_loss = masked_mean((predicted_anchor - expected_anchor).square().mean(-1), batch['frame_mask'])
+            from modules.neural.registration_objective import bernoulli_anchor_loss
+            from basics.controls import require_registration_compatible
+            require_registration_compatible(batch.get('registration_control'))
+            # 只有显式匹配的新教师锚可用；缺失标签仍保持未知，不推断物理类别。
+            other_predicted = torch.cat((output['state'][..., :10], output['state'][..., 16:]), -1).float()
+            other_expected = torch.cat((anchor[..., :10], anchor[..., 16:]), -1)
+            anchor_loss = masked_mean((other_predicted - other_expected).square(), batch['frame_mask'])
+            axis_mask = batch.get('registration_anchor_mask', batch['frame_mask'][..., None].expand_as(anchor[..., 12:16]))
+            registration = bernoulli_anchor_loss(output['registration_logits'], anchor[..., 12:16], axis_mask)
+            anchor_loss = anchor_loss + registration
+            metrics['registration_anchor_consistency'] = registration
             total = total + cfg.variance_state_anchor * anchor_loss
             metrics['variance_state_anchor'] = anchor_loss
         if pitch_delta is not None:

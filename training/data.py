@@ -14,7 +14,7 @@ import torch
 from torch.utils.data import Dataset
 
 from basics.config import PROJECT_ROOT, project_path
-from basics.controls import registry_hash
+from basics.controls import feature_registry_hash as registry_hash
 from basics.masking import acoustic_supervision_mask
 
 # 每个未加 batch 的 NPZ 必须自带 mask。未知乐谱尾部与 batch padding 都不能参与训练。

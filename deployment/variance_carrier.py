@@ -40,8 +40,8 @@ def validate_carrier_contract(contract, *, source_manifest=None, acoustic_manife
     for manifest, task, key in ((source_manifest, 'variance', 'source_model_sha256'),
                                  (acoustic_manifest, 'acoustic', 'target_model_sha256')):
         if manifest is not None:
-            accepted = ({'chaosinger.v2.onnx.variance.v3'} if task == 'variance' else
-                        {'chaosinger.v2.onnx.acoustic.v2', 'chaosinger.v2.onnx.acoustic.v3'})
+            accepted = ({'chaosinger.v2.onnx.variance.v4'} if task == 'variance' else
+                        {'chaosinger.v2.onnx.acoustic.v4'})
             if (manifest.get('task') != task or manifest.get('interface') not in accepted
                     or manifest.get('files', {}).get('model.onnx') != contract[key]):
                 raise ValueError('载波条件桥绑定的实际模型/接口不一致，拒绝套用其它声学模型')
@@ -68,6 +68,9 @@ def build_carrier_contract(source_manifest, acoustic_directory):
                 or path.resolve().parent != directory or sha256_file(path) != expected):
             raise ValueError('指定ACO资产缺失、路径非法或SHA不一致')
     verify_voicebank_config(directory, manifest)
+    from basics.controls import registration_revision, require_registration_compatible
+    require_registration_compatible(manifest.get('controls', {}).get('registration_control'),
+        registration_revision(source_manifest.get('controls', {}).get('registration_control')))
     if (any(source_manifest.get(key) != manifest.get(key)
             for key in ('audio', 'languages', 'vocabulary'))
             or source_manifest.get('controls', {}).get('registry_hash')

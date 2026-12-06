@@ -19,13 +19,13 @@ import numpy as np
 import torch
 
 from basics.config import PROJECT_ROOT, config_from_dict
-from basics.controls import CATEGORIES, CONTROL_DIM, STATE_DIM, registry_hash
+from basics.controls import CATEGORIES, CONTROL_DIM, STATE_DIM, registry_hash, feature_registry_hash, registration_control, registration_revision, require_registration_compatible
 from utils.checkpoint import CheckpointError, contained_path, file_sha256, read_checkpoint, stable_hash
 from utils.indexed_datasets import IndexedFeatureReader, IndexedFeatureWriter, _identity
 from utils.shared_features import base_feature_identity
 
 
-ANCHOR_SCHEMA = 'chaosinger.variance_state_anchor.v1'
+ANCHOR_SCHEMA = 'chaosinger.variance_state_anchor.v2'
 ANCHOR_FIELD = 'variance_state_anchor'
 ANCHOR_MASK_FIELD = 'variance_state_anchor_mask'
 _METADATA = 'variance_state_anchor_metadata'
@@ -89,7 +89,7 @@ def _context(checkpoint):
     _unchanged(parent_snapshot)
     config = config_from_dict(payload['config'])
     if (config.task != 'variance' or getattr(config.model, 'variance_vibrato_revision', 0) != 0
-            or payload['registry_hash'] != registry_hash() or payload['step'] < 1):
+            or payload['registry_hash'] != registry_hash(config.model.registration_control_revision) or payload['step'] < 1):
         raise CheckpointError('状态锚必须来自已训练的原 revision0 VAR 父；不能用新 revision1 替换教师')
     weights, ema_state = payload.get('ema'), payload.get('ema_state')
     if (not isinstance(weights, dict) or not weights or not isinstance(ema_state, dict)
@@ -139,6 +139,7 @@ def _context(checkpoint):
         'data': current, 'manifest_paths': manifest_paths, 'table_files': table_files,
         'records': index, 'state_dim': STATE_DIM, 'categories': {k: list(v) for k, v in CATEGORIES.items()},
         'inference': {'precision': 'float32', 'eval': True, 'code': code}}
+    binding['registration_control'] = registration_control()
     _unchanged(watched)
     # 只在整个上下文验收后复用此次真实内容摘要；失败的构建不能留下正向证书。
     for path, digest in current['containers'].items():
@@ -156,14 +157,15 @@ def _validate_binding(binding):
     if (not isinstance(binding, dict) or binding.get('schema') != ANCHOR_SCHEMA
             or binding.get('state_dim') != 19 or STATE_DIM != 19 or CONTROL_DIM != 12
             or binding.get('categories') != {k: list(v) for k, v in CATEGORIES.items()}):
-        raise ValueError('状态锚 schema/十九维状态/类别顺序不匹配')
+        raise ValueError('新正式程序只接受独立声区v2状态锚schema及完整十九维顺序，拒绝旧anchors')
+    registration_revision(binding.get('registration_control'))
     _sha(binding.get('parent_sha256'), '父 checkpoint SHA')
     parent = binding.get('parent', {})
     if parent.get('weights') != 'ema' or parent.get('variance_vibrato_revision') != 0:
         raise ValueError('状态锚不是原 revision0 父 EMA')
     data = binding.get('data', {})
     audio = data.get('audio', {})
-    if (data.get('registry_hash') != registry_hash()
+    if (data.get('registry_hash') != feature_registry_hash()
             or any(type(audio.get(name)) is not int or audio[name] < 1 for name in ('sample_rate', 'hop_size'))
             or set(data.get('splits', {})) != {'train', 'valid'} or not data.get('containers')
             or set(binding.get('manifest_paths', {})) != {'train', 'valid'}
@@ -196,6 +198,9 @@ def _verify_live_data(binding):
     watched = _snapshot(paths)
     if file_sha256(parent_path) != binding['parent_sha256']:
         raise ValueError('状态锚绑定的冻结父 checkpoint 内容已变化')
+    parent = read_checkpoint(binding['parent']['checkpoint'])
+    actual = config_from_dict(parent['config']).model.registration_control_revision
+    require_registration_compatible(binding.get('registration_control'), actual)
     seen = set()
     for split, path in binding['manifest_paths'].items():
         manifest = contained_path(path)
@@ -226,7 +231,7 @@ def _verify_live_data(binding):
     return watched
 
 
-def _validate_arrays(arrays, frames, record_sha, *, expected_mask=None):
+def _validate_arrays(arrays, frames, record_sha, *, expected_mask=None, registration_control_revision=2):
     if set(arrays) != {'state', 'frame_mask', 'num_frames', 'record_sha256'}:
         raise ValueError('状态锚字段不完整或多余')
     state, mask = arrays['state'], arrays['frame_mask']
@@ -241,11 +246,12 @@ def _validate_arrays(arrays, frames, record_sha, *, expected_mask=None):
         raise ValueError('状态锚的状态、mask、记录身份或精确帧数无效')
     if np.any(state[~mask] != 0.) or np.any(np.abs(state[:, :CONTROL_DIM]) > 1.000002):
         raise ValueError('状态锚无效帧必须为零，连续状态必须保持原归一化范围')
+    registration_control(registration_control_revision)
     for start, stop in ((12, 16), (16, 19)):
         values = state[:, start:stop]
         if (np.any(values < 0.) or np.any(values > 1.000002)
-                or not np.allclose(values[mask].sum(-1), 1., atol=2e-6, rtol=2e-6)):
-            raise ValueError('状态锚声区/起音必须保留父教师的完整概率分布')
+                or (start == 16 and not np.allclose(values[mask].sum(-1), 1., atol=2e-6, rtol=2e-6))):
+            raise ValueError('状态锚须保留独立[0,1]声区及onset完整概率分布')
     if expected_mask is not None:
         if isinstance(expected_mask, torch.Tensor):
             if expected_mask.device.type != 'cpu' or expected_mask.requires_grad:
@@ -295,7 +301,7 @@ expected_data 可传 build_variance_anchor_binding(...)["data"]，也支持父 c
 metadata.data 的完整 splits/containers 子契约。即使不传，首次读取也验真实清单及特征。
 """
 
-    def __init__(self, path, expected_parent_sha=None, expected_data=None, *, expected_binding=None):
+    def __init__(self, path, expected_parent_sha=None, expected_data=None, *, expected_binding=None, expected_registration_revision=None):
         if isinstance(expected_parent_sha, dict):
             if expected_binding is not None:
                 raise ValueError('状态锚期望绑定重复传入')
@@ -309,6 +315,7 @@ metadata.data 的完整 splits/containers 子契约。即使不传，首次读�
         self.expected_parent_sha = expected_parent_sha
         self.expected_data = deepcopy(expected_data)
         self.expected_binding = deepcopy(expected_binding)
+        self.expected_registration_revision = expected_registration_revision
         self._reader = None
         self._metadata = None
         self._watched = {}
@@ -334,6 +341,8 @@ metadata.data 的完整 splits/containers 子契约。即使不传，首次读�
                 raise ValueError('状态锚元数据必须为唯一键 JSON 对象')
             binding = metadata.get('binding')
             _validate_binding(binding)
+            if self.expected_registration_revision is not None:
+                require_registration_compatible(binding.get('registration_control'), self.expected_registration_revision)
             if (metadata.get('schema') != ANCHOR_SCHEMA or metadata.get('status') != 'ready'
                     or metadata.get('binding_sha256') != stable_hash(binding)
                     or metadata.get('parent_sha256') != binding['parent_sha256']
@@ -380,7 +389,8 @@ metadata.data 的完整 splits/containers 子契约。即使不传，首次读�
                                   or stable_hash(record) != entry['record_sha256']):
             raise ValueError('状态锚逐条 manifest 身份不符')
         arrays = reader.read(_key(uid), uid=uid, checksum=self._metadata['index'][uid]['sha256'])
-        _validate_arrays(arrays, frames, entry['record_sha256'], expected_mask=frame_mask)
+        _validate_arrays(arrays, frames, entry['record_sha256'], expected_mask=frame_mask,
+                         registration_control_revision=registration_revision(self._metadata['binding'].get('registration_control')))
         values = {'state': arrays['state'], 'frame_mask': arrays['frame_mask'],
                   'registration': arrays['state'][:, 12:16].copy(), 'onset': arrays['state'][:, 16:19].copy()}
         _unchanged(self._watched)
@@ -393,7 +403,9 @@ metadata.data 的完整 splits/containers 子契约。即使不传，首次读�
         """直接供主线 Dataset wrapper.__getitem__ 使用，并逐条核对真实 mask。"""
         values = self.get_entry(record['uid'], record['num_frames'], record=record,
                                 frame_mask=frame_mask, as_tensor=True)
-        return {ANCHOR_FIELD: values['state'], ANCHOR_MASK_FIELD: values['frame_mask']}
+        result = {ANCHOR_FIELD: values['state'], ANCHOR_MASK_FIELD: values['frame_mask']}
+        result['registration_control'] = registration_control()
+        return result
 
     def close(self):
         if self._reader is not None:
@@ -454,7 +466,7 @@ def open_variance_state_anchor(config):
     path = getattr(config.training, 'variance_state_anchor_path', None)
     if not isinstance(path, str) or not path.strip():
         raise ValueError('VAR variance_state_anchor 权重大于零时必须设置 training.variance_state_anchor_path')
-    reader = VarianceStateAnchorReader(path)
+    reader = VarianceStateAnchorReader(path, expected_registration_revision=config.model.registration_control_revision)
     try:
         metadata = reader.metadata
         binding = metadata['binding']
@@ -578,7 +590,8 @@ def _prepare_variance_state_anchor(checkpoint, out, *, device='cpu', workers=4, 
                             'frame_mask': host['frame_mask'][i, :frames].numpy().copy(),
                             'num_frames': np.asarray(frames, dtype=np.int64),
                             'record_sha256': np.frombuffer(bytes.fromhex(entry['record_sha256']), dtype=np.uint8).copy()}
-                        _validate_arrays(arrays, frames, entry['record_sha256'])
+                        _validate_arrays(arrays, frames, entry['record_sha256'],
+                                         registration_control_revision=config.model.registration_control_revision)
                         info = writer.add(_key(uid), arrays, uid=uid)
                         index[uid] = {'sha256': info['sha256'], 'bytes': info['bytes']}
                         count += 1

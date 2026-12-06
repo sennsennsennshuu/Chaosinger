@@ -139,7 +139,8 @@ def initialize_transfer(model: nn.Module, checkpoint: str | Path | None = None, 
     target_config = getattr(model, 'config', None)
     if target_config is None or not hasattr(target_config, 'to_dict'):
         raise ValueError('微调模型必须携带当前 v2 Config')
-    if payload['registry_hash'] != registry_hash():
+    if (source_config.model.registration_control_revision != target_config.model.registration_control_revision
+            or payload['registry_hash'] != registry_hash(target_config.model.registration_control_revision)):
         raise CheckpointError('微调源声乐控制 registry 不兼容，不能只按维度载入')
     if (source_config.audio != target_config.audio or
             source_config.model.mel_mean != target_config.model.mel_mean or

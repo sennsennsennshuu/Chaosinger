@@ -302,6 +302,11 @@ class SplitDataset(PreparedDataset):
 
 def collate_split_batch(items):
     batch = collate_batch(items)
+    contracts = [item.get('registration_control') for item in items]
+    if any(contract is not None for contract in contracts):
+        if any(contract != contracts[0] for contract in contracts):
+            raise ValueError('同批次不能混合不同声区合同的状态锚')
+        batch['registration_control'] = contracts[0]
     from training.acoustic_cache import CACHED_FIELDS
     for name in ('analysis_scores', 'analysis_masks', 'analysis_acoustic', 'analysis_acoustic_valid',
                  'analysis_acoustic_quality', 'analysis_stable_vowel', 'waveform',
@@ -341,6 +346,10 @@ def teacher_conditions(model, batch, variance, step):
     cfg = model.config.training
     if variance is None:
         return f0, voiced, state, None, 1.
+    actual_revision = getattr(variance, 'registration_control_revision',
+        getattr(getattr(getattr(variance, 'config', None), 'model', None), 'registration_control_revision', None))
+    if actual_revision != model.config.model.registration_control_revision:
+        raise ValueError('Variance teacher与Acoustic的声区合同不兼容，禁止将旧simplex当作独立强度')
     with torch.no_grad():
         estimated = variance.predict(batch)
     fraction = min(1., max(0., (step - cfg.teacher_hold_steps) / cfg.teacher_decay_steps))

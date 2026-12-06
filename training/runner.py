@@ -25,7 +25,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from basics.config import Config, PROJECT_ROOT, config_from_dict
-from basics.controls import CONTROL_SEMANTICS, registry, registry_hash
+from basics.controls import CONTROL_SEMANTICS, registry, registry_hash, feature_registry_hash, registration_control
 from basics.masking import supervision_mask, acoustic_supervision_mask
 from training.distributed import DistributedContext, RankBatchSampler
 from training.batch_transport import HostBatch, transfer_batch
@@ -216,7 +216,7 @@ def inspect_prepared_data(config: Config, *, progress=None) -> PreparedInventory
                         raise ValueError(f"{split}.jsonl:{line_number} 缺少 uid/dataset/singer/group/feature 字符串")
                     if "audio_spec" in record and record["audio_spec"] != config.audio:
                         raise ValueError(f"{record['uid']} 的 prepared audio_spec 与训练音频配置不一致")
-                    if record.get("registry_hash") != registry_hash():
+                    if record.get("registry_hash") != feature_registry_hash():
                         raise ValueError(f"{record['uid']} 的 prepared 控制契约已变更，请迁移旧二值化数据")
                     if "table_fingerprint" in record and record["table_fingerprint"] != tables_digest:
                         raise ValueError(f"{record['uid']} 的 prepared 词表指纹与当前固定映射不一致")
@@ -323,7 +323,9 @@ def inspect_prepared_data(config: Config, *, progress=None) -> PreparedInventory
             anchor.close()
     data["fingerprint"] = stable_hash(data)
     metadata = {"config": config.to_dict(), "config_hash": stable_hash(config.to_dict()),
-                "registry": registry(), "registry_hash": registry_hash(), "vocabularies": tables,
+                "registration_control": registration_control(),
+                "registry": registry(config.model.registration_control_revision),
+                "registry_hash": registry_hash(config.model.registration_control_revision), "vocabularies": tables,
                 "vocabulary_hashes": {name: stable_hash(table) for name, table in tables.items()},
                 "data": data,
                 "supervision_coverage": {split: splits[split]["supervision_coverage"] for split in ("train", "valid")},
@@ -1041,6 +1043,8 @@ class TrainingRunner:
         payload = read_checkpoint(reference)
         teacher = config_from_dict(payload['config'])
         if (teacher.task != 'variance' or teacher.audio != self.config.audio or payload['step'] < 1
+                or teacher.model.registration_control_revision != self.config.model.registration_control_revision
+                or payload['registry_hash'] != registry_hash(teacher.model.registration_control_revision)
                 or any(payload[name] != values for name, values in self.prepared.tables.items())):
             raise CheckpointError('冻结 Variance 的任务、时基或映射表不匹配')
         teacher_data = payload['metadata']['data']
@@ -1428,7 +1432,7 @@ class TrainingRunner:
         return {"format_version": FORMAT_VERSION, "kind": "training", "step": self.progress["step"],
                 "model": self.model.state_dict(), "ema": self.ema.shadow, "ema_state": self.ema.metadata(),
                 "config": self.config.to_dict(), "vocabulary": tables["vocabulary"],
-                "speakers": tables["speakers"], "languages": tables["languages"], "registry_hash": registry_hash(),
+                "speakers": tables["speakers"], "languages": tables["languages"], "registry_hash": registry_hash(self.config.model.registration_control_revision),
                 "optimizer": self.optimizer.state_dict(),
                 "optimizer_parameter_names": [name for name, _ in self._parameters()],
                 "scheduler": self.scheduler.state_dict(), "scaler": self.scaler.state_dict(),
@@ -1763,7 +1767,8 @@ class TrainingRunner:
                     from training.identity_state_dropout import apply_identity_state_dropout
                     batch = apply_identity_state_dropout(
                         batch, probability=value.acoustic_identity_state_dropout, seed=value.seed,
-                        rank=self.distributed.rank, seen_microbatches=self.progress['seen_microbatches'])
+                        rank=self.distributed.rank, seen_microbatches=self.progress['seen_microbatches'],
+                        registration_control_revision=self.config.model.registration_control_revision)
                     if value.acoustic_identity_language_augmentation > 0.:
                         # 只在训练扰动冗余整句语言ID；各语种音素token仍保存真实
                         # 发音内容。独立计数随机流不改变原Flow/Dropout随机序列。
@@ -2026,7 +2031,7 @@ class TrainingRunner:
                               resume_execution=self.resume_execution,
                               waveform_samples=self.waveform_sample_size or 0,
                               data_fingerprint=self.prepared.metadata["data"]["fingerprint"],
-                              registry_hash=registry_hash(), log=_relative(self.logger.path),
+                              registry_hash=registry_hash(self.config.model.registration_control_revision), log=_relative(self.logger.path),
                               supervision_coverage={split: self.prepared.metadata["data"]["splits"][split]["supervision_coverage"]
                                               for split in ("train", "valid")})
             value = self.config.training
@@ -2175,7 +2180,7 @@ def _dry_run(config: Config, resume: str | Path | None) -> dict[str, Any]:
     checkpoint = read_checkpoint(resume) if resume is not None else None
     if checkpoint is not None:
         if (config_from_dict(checkpoint["config"]).to_dict() != config.to_dict()
-                or checkpoint["registry_hash"] != registry_hash()):
+                or checkpoint["registry_hash"] != registry_hash(config.model.registration_control_revision)):
             raise CheckpointError("dry-run 恢复文件的配置或 registry 与当前工程不一致")
     tables, provisional = {}, []
     for name, path in paths.items():

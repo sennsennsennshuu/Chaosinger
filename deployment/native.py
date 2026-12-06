@@ -11,7 +11,8 @@ import uuid
 import torch
 
 from basics.config import PROJECT_ROOT, project_path
-from basics.controls import CONTROL_SEMANTICS, registry_hash
+from basics.controls import CONTROL_SEMANTICS, registry_hash, registration_control, registration_revision
+from utils.checkpoint import stable_hash
 
 
 def sha256_file(path: Path) -> str:
@@ -27,7 +28,7 @@ def verify_bundle(checkpoint: Path) -> dict[str, Any] | None:
     if not file.is_file():
         return None
     manifest = json.loads(file.read_text(encoding='utf-8'))
-    if manifest.get('schema_version') != 2 or manifest.get('registry_hash') != registry_hash():
+    if manifest.get('schema_version') != 2 or manifest.get('registry_hash') != registry_hash(registration_revision(manifest.get('registration_control'))):
         raise ValueError('部署包格式/声乐参数契约无效')
     files = manifest.get('files')
     if not isinstance(files, dict) or checkpoint.name not in files:
@@ -59,11 +60,14 @@ def export_bundle(checkpoint_path: str, output_dir: str, include_vocoder: bool =
     try:
         weights = payload.get('ema') or payload['model']
         compact = {'format_version': 1, 'kind': 'inference', 'step': payload['step'],
-            'config': payload['resolved_config'].to_dict(), 'registry_hash': registry_hash(),
+            'config': payload['resolved_config'].to_dict(), 'registry_hash': registry_hash(payload['resolved_config'].model.registration_control_revision),
             **{name: payload[name] for name in ('vocabulary', 'speakers', 'languages')},
             'model': {name: value.detach().cpu() for name, value in weights.items()}, 'ema': None,
             'metadata': {'source_checkpoint_sha256': sha256_file(source),
-                         'control_semantics': CONTROL_SEMANTICS}}
+                         'control_semantics': CONTROL_SEMANTICS,
+                         'registration_control': registration_control(),
+                         'registry_hash': registry_hash(),
+                         'config_hash': stable_hash(payload['resolved_config'].to_dict())}}
         with (stage / 'model.pt').open('wb') as handle:
             torch.save(compact, handle)
             handle.flush()
@@ -94,7 +98,9 @@ def export_bundle(checkpoint_path: str, output_dir: str, include_vocoder: bool =
                     shutil.copy2(path, vocoder / name)
             vocoder_file = 'vocoder/model.ckpt'
         manifest = {'schema_version': 2, 'interface': 'Python: inference.native.Singer',
-            'registry_hash': registry_hash(), 'training_step': payload['step'],
+            'registry_hash': registry_hash(payload['resolved_config'].model.registration_control_revision),
+            'registration_control': registration_control(payload['resolved_config'].model.registration_control_revision),
+            'training_step': payload['step'],
             'audio': payload['resolved_config'].audio, 'vocoder': vocoder_file,
             'requires_project_source': True, 'requires_python': '3.15',
             'files': {p.relative_to(stage).as_posix(): sha256_file(p) for p in stage.rglob('*') if p.is_file()}}

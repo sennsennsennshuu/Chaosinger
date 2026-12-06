@@ -13,7 +13,7 @@ import soundfile as sf
 import torch
 
 from basics.config import PROJECT_ROOT, config_from_dict, project_path
-from basics.controls import CONTROL_NAMES, CONTROL_SEMANTICS, denormalize_array, registry_hash
+from basics.controls import CONTROL_NAMES, CONTROL_SEMANTICS, denormalize_array, registry_hash, registration_control, require_registration_compatible
 from inference.native_score import load_score, plan_score
 from modules.neural.model import NeuralSinger
 from modules.vocoders.pc_nsf import PCNSFHiFiGAN
@@ -68,10 +68,25 @@ def read_inference_checkpoint(path: str) -> dict[str, Any]:
     config_data = payload.get('config', metadata.get('config'))
     if not isinstance(config_data, dict):
         raise ValueError('checkpoint 缺少版本化配置')
+    if type(config_data.get('model', {}).get('registration_control_revision')) is not int or config_data['model']['registration_control_revision'] != 2:
+        raise ValueError('旧或缺失声区revision的checkpoint不能由新正式程序加载；请使用2.3.5')
+    if payload.get('kind') == 'inference':
+        require_registration_compatible(metadata.get('registration_control'))
+        if (metadata.get('registry_hash') != registry_hash()
+                or metadata.get('config_hash') != hashlib.sha256(json.dumps(config_data, sort_keys=True, ensure_ascii=False,
+                    separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()):
+            raise ValueError('新checkpoint的原始saved config与metadata声区身份不一致')
+    from modules.neural.registration_contract import validate_registration_weights
+    for key in ('model', 'ema'):
+        if payload.get(key) is not None:
+            validate_registration_weights(payload[key])
     config = config_from_dict(config_data)
     declared_hash = payload.get('registry_hash', metadata.get('registry_hash'))
-    if declared_hash != registry_hash():
+    if declared_hash != registry_hash(config.model.registration_control_revision):
         raise ValueError('checkpoint 原生声乐参数契约不匹配，拒绝同维度但不同语义的加载')
+    bundle = verify_bundle(file)
+    if bundle is not None:
+        require_registration_compatible(bundle.get('registration_control'), config.model.registration_control_revision)
     if type(payload.get('step')) is not int or payload['step'] < 1:
         raise ValueError('checkpoint 没有已完成的训练步；不能把随机初始化作为可用歌唱模型')
     nested = metadata.get('vocabularies', {})
@@ -155,6 +170,7 @@ class Singer:
             'flow_active': use_flow,
             'samples': len(audio), 'peak': float(np.abs(audio).max(initial=0)),
             'control_semantics': CONTROL_SEMANTICS,
+            'registration_control': registration_control(self.config.model.registration_control_revision),
             'scope': 'neural_generation; quality_requires_independent_listening_and_holdout_validation'}
         return audio, report, state
 

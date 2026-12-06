@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from basics.config import PROJECT_ROOT, config_from_dict, project_path
-from basics.controls import STATE_DIM, registry_hash
+from basics.controls import STATE_DIM, registry_hash, feature_registry_hash, registration_control, registration_revision, require_registration_compatible
 from training.data import PreparedDataset, collate_batch, table_fingerprint
 from utils.checkpoint import (CheckpointError, contained_path, file_sha256,
                               preserve_rng_state, read_checkpoint, stable_hash)
@@ -29,7 +29,7 @@ from utils.shared_features import (ACOUSTIC_FOOTER_BYTES, base_feature_identity,
                                   reflink_feature_base, seal_acoustic_region)
 
 
-CACHE_SCHEMA = 'chaosinger.acoustic_cache.v1'
+CACHE_SCHEMA = 'chaosinger.acoustic_cache.v2'
 CONDITION_FIELDS = ('state', 'f0', 'voiced', 'voiced_logits', 'f0_continuous')
 CACHED_FIELDS = tuple(f'cached_{name}' for name in CONDITION_FIELDS)
 _PREPARE = 'python -m scripts.prepare_training_cache --config configs/acoustic.yaml --device cpu'
@@ -146,7 +146,7 @@ def _collect_base(config, *, waveform: bool, verified_data=None):
                              'features_sha256': stable_hash(descriptors)}
         if _identity(manifest) != before:
             raise ValueError('建立缓存绑定期间 manifest 发生变化')
-    result = {'audio': dict(config.audio), 'registry_hash': registry_hash(),
+    result = {'audio': dict(config.audio), 'registry_hash': feature_registry_hash(),
               'table_fingerprint': table_fingerprint(tables), 'splits': splits, 'containers': containers}
     if waveform:
         from training.split_data import inspect_analysis
@@ -174,7 +174,8 @@ def _teacher_description(config, base, tables, *, relocated_analysis=None):
     payload = read_checkpoint(reference)
     teacher = config_from_dict(payload['config'])
     if (teacher.task != 'variance' or teacher.audio != config.audio or payload['step'] < 1
-            or payload['registry_hash'] != registry_hash()
+            or payload['registry_hash'] != registry_hash(teacher.model.registration_control_revision)
+            or teacher.model.registration_control_revision != config.model.registration_control_revision
             or any(payload[name] != values for name, values in tables.items())):
         raise CheckpointError('冻结 Variance 的任务、时基、registry 或映射表不匹配')
     teacher_data = payload['metadata']['data']
@@ -256,10 +257,11 @@ def _binding(config, *, waveform, verified_data=None, published_analysis=None,
     binding = {'schema': CACHE_SCHEMA, 'base': base, 'teacher': teacher, 'waveform': waveform,
                'inference': {'precision': 'float32', 'batch_size': 1, 'eval': True,
                              'torch': producer_torch, 'code': code}}
+    binding['registration_control'] = registration_control()
     return binding, tables, records
 
 
-def _validate_arrays(arrays, frames, hop, *, waveform):
+def _validate_arrays(arrays, frames, hop, *, waveform, registration_control_revision=2):
     expected = set(CONDITION_FIELDS) | ({'waveform'} if waveform else set())
     if set(arrays) != expected:
         raise ValueError(f'缓存字段缺失或多余：需要 {sorted(expected)}')
@@ -271,6 +273,10 @@ def _validate_arrays(arrays, frames, hop, *, waveform):
             raise ValueError(f'缓存 {name} 必须是 {dtype} {shape}')
         if value.dtype.kind == 'f' and not np.isfinite(value).all():
             raise ValueError(f'缓存 {name} 含 NaN/Inf')
+    registration_control(registration_control_revision)
+    values = arrays['state'][:, 12:16]
+    if ((values < 0.) | (values > 1.)).any():
+        raise ValueError('缓存独立声区强度必须在[0,1]；不接受NaN/重标数据')
     if ((arrays['f0'] < 0).any() or (arrays['f0_continuous'] <= 0).any()
             or not np.array_equal(arrays['f0'] > 0, arrays['voiced'])
             or not np.array_equal(arrays['f0'][arrays['voiced']], arrays['f0_continuous'][arrays['voiced']])):
@@ -290,10 +296,13 @@ def _read_metadata(reader):
     from training.data import _unique_object
 
     metadata = json.loads(reader.text_attribute('acoustic_cache_metadata'), object_pairs_hook=_unique_object)
+    if not isinstance(metadata, dict) or metadata.get('schema') != CACHE_SCHEMA:
+        raise ValueError('新正式程序只接受独立声区v2条件缓存，旧缓存不能迁移标签')
     if (not isinstance(metadata, dict) or metadata.get('schema') != CACHE_SCHEMA
             or metadata.get('status') != 'ready' or not isinstance(metadata.get('binding'), dict)
             or metadata.get('binding_sha256') != stable_hash(metadata['binding'])):
         raise ValueError('缓存元数据损坏或未完成')
+    require_registration_compatible(metadata['binding'].get('registration_control'))
     level = reader.waveform_deflate
     if level:
         storage = metadata.get('storage')
@@ -318,17 +327,13 @@ class AcousticCacheReader:
         self.reader = IndexedFeatureReader(path, region=region, allow_waveform_deflate=region is not None)
         try:
             self.metadata = _read_metadata(self.reader)
+            require_registration_compatible(self.metadata['binding'].get('registration_control'),
+                registration_revision(binding.get('registration_control')))
             self.execution_compatibility = None
             if self.metadata['binding'] != binding:
-                # 原始绑定和条件数组保持不动；仅接受有独立逐值证据的精确执行重构。
-                # helper 对其它字段仍做完整相等检查，未知源码或真实教师变化仍失败。
-                from training.acoustic_cache_execution_identity import verify_execution_compatibility
-                try:
-                    self.execution_compatibility = verify_execution_compatibility(
-                        self.metadata['binding'], binding, PROJECT_ROOT)
-                except ValueError as cause:
-                    # 保留既有调用方依赖的错误类型/文字，原因链说明具体兼容拒绝。
-                    raise ValueError('离线缓存与当前基础数据、冻结教师权重、阈值或预测实现不匹配') from cause
+                # 新产品只接受精确的新教师/合同/源码身份；不走旧执行兼容白名单，
+                # 更不能改缓存标签或旧数组。源码或生产者改变后必须显式重建。
+                raise ValueError('独立声区缓存与当前基础数据、教师或源码不匹配；拒绝旧兼容和改标签迁移')
             expected = {row['uid']: row for rows in records.values() for row in rows}
             if self.reader.header['count'] != len(expected) or self.metadata.get('count') != len(expected):
                 raise ValueError('离线缓存 UID 数量不完整')
@@ -348,7 +353,8 @@ class AcousticCacheReader:
     def read(self, row):
         arrays = self.reader.read(_index_key(row['uid']), uid=row['uid'])
         _validate_arrays(arrays, row['num_frames'], self.binding['base']['audio']['hop_size'],
-                         waveform=self.binding['waveform'])
+                         waveform=self.binding['waveform'],
+                         registration_control_revision=registration_revision(self.binding.get('registration_control')))
         return arrays
 
     def close(self):
@@ -386,6 +392,7 @@ def _contract(config, *, refresh=False, verified_data=None):
         raise FileNotFoundError(f'{_relative(path)} 缺少已封口的 Acoustic 条件；请先执行：{_PREPARE}')
     with IndexedFeatureReader(path, region=region, allow_waveform_deflate=region is not None) as reader:
         metadata = _read_metadata(reader)
+    require_registration_compatible(metadata['binding'].get('registration_control'), config.model.registration_control_revision)
     waveform = metadata['binding'].get('waveform')
     if type(waveform) is not bool or (config.loss.waveform > 0. and not waveform):
         raise ValueError('当前波形损失需要包含真实乐句 waveform 的离线缓存')
@@ -473,6 +480,7 @@ class CachedVarianceConditions:
 
     def __init__(self, metadata):
         binding = metadata.get('binding', metadata)
+        self.registration_control_revision = registration_revision(binding.get('registration_control'))
         self.voicing_logit_threshold = float(binding['teacher']['voicing_logit_threshold'])
         if not math.isfinite(self.voicing_logit_threshold):
             raise ValueError('缓存清浊阈值必须有限')
@@ -641,7 +649,8 @@ def _prepare_locked(config, output, device, waveform, replace, progress, reflink
                     arrays = {name: predicted[name][0].detach().cpu().numpy().copy() for name in CONDITION_FIELDS}
                     if waveform:
                         arrays['waveform'] = item['waveform'].numpy().copy()
-                    _validate_arrays(arrays, row['num_frames'], config.audio['hop_size'], waveform=waveform)
+                    _validate_arrays(arrays, row['num_frames'], config.audio['hop_size'], waveform=waveform,
+                                     registration_control_revision=config.model.registration_control_revision)
                     mask = batch['frame_mask'][0].cpu().numpy()
                     rest = batch['note_rest'][0].cpu().numpy()
                     expected_voice = (arrays['voiced_logits'] >= description['voicing_logit_threshold']) & mask & ~rest

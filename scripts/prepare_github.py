@@ -26,12 +26,18 @@ CONFIG_FILES = frozenset(f'configs/{name}.yaml' for name in
 DIRECTORY_MARKERS = frozenset(('artifacts/.gitkeep', 'checkpoints/.gitkeep', 'data/.gitkeep'))
 EXTRA_FILES = DIRECTORY_MARKERS | frozenset(('scripts/setup_env.ps1', 'samples/example_score.json',
                          'samples/datasets_custom.yaml', 'docs/github_upload.md',
+                         'docs/registration_independent_v2.md',
                          'test/__init__.py', 'test/test_github_release.py',
                          'test/test_checkpoint_retention.py',
                          'test/test_speaker_population_export.py',
                          'test/test_speaker_base_training.py',
                          'test/test_training_upgrade.py', 'test/test_indexed_training.py',
-                         'test/test_native_system.py'))
+                         'test/test_native_system.py',
+                         'test/test_registration_v2_fixtures.py',
+                         'test/test_registration_v2_suite.py',
+                         'test/test_registration_independent_v2.py',
+                         'test/test_registration_v2_rejection.py',
+                         'test/test_registration_v2_export.py'))
 PRIVATE_PARTS = frozenset(('artifacts', 'checkpoints', 'data', 'env', 'runtime', 'output',
                            '__pycache__', '.tmp', '.cache', 'bundles', '.git'))
 PRIVATE_SOURCE_FILES = frozenset(('training/singing_texture_adoption.py',))

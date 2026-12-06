@@ -28,12 +28,12 @@ def validate_acoustic_identity_manifest(manifest: dict) -> int:
     if type(revision) is not int or revision not in (0, 1, 2):
         raise ValueError('声学身份版本必须为整数0、1或2')
     interface = manifest.get('interface')
+    if manifest.get('task') != 'acoustic' or interface != 'chaosinger.v2.onnx.acoustic.v4':
+        raise ValueError('新正式声库只接受Acoustic v4独立声区接口')
+    from basics.controls import require_registration_compatible
+    require_registration_compatible(manifest.get('controls', {}).get('registration_control'))
     if revision == 0:
-        if interface == 'chaosinger.v2.onnx.acoustic.v3':
-            raise ValueError('Acoustic v3必须显式声明身份版本1')
         return revision
-    if manifest.get('task') != 'acoustic' or interface != 'chaosinger.v2.onnx.acoustic.v3':
-        raise ValueError('共享声学身份版本1仅支持Acoustic v3接口')
     embeddings = manifest.get('speaker_embeddings', {})
     expected = (['encoder', 'acoustic'] + (['phonator_film'] if revision == 2 else [])
                 + (['flow'] if manifest.get('flow_steps', 0) else []))

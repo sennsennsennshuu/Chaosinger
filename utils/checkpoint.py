@@ -235,9 +235,21 @@ def _check_public_payload(payload: Any) -> None:
         raise CheckpointError(f"checkpoint 缺少公共根键：{sorted(required - set(payload))}")
     if type(payload["step"]) is not int or payload["step"] < 0:
         raise CheckpointError("checkpoint 步数无效")
+    from basics.controls import registry, registry_hash, require_registration_compatible
+    model_config = payload.get('config', {}).get('model', {})
+    if (type(model_config.get('registration_control_revision')) is not int
+            or model_config['registration_control_revision'] != 2 or payload.get('registry_hash') != registry_hash()):
+        raise CheckpointError('新正式程序只接受显式registration_control_revision=2的checkpoint；旧声库请使用2.3.5')
     metadata = payload["metadata"]
+    if isinstance(metadata, dict) and metadata.get('registry') != registry():
+        raise CheckpointError('checkpoint声区注册表不是新正式revision2合同')
     if not isinstance(metadata, dict):
         raise CheckpointError("checkpoint metadata 必须是映射")
+    require_registration_compatible(metadata.get('registration_control'))
+    from modules.neural.registration_contract import validate_registration_weights
+    for key in ('model', 'ema'):
+        if payload.get(key) is not None:
+            validate_registration_weights(payload[key])
     _check_metadata(metadata, metadata)
     for key in ("config", "registry_hash"):
         if stable_hash(payload[key]) != stable_hash(metadata[key]):

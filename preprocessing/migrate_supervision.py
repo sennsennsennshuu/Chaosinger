@@ -14,7 +14,7 @@ from uuid import uuid4
 import numpy as np
 
 from basics.config import Config, PROJECT_ROOT, config_fingerprint, project_path
-from basics.controls import registry_hash
+from basics.controls import feature_registry_hash as registry_hash
 from preprocessing.adapters import _resolve_identity, relative_project_path
 from preprocessing.migrate_indexed import _json, _stat
 from preprocessing.pipeline import _GENERATOR, _existing_build_is_owned, _load_sources, _publish

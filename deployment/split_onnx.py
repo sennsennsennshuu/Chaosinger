@@ -4,13 +4,13 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from basics.controls import CATEGORIES, CONTINUOUS, CONTROL_DIM, REGISTRATION_WEIGHTS
+from basics.controls import CATEGORIES, CONTINUOUS, CONTROL_DIM, REGISTRATION_STRENGTHS
 from basics.vocal_outputs import VARIANCE_OUTPUT_NAMES
 from deployment.onnx import _BATCH_FIELDS, _OVERRIDE_FIELDS
 from modules.neural.acoustic_waveform import render_acoustic_waveform
 
 
-_VARIANCE_OVERRIDES = tuple(REGISTRATION_WEIGHTS if name == 'registration' else name for name in _OVERRIDE_FIELDS)
+_VARIANCE_OVERRIDES = _OVERRIDE_FIELDS
 
 
 class VarianceGraph(nn.Module):
@@ -20,15 +20,17 @@ class VarianceGraph(nn.Module):
         super().__init__()
         self.model = model
         self.frozen_speaker = frozen_speaker
+        self.registration_control_revision = model.config.model.registration_control_revision
+        self.override_names = _OVERRIDE_FIELDS
         self.input_names = tuple(name for name in _BATCH_FIELDS
-                                 if name != 'speaker_id' or frozen_speaker is None) + _VARIANCE_OVERRIDES
+                                 if name != 'speaker_id' or frozen_speaker is None) + self.override_names
 
     def forward(self, *arguments):
         inputs = dict(zip(self.input_names, arguments, strict=True))
         batch = {name: inputs[name] for name in _BATCH_FIELDS if name in inputs}
         if self.frozen_speaker is not None:
             batch['speaker_id'] = torch.full_like(batch['language_id'], self.frozen_speaker)
-        values = self.model.predict(batch, {name: inputs[name] for name in _VARIANCE_OVERRIDES})
+        values = self.model.predict(batch, {name: inputs[name] for name in self.override_names})
         # 已编辑的 mel2ph 原样进入表现模型。时长头输出供下一次布局选择，
         # 不在图内重算编辑器提供的音素边界。
         duration = torch.expm1(values['duration_logits'].float().clamp(0., 10.)).clamp_min(1e-4)
@@ -52,6 +54,7 @@ class AcousticGraph(nn.Module):
                  expose_source_filter=False):
         super().__init__()
         self.model, self.steps, self.use_flow = model, steps, use_flow
+        self.registration_control_revision = model.config.model.registration_control_revision
         self.acoustic_identity_revision = getattr(model.config.model, 'acoustic_identity_revision', 0)
         if self.acoustic_identity_revision in (1, 2):
             # 导出不另建歌手表或二次叠加；严格复用核心render_external中的
@@ -117,9 +120,9 @@ def prepare_examples(model, examples):
             # 测试同时覆盖连续声区混合；此处权重仅用于工程数值验收。
             state[..., CONTROL_DIM:CONTROL_DIM + 4] = torch.tensor([.2, .3, .4, .1])
             example['condition_state'] = state
-    elif model.config.task == 'variance':
+    elif model.config.task in ('variance', 'unified'):
         for example in examples:
-            mask = example['registration_mask'].bool() & example['frame_mask']
-            example['registration_mask'] = mask.to(torch.float32)
-            mixture = torch.tensor([.2, .3, .4, .1], dtype=torch.float32)
-            example[REGISTRATION_WEIGHTS] = mixture * mask.unsqueeze(-1)
+            mask = example['frame_mask'][..., None]
+            example['registration_mask'] = example['registration_mask'] * mask
+            # 多轴满值与显式零都是有效操作，样例不执行sum=1归一化。
+            example[REGISTRATION_STRENGTHS] = torch.tensor([1., 1., 0., .6]) * example['registration_mask']

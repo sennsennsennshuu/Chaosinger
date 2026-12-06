@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from basics.controls import CATEGORIES, CONTROL_DIM, STATE_DIM
+from basics.controls import CATEGORIES, CONTROL_DIM, STATE_DIM, neutral_state_values
 from basics.masking import acoustic_supervision_mask
 from modules.neural.blocks import (SequenceStack, apply_mask, control_envelope,
                                    cycle_envelope, lowpass_sequence)
@@ -31,6 +31,8 @@ class ScoreEncoder(nn.Module):
         if min(vocabulary - 1, speakers, languages) < 1:
             raise ValueError('需要含 padding 的音素词表和至少一个歌手/语言')
         self.config = config
+        from modules.neural.registration_contract import attach_registration_contract
+        attach_registration_contract(self, config.model.registration_control_revision)
         width = config.model.hidden_size
         self.phone = nn.Embedding(vocabulary, width, padding_idx=0)
         self.speaker = nn.Embedding(speakers, width)
@@ -176,9 +178,12 @@ class VarianceSinger(ScoreEncoder):
         # 仍参与求导，不能以no_grad或detach载波输出代替输入detach。
         carrier_content = (content.detach() if self.config.model.variance_carrier_branch_revision == 3
                            else content)
-        code = state_code(self.prior(carrier_content, mask))
+        distribution = self.prior(carrier_content, mask)
+        code = state_code(distribution, registration_control_revision=self.config.model.registration_control_revision)
         if self.legacy_prior is not None:
-            fixed = state_code(self.legacy_prior(content, mask))
+            fixed_distribution = self.legacy_prior(content, mask)
+            fixed = state_code(fixed_distribution,
+                               registration_control_revision=self.config.model.registration_control_revision)
             code = torch.cat((fixed[..., :10], code[..., 10:12], fixed[..., 12:]), -1)
         code = self._override(code, overrides)
         stride = max(1, round(.25 * self.config.audio['sample_rate'] / self.config.audio['hop_size']))
@@ -234,6 +239,9 @@ class VarianceSinger(ScoreEncoder):
                 'duration_logits': duration, 'state': overrides_state,
                 'base_cents': base, 'transition_cents': slide, 'vibrato_cents': vibrato,
                 'proxy': self.acoustic_proxy(planner_code[..., :CONTROL_DIM]).float()}
+        # 仅内部一致性目标读取实际声区分支的logits，不改变公开图输出。
+        source = fixed_distribution if self.legacy_prior is not None else distribution
+        result['registration_logits'] = source['registration_logits']
         if revision:
             # 仅训练/开发读取；公开ONNX仍是原27组输出，没有增加图输入。
             result['vibrato_phase'] = phase
@@ -322,8 +330,7 @@ class AcousticSinger(ScoreEncoder):
         nn.init.normal_(self.source_filter.weight, std=.01)
         # 未提供唱法状态时使用注册表中立点。它是外部条件默认值，无人工声乐标签。
         from basics.controls import CONTINUOUS
-        neutral = [2. * (item.neutral - item.lower) / (item.upper - item.lower) - 1. for item in CONTINUOUS]
-        state = torch.tensor(neutral + [1. / len(items) for items in CATEGORIES.values() for _ in items])
+        state = torch.tensor(neutral_state_values(m.registration_control_revision))
         self.register_buffer('neutral_state', state, persistent=False)
         if m.acoustic_identity_revision in (1, 2):
             # 使用现有speaker表，而非创建第二份可独立漂移的身份表。

@@ -8,8 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from basics.config import Config
-from basics.controls import (CATEGORIES, CONTINUOUS, CONTROL_DIM, REGISTRATION_WEIGHTS,
-                             REGISTRATION_WEIGHT_TOLERANCE, STATE_DIM)
+from basics.controls import (CATEGORIES, CONTINUOUS, CONTROL_DIM, REGISTRATION_STRENGTHS, STATE_DIM)
 from basics.masking import acoustic_supervision_mask
 from modules.neural.blocks import (SequenceStack, TimeEmbedding, apply_mask, expand_sequence,
                                    control_envelope, cycle_envelope, lowpass_sequence, pool_sequence)
@@ -17,7 +16,7 @@ from modules.optimizer import AdamWLinear
 
 
 class StateHead(nn.Module):
-    """所有音频反演信息都必须穿过这 12 条连续轴和两组声乐类别。"""
+    """所有音频反演信息都必须穿过这12条连续轴、4条独立声区强度和起音类别。"""
     def __init__(self, config, audio_input: int = 0):
         super().__init__()
         self.stride = config.state_stride
@@ -48,11 +47,16 @@ class StateHead(nn.Module):
                 'registration_logits': self.registration(hidden), 'onset_logits': self.onset(hidden)}
 
 
-def state_code(distribution: dict[str, torch.Tensor], sample: bool = False) -> torch.Tensor:
+def state_code(distribution: dict[str, torch.Tensor], sample: bool = False, *,
+               registration_control_revision: int = 2) -> torch.Tensor:
     mean = distribution['mean']
     if sample:
         mean = mean + distribution['logstd'].exp().to(mean.dtype) * torch.randn_like(mean)
-    return torch.cat((mean.tanh(), distribution['registration_logits'].softmax(-1),
+    if type(registration_control_revision) is not int or registration_control_revision != 2:
+        raise ValueError('新正式模型只支持独立声区revision2')
+    # 四轴没有共享分母，互不争夺强度；起音仍是互斥的softmax。
+    registration = distribution['registration_logits'].sigmoid()
+    return torch.cat((mean.tanh(), registration,
                       distribution['onset_logits'].softmax(-1)), -1)
 
 
@@ -112,6 +116,8 @@ class NeuralSinger(nn.Module):
         if min(vocab_size - 1, num_speakers, num_languages) < 1:
             raise ValueError('需要含 padding 的音素词表和至少一个歌手/语言')
         self.config = config
+        from modules.neural.registration_contract import attach_registration_contract
+        attach_registration_contract(self, config.model.registration_control_revision)
         m = config.model
         width, mel_bins = m.hidden_size, config.audio['num_mels']
         self.phone = nn.Embedding(vocab_size, width, padding_idx=0)
@@ -242,7 +248,9 @@ class NeuralSinger(nn.Module):
         observed = torch.cat(((batch['mel'] - self.config.model.mel_mean) / self.config.model.mel_std,
                               observed_cents.unsqueeze(-1), batch['voiced'].unsqueeze(-1).float()), -1)
         posterior = self.posterior(content, mask, apply_mask(observed, mask))
-        prior_code, posterior_code = state_code(prior), state_code(posterior, sample_posterior)
+        revision = self.config.model.registration_control_revision
+        prior_code = state_code(prior, registration_control_revision=revision)
+        posterior_code = state_code(posterior, sample_posterior, registration_control_revision=revision)
         prior_render = self.render(content, prior_code, batch)
         posterior_render = self.render(content, posterior_code, batch)
         prior_code, posterior_code = prior_render['code'], posterior_render['code']
@@ -260,44 +268,46 @@ class NeuralSinger(nn.Module):
                 'state_posterior': posterior, 'log_duration': duration, 'flow_loss': flow_loss}
 
     def _override(self, code: torch.Tensor, values: dict[str, torch.Tensor] | None) -> torch.Tensor:
+        """逐轴覆盖实际生成状态；不广播mask、不重缩放、不补剩余配额。"""
         if not values:
             return code
+        if 'registration_weights' in values or 'registration' in values:
+            raise ValueError('新正式模型只允许registration_strengths，拒绝旧声区权重/类别')
         result = code.clone()
+        exporting = torch.onnx.is_in_onnx_export()
         if 'controls' in values:
             target, mask = values['controls'].to(code), values['control_mask'].to(code)
-            if target.shape != code[..., :CONTROL_DIM].shape or mask.shape != target.shape:
-                raise ValueError('覆盖控制的维度/时间轴不一致')
-            if not torch.isfinite(target).all() or (target.abs() > 1).any() or ((mask < 0) | (mask > 1)).any():
-                raise ValueError('归一化声乐参数/有效掩码超出范围')
+            if not exporting:
+                if target.shape != code[..., :CONTROL_DIM].shape or mask.shape != target.shape:
+                    raise ValueError('覆盖控制的维度/时间轴不一致')
+                if (not torch.isfinite(target).all() or not torch.isfinite(mask).all()
+                        or (target.abs() > 1).any() or ((mask < 0) | (mask > 1)).any()):
+                    raise ValueError('归一化声乐参数/有效掩码超出范围')
             result[..., :CONTROL_DIM] = result[..., :CONTROL_DIM] * (1 - mask) + target * mask
-        if REGISTRATION_WEIGHTS in values and 'registration' in values:
-            raise ValueError('不能同时给出连续声区权重和整数声区索引')
-        start = CONTROL_DIM
-        for name, choices in CATEGORIES.items():
-            if name == 'registration' and REGISTRATION_WEIGHTS in values:
-                target = values[REGISTRATION_WEIGHTS]
-                mask = values['registration_mask']
-                # 图内保持纯张量计算；公开 ONNX 的输入验证由宿主按同一契约执行。
-                if not torch.onnx.is_in_onnx_export():
-                    if (target.shape != (*code.shape[:2], len(choices)) or mask.shape != code.shape[:2]
-                            or not target.is_floating_point() or not mask.is_floating_point()):
-                        raise ValueError('声区权重或掩码的类型与时间轴不一致')
-                    if (not torch.isfinite(target).all() or not torch.isfinite(mask).all()
-                            or ((target < 0) | (target > 1)).any() or ((mask < 0) | (mask > 1)).any()
-                            or (((target.float().sum(dim=-1) - 1.).abs() > REGISTRATION_WEIGHT_TOLERANCE)
-                                & (mask > 0)).any()):
-                        raise ValueError('声区需要有限的凸权重与有效掩码')
-                mask = mask.unsqueeze(-1).to(code)
-                previous = result[..., start:start + len(choices)]
-                result[..., start:start + len(choices)] = previous * (1 - mask) + target.to(code) * mask
-            elif name in values:
-                index = values[name].to(device=code.device, dtype=torch.long)
-                mask = values[f'{name}_mask'].to(code)
-                if index.shape != code.shape[:2] or mask.shape != index.shape or ((index[mask > 0] < 0) | (index[mask > 0] >= len(choices))).any():
-                    raise ValueError(f'{name} 的类别索引/时间轴无效')
-                one_hot = F.one_hot(index.clamp_min(0), len(choices)).to(code)
-                result[..., start:start + len(choices)] = (result[..., start:start + len(choices)] * (1 - mask.unsqueeze(-1)) + one_hot * mask.unsqueeze(-1))
-            start += len(choices)
+        if REGISTRATION_STRENGTHS in values:
+            target, axis_mask = values[REGISTRATION_STRENGTHS], values['registration_mask']
+            if not exporting:
+                expected = (*code.shape[:2], 4)
+                if (target.shape != expected or axis_mask.shape != expected
+                        or not target.is_floating_point() or not axis_mask.is_floating_point()):
+                    raise ValueError('独立声区与逐轴mask必须为浮点[B,T,4]，禁止广播')
+                if (not torch.isfinite(target).all() or not torch.isfinite(axis_mask).all()
+                        or ((target < 0) | (target > 1)).any()
+                        or ((axis_mask != 0) & (axis_mask != 1)).any()):
+                    raise ValueError('图内声区必须有限且强度在[0,1]、mask为0/1；NaN仅允许在乐谱层')
+            result[..., 12:16] = torch.where(axis_mask.to(device=code.device).bool(), target.to(code), code[..., 12:16])
+        if 'onset' in values:
+            index, mask = values['onset'], values['onset_mask']
+            if not exporting:
+                if (index.dtype != torch.int64 or index.shape != code.shape[:2] or mask.shape != index.shape
+                        or not mask.is_floating_point() or not torch.isfinite(mask).all()
+                        or ((mask != 0) & (mask != 1)).any()
+                        or (((index < 0) | (index >= 3)) & mask.bool()).any()):
+                    raise ValueError('onset类别索引或mask无效')
+            active = mask.to(device=code.device).bool()
+            safe_index = torch.where(active, index.to(device=code.device), 0)
+            one_hot = F.one_hot(safe_index, 3).to(code)
+            result[..., 16:19] = torch.where(mask.to(device=code.device).bool().unsqueeze(-1), one_hot, code[..., 16:19])
         return result
 
     @torch.inference_mode()
@@ -308,7 +318,7 @@ class NeuralSinger(nn.Module):
         self._validate(batch)
         content, _ = self.encode_score(batch)
         prior = self.prior(content, batch['frame_mask'])
-        code = self._override(state_code(prior), overrides)
+        code = self._override(state_code(prior, registration_control_revision=self.config.model.registration_control_revision), overrides)
         rendered = self.render(content, code, batch)
         code = rendered['code']
         generator = torch.Generator(device=content.device).manual_seed(seed)

@@ -11,14 +11,14 @@ from typing import Any
 
 import torch
 
-from basics.controls import CATEGORIES, CONTINUOUS, STATE_DIM
+from basics.controls import CATEGORIES, CONTINUOUS, STATE_DIM, neutral_state_values
 
 
 DROPOUT_COUNT_KEY = '_identity_state_dropout_sentences'
 
 
 def apply_identity_state_dropout(batch: dict[str, Any], *, probability: float,
-                                 seed: int, rank: int, seen_microbatches: int) -> dict[str, Any]:
+                                 seed: int, rank: int, seen_microbatches: int, registration_control_revision: int = 2) -> dict[str, Any]:
     """用独立 Bernoulli 掩码逐句替换17个非载波轴，保持同一批次所有目标一致。
 
     这是单臂条件扰动，不复制句子、不改变损失分母或主批曝光。每个微批使用
@@ -54,9 +54,7 @@ def apply_identity_state_dropout(batch: dict[str, Any], *, probability: float,
     if selected_count == 0:
         return {**batch, DROPOUT_COUNT_KEY: 0}
     selected = selected.to(device=state.device)[:, None, None]
-    neutral = state.new_tensor(
-        [2. * (item.neutral - item.lower) / (item.upper - item.lower) - 1. for item in CONTINUOUS]
-        + [1. / len(items) for items in CATEGORIES.values() for _ in items])
+    neutral = state.new_tensor(neutral_state_values(registration_control_revision))
     changed = state.clone()
     # 不用整块where后再重写载波，直接保证载波有效帧的原始值和梯度路径不变。
     changed[..., :10] = torch.where(selected, neutral[:10], state[..., :10])
