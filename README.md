@@ -119,7 +119,7 @@ mask 独立表示是否覆盖，显式 0 与自动预测不同。起音仍采用
 新 VAR／ACO 导出接口分别为 `chaosinger.v2.onnx.variance.v4` 和
 `chaosinger.v2.onnx.acoustic.v4`，供 TLX 2.4.1 使用。旧凸权重声库仅由
 独立的 TLX 2.3.5 支持；旧 checkpoint、缓存与状态锚不能用于新流程，
-也不能通过修改清单冒充新声库。完整合同见 [docs/registration_independent_v2.md](docs/registration_independent_v2.md)。
+也不能通过修改清单冒充新声库。完整合同见 [docs/reference.md](docs/reference.md#一四轴独立声区正式合同revision-2)。
 
 关于这 19 维，必须明确以下限制：
 
@@ -182,7 +182,7 @@ py -3.15 -m venv env
 
 ## 源码准备与发布检查
 
-仓库附带发布说明 [docs/github_upload.md](docs/github_upload.md)，可先阅读其中的公开边界与检查项。在无外部模型权重的情况下，可直接运行公开打包审计与四轴独立声区 CPU/ONNX 合同验证：
+仓库附带参考文档 [docs/reference.md](docs/reference.md#二公开源码边界与发布检查)，可先阅读其中的公开边界与检查项。在无外部模型权重的情况下，可直接运行公开打包审计与四轴独立声区 CPU/ONNX 合同验证：
 
 ```powershell
 .\env\Scripts\python.exe -B -m unittest test.test_github_release -v
@@ -383,7 +383,7 @@ Windows x64 版 TuneLab 插件（.NET 8 / TuneLab 2.1.1 / SDK 1.1）通过 GitHu
 | `configs/` | 配置与示例配置 |
 | `deployment/` | 部署相关内容 |
 | `dictionaries/` | 词表相关资源 |
-| `docs/` | 公开文档（发布边界说明、四轴独立声区正式合同） |
+| `docs/` | 公开参考文档（`docs/reference.md`：四轴独立声区合同与发布边界） |
 | `inference/` | 推理侧实现 |
 | `modules/` | 模型与网络模块 |
 | `preprocessing/` | 预处理实现 |

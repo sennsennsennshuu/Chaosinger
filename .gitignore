@@ -72,8 +72,7 @@
 !/samples/datasets_custom.yaml
 !/docs/
 /docs/**
-!/docs/github_upload.md
-!/docs/registration_independent_v2.md
+!/docs/reference.md
 
 # 公开通用检查及其夹具；真实外部模型检查在使用者自备匹配资产后启用。
 # 不发布历史测试现场与研究目录。

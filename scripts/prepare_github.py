@@ -25,8 +25,7 @@ CONFIG_FILES = frozenset(f'configs/{name}.yaml' for name in
                          ('base', 'variance', 'acoustic', 'dataset'))
 DIRECTORY_MARKERS = frozenset(('artifacts/.gitkeep', 'checkpoints/.gitkeep', 'data/.gitkeep'))
 EXTRA_FILES = DIRECTORY_MARKERS | frozenset(('scripts/setup_env.ps1', 'samples/example_score.json',
-                         'samples/datasets_custom.yaml', 'docs/github_upload.md',
-                         'docs/registration_independent_v2.md',
+                         'samples/datasets_custom.yaml', 'docs/reference.md',
                          'test/__init__.py', 'test/test_github_release.py',
                          'test/test_checkpoint_retention.py',
                          'test/test_speaker_population_export.py',
