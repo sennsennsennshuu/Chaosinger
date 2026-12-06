@@ -1,4 +1,4 @@
-本 README 由 Qwen4-Max 编写。
+本 README 由 Qwen4-Max 编写，Gemini-4-Neon 修订更新。
 
 ```mermaid
 flowchart TB
@@ -119,7 +119,7 @@ mask 独立表示是否覆盖，显式 0 与自动预测不同。起音仍采用
 新 VAR／ACO 导出接口分别为 `chaosinger.v2.onnx.variance.v4` 和
 `chaosinger.v2.onnx.acoustic.v4`，供 TLX 2.4.1 使用。旧凸权重声库仅由
 独立的 TLX 2.3.5 支持；旧 checkpoint、缓存与状态锚不能用于新流程，
-也不能通过修改清单冒充新声库。完整合同见 `docs/registration_independent_v2.md`。
+也不能通过修改清单冒充新声库。完整合同见 [docs/registration_independent_v2.md](docs/registration_independent_v2.md)。
 
 关于这 19 维，必须明确以下限制：
 
@@ -155,7 +155,7 @@ runtime/dependencies/h5py/h5py-3.16.0-cp315-cp315-win_amd64.whl
 
 ### 2. 外部模型资产（本库不提供模型下载）
 
-外部模型请自行从对应上游项目获取，并**逐项核对许可与规格**（采样率、Mel 维度、hop、频带范围等）。来源见文末「来源与许可」。
+外部模型请自行从对应上游项目获取，并**逐项核对许可与规格**（采样率、Mel 维度、hop、频带范围等）。来源见文首 [来源与许可](#来源与许可)。
 
 在 `configs/base.yaml` 中配置：
 
@@ -182,13 +182,15 @@ py -3.15 -m venv env
 
 ## 源码准备与发布检查
 
-仓库附带发布说明 [docs/github_upload.md](docs/github_upload.md)，可先阅读其中的公开边界与检查项。对应的准备脚本：
+仓库附带发布说明 [docs/github_upload.md](docs/github_upload.md)，可先阅读其中的公开边界与检查项。在无外部模型权重的情况下，可直接运行公开打包审计与四轴独立声区 CPU/ONNX 合同验证：
 
 ```powershell
+.\env\Scripts\python.exe -B -m unittest test.test_github_release -v
+.\env\Scripts\python.exe -B -m test.test_registration_v2_suite
 .\env\Scripts\python.exe -m scripts.prepare_github
 ```
 
-该脚本用于**本地源码准备**，**不执行推送**。本地 TODO、历史 `use.md` 与研究文档不入库。
+`scripts.prepare_github` 用于**本地源码准备**，**不执行推送**。本地 TODO、历史 `use.md` 与研究文档不入库。
 
 ## 数据集配置
 
@@ -339,6 +341,7 @@ $teacher='checkpoints/my_variance/step_<实际保存步数>_<实际ID>.pt'
 | `--freeze_spk` | 与 `--export_spk` 二选一 |
 | `--emb_name` | 修改 embedding 文件名 |
 | `--vocoder_out` | 指定同级声码器输出目录 |
+| `--acoustic-reference` | 新版颤音 VAR 显式配对既有 ACO 目录；仅绑定图 SHA 并转换接收坐标，不复制 ACO |
 
 ## 合成推理
 
@@ -360,6 +363,15 @@ Copy-Item samples/example_score.json samples/score.json
 - 因此**不能**给 `scripts.infer` 传 `--device cuda` 或 `--steps`。
 - 底层原生训练路径可以使用 CUDA，这与上面的 ONNX 推理路径是两回事，不要混淆。
 
+## TuneLab 插件（GitHub Releases）
+
+Windows x64 版 TuneLab 插件（.NET 8 / TuneLab 2.1.1 / SDK 1.1）通过 GitHub Releases 单独发布，两个正式版本**互斥**，请按声库合同选择：
+
+- `chaosingerfortunelab-2.3.5.tlx`：**旧声库专版**（仅支持旧凸权重声库，不加载新独立声区声库）。
+- `chaosingerfortunelab-2.4.1.tlx`：**新独立声区专版**（仅支持 `revision 2` / VAR & ACO v4 导出声库）。
+
+安装包不含声库、RMVPE 或训练数据；配套构音与分析工具跟随原版 TuneLab 启动。
+
 ## 目录结构（公开路径）
 
 | 路径 | 内容 |
@@ -371,6 +383,7 @@ Copy-Item samples/example_score.json samples/score.json
 | `configs/` | 配置与示例配置 |
 | `deployment/` | 部署相关内容 |
 | `dictionaries/` | 词表相关资源 |
+| `docs/` | 公开文档（发布边界说明、四轴独立声区正式合同） |
 | `inference/` | 推理侧实现 |
 | `modules/` | 模型与网络模块 |
 | `preprocessing/` | 预处理实现 |

@@ -6,9 +6,11 @@
 ## 文件选择
 
 根目录 `.gitignore` 采用白名单：公开 Python 源码树、三份主配置及数据来源模板、
-词典、示例乐谱、指定检查和发布说明。本地 `configs/datasets.yaml` 不入库，
+词典、示例乐谱、指定检查和公开文档（`docs/github_upload.md` 与
+`docs/registration_independent_v2.md`）。本地 `configs/datasets.yaml` 不入库，
 使用者从 `configs/dataset.yaml` 创建自己的配置。`configs/base.yaml` 已包含全部
-共同默认值，两个任务直接继承它，无需额外默认层文件。
+共同默认值（含 `model.registration_control_revision: 2`），两个任务直接继承它，
+无需额外默认层文件。
 
 本地 `TODO.md`、`use.md`、历史实验说明、测试产物、部署记录、浏览器记录、
 TensorBoard 事件、运行环境、运行库 wheel 与本机凭据均不在公开集合。
@@ -22,6 +24,9 @@ TensorBoard 事件、运行环境、运行库 wheel 与本机凭据均不在公�
 `flow_singing_endpoint_samples: 1`，直接接替原纹理计算位置，保持原 3000/6000
 预热日程；迁移比例固定为 1，避免额外叠加或重复渐入。研究父的 60000/64
 接续日程不作为从零训练默认值。
+四轴独立声区正式合同见 [四轴独立声区正式合同](registration_independent_v2.md)；
+新流程导出 `variance.v4` / `acoustic.v4` 供 TLX 2.4.1 使用，旧凸权重声库由
+独立的 TLX 2.3.5 维护。
 后续用户已指定的平均底模、10k永久加最近5次保留及新执行方式继续生效；
 本机实验名、私人教师断点路径和权重本身不写入公开配置。
 
@@ -50,11 +55,15 @@ runtime/dependencies/h5py/h5py-3.16.0-cp315-cp315-win_amd64.whl
 
 ```powershell
 .\env\Scripts\python.exe -B -m unittest test.test_github_release -v
+.\env\Scripts\python.exe -B -m test.test_registration_v2_suite
 .\env\Scripts\python.exe -B -m scripts.prepare_github
 ```
 
-公开检查中的真实声码器梯度项、TensorBoard 真音频项需要另外准备匹配的外部
-权重及配置。缺少时会明确标记为跳过；纯源码检查通过不表示这两项已执行或通过。
+`test.test_github_release` 核验公开白名单、敏感信息阻断与内部导入闭包；
+`test.test_registration_v2_suite` 在无模型权重的情况下核验 27 项四轴独立声区
+CPU 前后向、旧版本拒绝与 ONNX/ORT 导出检查。公开检查中的真实声码器梯度项、
+TensorBoard 真音频项需要另外准备匹配的外部权重及配置，缺少时会明确标记为跳过；
+纯源码检查通过不表示这两项已执行或通过。
 
 发布工具使用 Git 自身的忽略规则枚举文件，再用独立路径白名单、UTF-8 / Python
 语法、内部静态导入闭包和敏感内容规则复核，并为每个文件记录 SHA-256。检查包括
