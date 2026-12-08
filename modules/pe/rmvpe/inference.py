@@ -24,6 +24,32 @@ def _positive_integer(value, name):
     return int(value)
 
 
+@torch.no_grad()
+def prepare_rmvpe_mel(audio, sample_rate, mel_extractor, *, device='cpu', hop_length=160):
+    """PT与ONNX共用原发布前端，禁止各自重采样或用不同STFT边界后再比较。
+
+    centered-STFT会多出一帧，所以零填充后的采样数必须为32*hop的整数倍减hop，
+    而非简单补齐到32*hop。这里只复用现有resample_audio/MelSpectrogram，
+    不改变滤波器、幅度谱、HTK/Slaney定义、阈值或音频增益。
+    """
+    sample_rate = _positive_integer(sample_rate, 'sample_rate')
+    if _positive_integer(hop_length, 'hop_length') != 160:
+        raise ValueError('RMVPE发布模型只支持16kHz/hop160')
+    waveform = resample_audio(np.asarray(audio), sample_rate, SAMPLE_RATE)
+    if waveform.size == 0:
+        raise ValueError('RMVPE不接受空音频')
+    n_frames = len(waveform) // hop_length + 1
+    segment = 32 * hop_length
+    padded_samples = ((len(waveform) + hop_length + segment - 1) // segment) * segment - hop_length
+    values = torch.from_numpy(waveform).unsqueeze(0).to(device)
+    values = F.pad(values, (0, padded_samples - len(waveform)))
+    with torch.autocast(device_type=torch.device(device).type, enabled=False):
+        mel = mel_extractor(values, center=True)
+    if mel.shape[-1] % 32 or mel.shape[-1] < n_frames:
+        raise RuntimeError('RMVPE中心帧与32倍数padding不一致')
+    return mel, n_frames
+
+
 class RMVPE:
     """只产生音高 Hz 与清浊观察；不推断声区、气息、声门或其他声乐标签。
 
@@ -103,18 +129,9 @@ class RMVPE:
         sample_rate = _positive_integer(sample_rate, "sample_rate")
         if isinstance(thred, bool) or not isinstance(thred, Real) or not isfinite(thred) or not 0 <= thred <= 1:
             raise ValueError("RMVPE 清浊阈值必须位于 [0,1]")
-        waveform = resample_audio(np.asarray(audio), sample_rate, SAMPLE_RATE)
-        if waveform.size == 0:
-            raise ValueError("RMVPE 不接受空音频")
-        n_frames = len(waveform) // self.hop_length + 1
-        values = torch.from_numpy(waveform).unsqueeze(0).to(self.device)
-        # 保留原发布实现的零填充约定：center=True 后恰好得到 32 的倍数帧。
-        # 源帧时间戳仍从 t=0 开始，后续只取未填充音频对应的 n_frames。
-        padded_samples = ((len(waveform) + self.hop_length + self.seg_length - 1) // self.seg_length) * self.seg_length - self.hop_length
-        values = F.pad(values, (0, padded_samples - len(waveform)))
-        with torch.autocast(device_type=self.device.type, enabled=False):
-            mel = self.mel_extractor(values, center=True)
-            hidden = self.mel2hidden(mel)
+        mel, n_frames = prepare_rmvpe_mel(audio, sample_rate, self.mel_extractor,
+                                         device=self.device, hop_length=self.hop_length)
+        hidden = self.mel2hidden(mel)
         return self.decode(hidden[:, :n_frames], thred=thred, use_viterbi=use_viterbi)
 
     def get_pitch(

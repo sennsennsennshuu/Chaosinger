@@ -261,7 +261,7 @@ def _parse_row(row: dict[str, Any], config: dict[str, Any], csv_path: Path, audi
     positive_notes = [event for event in note_events if event['duration'] > 0]
     total_phone = math.fsum(phone_durations)
     total_note = math.fsum(note_durations)
-    return {'schema_version': 1, 'uid': f'{config["name"]}:{digest}', 'dataset': config['name'],
+    return {'schema_version': 3, 'uid': f'{config["name"]}:{digest}', 'dataset': config['name'],
             'singer': singer, 'language': language, 'audio': relative_project_path(audio_path), 'group': group,
             'phones': [event['label'] for event in positive_phones],
             'phone_durations': [event['duration'] for event in positive_phones],
@@ -271,6 +271,8 @@ def _parse_row(row: dict[str, Any], config: dict[str, Any], csv_path: Path, audi
                          'source_row': line_number, 'source_name': name,
                          'dataset_configuration': config.get('_configuration', {'format': 'explicit_adapter'}),
                          'phone_events': phone_events, 'note_events': note_events,
+                         'source_audio':row.get('source_audio'), 'source_start_s':row.get('source_start_s'),
+                         'source_end_s':row.get('source_end_s'),
                          'ph_num': ph_num, 'ph_num_raw': row['ph_num'], 'ph_num_used_for_alignment': False,
                          'note_slur_raw': row.get('note_slur'),
                          'phone_total_seconds': total_phone, 'note_total_seconds': total_note,

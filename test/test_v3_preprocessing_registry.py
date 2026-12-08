@@ -1,0 +1,436 @@
+"""双轨注册、阶段隔离、完整ID继承和 RMVPE 唯一来源的回归门禁。
+
+目录与短音频只用作明确的单元夹具，全部在 artifacts；不充当生产语料，
+不通过 mock 宣称自动标注或真实模型推理完成。真实录音门禁在 real 文件。
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+import soundfile as sf
+import yaml
+
+from preprocessing.v3_contract import PROJECT_ROOT, canonical_json
+from preprocessing.dataset_registry import scan_registry, select_registered, EmptyStageError, validate_sample_identity
+from preprocessing.pipeline import prepare_registered, _split_groups, _retain_tables
+from preprocessing.v3_cache import V3FeatureCache, FrozenFeatureReader, load_manifest
+from preprocessing.v3_features import extract_features
+from test.test_v3_preprocessing import fixture, fixture_arrays, TABLES
+
+
+class TestV3PreprocessingRegistry(unittest.TestCase):
+    def setUp(self):
+        parent = PROJECT_ROOT / 'artifacts/test_v3_preprocessing'
+        parent.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix='registry_', dir=parent)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.full, self.no = self.root / 'full_label', self.root / 'no_label'
+        self.full.mkdir(); self.no.mkdir()
+        self.path = self.root / 'datasets.yaml'
+        # 假音素只存在于显式 test_only 字典，不能为兼容夹具放宽生产词典门禁。
+        dictionary = self.root / 'dictionary.txt'
+        dictionary.write_text('a\ta\nb\tb\nq\tq\nz\tz\nunused\tunused\n', encoding='utf-8')
+        self.config = {'schema_version': 3, 'test_only': True,
+            'dictionaries': {'en': self.rel(dictionary), 'ja': self.rel(dictionary)},
+            'data_roots': {'full_label': self.rel(self.full), 'auto_vocal2midi2': self.rel(self.no)}, 'datasets': []}
+        self.save()
+
+    @staticmethod
+    def rel(path):
+        return path.relative_to(PROJECT_ROOT).as_posix()
+
+    def save(self):
+        self.path.write_text(yaml.safe_dump(self.config, allow_unicode=True), encoding='utf-8')
+        return self.rel(self.path)
+
+    def corpus(self, name='target', mode='full_label', speaker='source_identity', stages=None, quality='high'):
+        root = (self.full if mode == 'full_label' else self.no) / name
+        (root / 'wavs').mkdir(parents=True)
+        for item in ('train_a', 'valid_b'):
+            sf.write(root / 'wavs' / (item + '.wav'), fixture()['waveform'], 44100, subtype='FLOAT')
+        with (root / 'transcriptions.csv').open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(['name', 'ph_seq', 'ph_dur', 'ph_num', 'note_seq', 'note_dur'])
+            for item in ('train_a', 'valid_b'):
+                writer.writerow([item, 'a b', '1.2 1.2', '2', 'A3', '2.4'])
+        entry = {'dataset_name': name, 'label_mode': mode, 'stages': stages or ['pretrain', 'finetune'],
+            'quality_tier': quality, 'speaker': speaker, 'language': 'en', 'test_prefixes': ['valid_']}
+        self.config['datasets'].append(entry)
+        self.save()
+        return entry
+
+    def test_empty_roots_report_zero_and_stage_blocked(self):
+        report = scan_registry(self.save())
+        self.assertEqual(report['counts_by_mode'], {'full_label': 0, 'auto_vocal2midi2': 0})
+        with self.assertRaises(EmptyStageError) as error:
+            select_registered(report, stage='pretrain')
+        self.assertEqual(error.exception.report['selected_count'], 0)
+        with mock.patch('preprocessing.pipeline.prepare_cache', side_effect=AssertionError('must not analyze')):
+            with self.assertRaises(EmptyStageError):
+                prepare_registered(self.rel(self.path), stage='pretrain', output_dir=self.rel(self.root / 'cache'))
+
+    def test_directory_name_does_not_guess_person_or_language(self):
+        (self.no / 'someone_zh').mkdir()
+        report = scan_registry(self.save())
+        self.assertEqual(report['discovered'][0]['dataset_name'], 'someone_zh')
+        self.assertEqual(report['registered_count'], 0)
+        self.assertEqual(len(report['pending_registration']), 1)
+        with self.assertRaises(EmptyStageError):
+            select_registered(report, stage='pretrain')
+
+    def test_explicit_metadata_and_stages_preserved(self):
+        self.corpus()
+        report = scan_registry(self.save())
+        source = select_registered(report, stage='finetune')[0]
+        self.assertEqual(source['speaker'], 'source_identity')
+        self.assertEqual(source['stages'], ['pretrain', 'finetune'])
+        self.assertEqual(source['label_mode'], 'full_label')
+        self.assertEqual(source['quality_tier'], 'high')
+
+    def test_quality_tier_cannot_enable_low_quality_finetune(self):
+        self.corpus(quality='standard')
+        registry = scan_registry(self.save())
+        self.assertEqual(len(select_registered(registry, stage='finetune')), 1)
+        self.config['datasets'].clear()
+        self.corpus(name='low_corpus', quality='low')
+        with self.assertRaisesRegex(ValueError, 'low'):
+            scan_registry(self.save())
+
+    def test_stage_filter_does_not_fallback(self):
+        self.corpus(stages=['pretrain'], quality='standard')
+        report = scan_registry(self.save())
+        self.assertEqual(len(select_registered(report, stage='pretrain')), 1)
+        with self.assertRaises(EmptyStageError):
+            select_registered(report, stage='finetune')
+        with self.assertRaises(ValueError):
+            select_registered(report, stage='pretrain', dataset_names=['missing'])
+
+    def test_unregistered_template_never_activates_old_source(self):
+        (self.full / 'matched_name').mkdir()
+        self.config['registration_templates'] = {'matched_name': {'speaker': 'historic_source', 'language': 'ja'}}
+        report = scan_registry(self.save())
+        self.assertEqual(report['registered_count'], 0)
+        self.config['datasets'] = [{'dataset_name': 'matched_name', 'metadata_template': 'matched_name',
+            'label_mode': 'full_label', 'stages': ['pretrain'], 'quality_tier': 'standard'}]
+        source = scan_registry(self.save())['datasets'][0]
+        self.assertEqual(source['speaker'], 'historic_source')
+        self.assertEqual(source['language'], 'ja')
+
+    def test_sidecar_is_explicit_registration(self):
+        root = self.no / 'new_corpus'; root.mkdir()
+        metadata = {'dataset_name': 'new_corpus', 'label_mode': 'auto_vocal2midi2',
+            'stages': ['pretrain'], 'quality_tier': 'standard', 'speaker': 'declared', 'language': 'ja'}
+        (root / 'dataset.yaml').write_text(yaml.safe_dump(metadata), encoding='utf-8')
+        report = scan_registry(self.save())
+        self.assertEqual(report['registered_count'], 1)
+        self.assertEqual(len(report['metadata_sha256']), 1)
+
+    def test_formal_roots_cannot_default_or_redirect_to_v2(self):
+        self.config.pop('test_only')
+        self.config['data_roots']['full_label'] = '../v2/data/test_v2'
+        with self.assertRaisesRegex(ValueError, 'data/full_label'):
+            scan_registry(self.save())
+
+    def test_sample_metadata_requires_all_fields_and_explicit_stage(self):
+        with self.assertRaises(ValueError):
+            validate_sample_identity({'dataset_name': 'x'})
+        with self.assertRaises(ValueError):
+            validate_sample_identity({'dataset_name': 'x', 'label_mode': 'full_label',
+                'quality_tier': 'standard', 'stages': ['pretrain']}, dataset_stage='finetune')
+
+    def test_finetune_cannot_rebuild_subset_tables(self):
+        self.corpus()
+        with self.assertRaisesRegex(ValueError, '完整.*tables'):
+            prepare_registered(self.rel(self.path), stage='finetune', output_dir=self.rel(self.root / 'cache'))
+
+    def test_full_tables_keep_unused_rows_append_speaker_and_reject_oov(self):
+        from copy import deepcopy
+        original = {'vocabulary': {'<pad>': 0, 'en:a': 1, 'en:b': 2, 'ja:unused': 3, 'AP': 4, 'SP': 5},
+            'speakers': {'old_first': 0, 'old_unused': 1}, 'languages': {'ja': 0, 'en': 1}}
+        record = {'language': 'en', 'singer': 'new_voice', 'metadata': {'phone_events': [{'label': 'a', 'duration': 1}]}}
+        kept, audit = _retain_tables([record], original)
+        self.assertEqual(kept['vocabulary'], original['vocabulary'])
+        self.assertEqual(kept['languages'], original['languages'])
+        self.assertEqual(kept['speakers'], {'old_first': 0, 'old_unused': 1, 'new_voice': 2})
+        self.assertEqual(audit['retained_speaker_rows'], original['speakers'])
+        bad = deepcopy(record); bad['metadata']['phone_events'][0]['label'] = 'oov'
+        with self.assertRaisesRegex(ValueError, 'OOV'):
+            _retain_tables([bad], original)
+        bad = deepcopy(record); bad['language'] = 'zh'
+        with self.assertRaisesRegex(ValueError, 'OOV'):
+            _retain_tables([bad], original)
+
+    def test_finetune_tables_dir_uses_pretrain_complete_tables_and_split(self):
+        self.corpus(speaker='new_voice')
+        master = {'vocabulary': {'<pad>': 0, 'en:a': 1, 'en:b': 2, 'en:unused': 3, 'AP': 4, 'SP': 5},
+            'speakers': {'old_voice': 0, 'unused_voice': 1}, 'languages': {'en': 0, 'ja': 1}}
+        master['dictionary_sha256'] = scan_registry(self.save())['phoneme_policy']['dictionary_sha256']
+        split_policy = {'seed': 20261208, 'validation_fraction': .1,
+            'group_assignments': {'new_voice:train_a': 'train', 'new_voice:valid_b': 'valid'}}
+        parent = self.root / 'pretrain'
+        cache = V3FeatureCache(self.rel(parent), dataset_stage='pretrain', tables=master,
+            binding={'test_only': True, 'registry': {'split_policy': split_policy}})
+        cache.put('parent', fixture_arrays(), input_sha256='1' * 64)
+        cache.mark_complete(['parent'])
+        with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+            prepare_registered(self.rel(self.path), stage='finetune', tables_dir=self.rel(parent),
+                output_dir=self.rel(self.root / 'finetune'), limit=1)
+        kwargs = prepare.call_args.kwargs
+        self.assertEqual(kwargs['tables']['vocabulary'], master['vocabulary'])
+        self.assertEqual(kwargs['tables']['languages'], master['languages'])
+        self.assertEqual(kwargs['tables']['speakers'], {'old_voice': 0, 'unused_voice': 1, 'new_voice': 2})
+        self.assertEqual(kwargs['dataset_stage'], 'finetune')
+        self.assertEqual(prepare.call_args.args[0][0]['stages'], ['pretrain', 'finetune'])
+        self.assertEqual(kwargs['registry_binding']['table_extension']['appended_speaker_rows'], {'new_voice': 2})
+
+    def test_shared_phoneme_metadata_survives_real_tables_dir_pipeline(self):
+        from basics.phonemes import build_vocabulary, phoneme_metadata, PHONEME_METADATA_FIELDS
+        self.corpus(speaker='new_voice')
+        self.config['merged_phoneme_groups'] = [['en/a', 'ja:a']]
+        policy = scan_registry(self.save())['phoneme_policy']
+        vocabulary = build_vocabulary(policy['phonemes_by_language'], policy['global_phonemes'], policy['merged_phoneme_groups'])
+        master = {'vocabulary': vocabulary, 'speakers': {'old_voice': 0, 'unused_voice': 1},
+            'languages': {'en': 0, 'ja': 1}, **phoneme_metadata(vocabulary, policy['global_phonemes'],
+                policy['merged_phoneme_groups'], policy['dictionary_sha256'])}
+        split = {'seed': 20261208, 'validation_fraction': .1,
+                 'group_assignments': {'new_voice:train_a': 'train', 'new_voice:valid_b': 'valid'}}
+        parent = self.root / 'shared_pretrain'
+        cache = V3FeatureCache(self.rel(parent), dataset_stage='pretrain', tables=master,
+            binding={'test_only': True, 'registry': {'split_policy': split, 'phoneme_policy': policy}})
+        cache.put('parent', fixture_arrays(), input_sha256='2' * 64)
+        cache.mark_complete(['parent'])
+        with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+            prepare_registered(self.rel(self.path), stage='finetune', tables_dir=self.rel(parent),
+                output_dir=self.rel(self.root / 'shared_finetune'), limit=1)
+        inherited = prepare.call_args.kwargs['tables']
+        self.assertEqual(inherited['vocabulary'], master['vocabulary'])
+        self.assertEqual(inherited['vocabulary']['en:a'], inherited['vocabulary']['ja:a'])
+        self.assertLess(inherited['vocab_size'], len(inherited['vocabulary']))
+        for key in PHONEME_METADATA_FIELDS:
+            self.assertEqual(inherited[key], master[key])
+        self.assertEqual(inherited['speakers'], {'old_voice': 0, 'unused_voice': 1, 'new_voice': 2})
+        self.assertEqual(inherited['languages'], master['languages'])
+        self.assertEqual(prepare.call_args.args[0][0]['alignment']['tokens'].tolist(),
+            [vocabulary['en:a'], vocabulary['en:b']])
+
+    def test_stage_subset_never_rebalances_song_splits(self):
+        records = [{'group': f'song:{i}', 'registry_name': 'd', 'metadata': {'source_name': str(i)}} for i in range(50)]
+        source = [{'name': 'd', 'test_prefixes': []}]
+        all_splits = _split_groups(records, source, validation_fraction=.1, seed=4)
+        selected = _split_groups(records[5:9], source, validation_fraction=.1, seed=4)
+        self.assertEqual(selected, {r['group']: all_splits[r['group']] for r in records[5:9]})
+        inherited = _split_groups(records[5:9], source, validation_fraction=.1, seed=4,
+            parent_policy={'seed': 4, 'validation_fraction': .1, 'group_assignments': all_splits})
+        self.assertEqual(inherited, selected)
+
+    def _mock_auto_report(self, dataset, options, output_dir):
+        """真实报告结构的明确单元夹具；test_only不能冒充ASR/TiFA/GAME实测。"""
+        target = PROJECT_ROOT / output_dir
+        (target / 'wavs').mkdir(parents=True)
+        raw = PROJECT_ROOT / dataset['raw_data_dir']
+        rows, csv_rows, raw_recordings, files = [], [], [], {}
+        for name in ('train_a', 'valid_b'):
+            source_audio = self.rel(raw / 'wavs' / (name + '.wav'))
+            audio = self.rel(target / 'wavs' / (name + '.wav'))
+            (PROJECT_ROOT / audio).write_bytes((PROJECT_ROOT / source_audio).read_bytes())
+            digest = hashlib.sha256((PROJECT_ROOT / source_audio).read_bytes()).hexdigest()
+            raw_recordings.append({'path': source_audio, 'sha256': digest,
+                'speaker': 'source_identity', 'language': 'en', 'group': 'source_identity:' + name})
+            row = {'name': name, 'ph_seq': 'a b', 'ph_dur': '1.2 1.2', 'ph_num': '2',
+                'note_seq': 'A3', 'note_dur': '2.4', 'speaker': 'source_identity', 'language': 'en',
+                'source_audio': source_audio}
+            csv_rows.append(row)
+            rows.append({'schema_version': 3, 'binding': 'f' * 64, 'dataset_name': dataset['dataset_name'],
+                'label_mode': dataset['label_mode'], 'quality_tier': dataset['quality_tier'], 'stages': dataset['stages'],
+                'csv': row, 'source_audio': source_audio, 'source_audio_sha256': digest,
+                'singer': 'source_identity', 'language': 'en', 'group': 'source_identity:' + name, 'source_start_sample': 0,
+                'source_end_sample': 105840, 'source_offset_s': 0., 'duration': 2.4, 'audio_sha256': digest,
+                'confidence': {'asr': .9, 'tifa': .9},
+                'phone_events': [{'start': 0., 'end': 1.2}, {'start': 1.2, 'end': 2.4}],
+                'note_events': [{'start': 0., 'end': 2.4}]})
+            files[audio] = digest
+        csv_path = target / 'transcriptions.csv'
+        with csv_path.open('w', encoding='utf-8', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(csv_rows[0])); writer.writeheader(); writer.writerows(csv_rows)
+        jsonl = target / 'transcriptions.jsonl'
+        jsonl.write_text(''.join(canonical_json(r) + '\n' for r in rows), encoding='utf-8')
+        for path in (csv_path, jsonl):
+            files[self.rel(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return {'schema_version': 3, 'test_only': True, 'binding': 'f' * 64, 'passed': True,
+            'accepted_count': 2, 'rejected_count': 0, 'csv_rows': 2, 'jsonl_rows': 2, 'errors': [],
+            'partial_run': False, 'completed_through': 'word_note_alignment', 'real_model_inference': True,
+            'csv_path': self.rel(csv_path), 'jsonl_path': self.rel(jsonl), 'source_files': {}, 'model_files': {},
+            'output_files': files, 'raw_recordings': raw_recordings,
+            'prepared_dataset': {'raw_data_dir': output_dir, 'transcriptions': 'transcriptions.csv', 'audio_dir': 'wavs',
+                'speaker': {'mode': 'column', 'column': 'speaker'}, 'language': {'mode': 'column', 'column': 'language'}}}
+
+    def test_auto_csv_uses_same_records_cache_api_and_keeps_original_groups(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+            prepare_registered(self.rel(self.path), stage='pretrain', output_dir=self.rel(self.root / 'cache'),
+                auto_labeler=self._mock_auto_report)
+        records = prepare.call_args.args[0]
+        self.assertEqual({r['label_mode'] for r in records}, {'auto_vocal2midi2'})
+        self.assertEqual({r['source_record']['group'] for r in records}, {'source_identity:train_a', 'source_identity:valid_b'})
+        self.assertEqual({r['split'] for r in records}, {'train', 'valid'})
+        self.assertTrue(all(r['source_record']['auto_label_binding_sha256'] == 'f' * 64 for r in records))
+        self.assertTrue(all(r['source_record']['auto_origin']['source_audio_sha256'] for r in records))
+
+    def test_new_auto_topology_and_whole_recording_loudness_survive_csv_adapter(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        def label(dataset, options, output_dir):
+            report=self._mock_auto_report(dataset, options, output_dir)
+            path=PROJECT_ROOT/report['jsonl_path']
+            rows=[json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+            for row in rows:
+                row.update(uid=row['csv']['name'], prev_uid=None, source_start_s=0., source_end_s=2.4,
+                    measured_lufs=-25., applied_gain_db=6., true_peak_dbfs_before=-12., true_peak_dbfs_after=-6.)
+            path.write_text(''.join(canonical_json(row)+'\n' for row in rows),encoding='utf-8')
+            report['output_files'][report['jsonl_path']]=hashlib.sha256(path.read_bytes()).hexdigest()
+            return report
+        with mock.patch('preprocessing.pipeline.prepare_cache',return_value={'schema_version':3}) as prepared:
+            prepare_registered(self.save(),stage='pretrain',output_dir=self.rel(self.root/'cache'),auto_labeler=label)
+        for record in prepared.call_args.args[0]:
+            origin=record['source_record']['auto_origin']
+            self.assertIn('prev_uid',origin)
+            self.assertEqual(origin['applied_gain_db'],6.)
+            self.assertEqual(origin['source_end_s'],2.4)
+            self.assertIn('uid',origin)
+
+    def test_auto_missing_origin_report_cannot_publish_cache(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        def label(dataset, options, output_dir):
+            report = self._mock_auto_report(dataset, options, output_dir)
+            report['raw_recordings'] = []
+            return report
+        with mock.patch('preprocessing.pipeline.prepare_cache', side_effect=AssertionError('must not publish')):
+            with self.assertRaisesRegex(ValueError, '原录音'):
+                prepare_registered(self.rel(self.path), stage='pretrain', output_dir=self.rel(self.root / 'cache'), auto_labeler=label)
+
+    def test_auto_group_in_jsonl_must_match_original_registration(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        from preprocessing.pipeline import _standardize_auto_result
+        source = scan_registry(self.save())['datasets'][0]
+        out = self.rel(self.root / 'auto')
+        report = self._mock_auto_report({**source, 'raw_data_dir': source['root']}, {}, out)
+        path = PROJECT_ROOT / report['jsonl_path']
+        rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        rows[0]['group'] = 'wrong_content_hash_group'
+        path.write_text(''.join(canonical_json(r) + '\n' for r in rows), encoding='utf-8')
+        report['output_files'][report['jsonl_path']] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, '歌组'):
+            _standardize_auto_result(report, source, out)
+
+    def test_auto_resume_ignores_timing_but_binds_outputs_and_models(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        from preprocessing.pipeline import _standardize_auto_result
+        source = scan_registry(self.save())['datasets'][0]
+        out = self.rel(self.root / 'auto')
+        report = self._mock_auto_report({**source, 'raw_data_dir': source['root']}, {}, out)
+        _, first, _ = _standardize_auto_result(report, source, out)
+        report['seconds'] = 999
+        report['stages'] = {'asr': {'executed_this_run': False, 'reused_items': 2}}
+        _, second, _ = _standardize_auto_result(report, source, out)
+        self.assertEqual(first, second)
+        target = PROJECT_ROOT / report['csv_path']
+        target.write_bytes(target.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'SHA'):
+            _standardize_auto_result(report, source, out)
+
+    def test_auto_partial_real_stage_never_enters_feature_cache(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')
+        from preprocessing.pipeline import AutoLabelPreparationError
+        with mock.patch('preprocessing.pipeline.prepare_cache', side_effect=AssertionError('must not publish')):
+            with self.assertRaises(AutoLabelPreparationError):
+                prepare_registered(self.rel(self.path), stage='pretrain', output_dir=self.rel(self.root / 'cache'),
+                    auto_labeler=lambda *args: {'partial_run': True, 'errors': [{'reason': 'missing_runtime'}]})
+
+    def test_nondefault_rmvpe_path_is_never_silently_ignored(self):
+        self.corpus(stages=['pretrain'])
+        self.config['auto_labeling'] = {'rmvpe_model': 'checkpoints/analyzer/pitch.onnx'}
+        with mock.patch('preprocessing.pipeline.prepare_cache', side_effect=AssertionError('must reject invalid path')):
+            with self.assertRaisesRegex(ValueError, 'rmvpe_model'):
+                prepare_registered(self.save(), stage='pretrain', output_dir=self.rel(self.root / 'cache'))
+
+    def test_verified_onnx_selection_is_forwarded_to_cache(self):
+        from preprocessing.rmvpe import DEFAULT_ONNX
+        self.corpus(stages=['pretrain'])
+        self.config['auto_labeling'] = {'rmvpe_model': DEFAULT_ONNX}
+        with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+            prepare_registered(self.save(), stage='pretrain', output_dir=self.rel(self.root / 'cache'))
+        self.assertEqual(prepare.call_args.kwargs['rmvpe_model_path'], DEFAULT_ONNX)
+
+    def test_default_auto_options_match_agent_defaults_and_all_paths_relative(self):
+        from preprocessing.auto_label import DEFAULTS, BUNDLES, normalize_options
+        document = yaml.safe_load((PROJECT_ROOT / 'configs/dataset.yaml').read_text(encoding='utf-8'))
+        options = normalize_options(document['auto_labeling'])
+        for key, value in DEFAULTS.items():
+            self.assertEqual(options[key], value)
+        for key in (*BUNDLES, 'llama_runtime_dir', 'rmvpe_model'):
+            self.assertFalse(Path(options[key]).is_absolute())
+        self.assertEqual(options['llama_runtime_dir'], 'artifacts/vocal2midi_runtime/b9453')
+
+    def test_frozen_reader_detects_dual_data_change(self):
+        cache = V3FeatureCache(self.rel(self.root / 'cache'), dataset_stage='pretrain', tables=TABLES, binding={'test_only': True})
+        cache.put('a', fixture_arrays(), input_sha256='0' * 64)
+        cache.mark_complete(['a'])
+        reader = FrozenFeatureReader(self.rel(cache.path), fixture_binding=cache.binding)
+        with cache.data_paths['analysis'].open('ab') as stream:
+            stream.write(b'changed')
+        with self.assertRaisesRegex(ValueError, 'data.*变化'):
+            reader[0]
+
+
+class TestV3PreprocessingRMVPESource(unittest.TestCase):
+    def test_missing_rmvpe_never_falls_back_to_onnx_pitch(self):
+        f = fixture(); f.pop('rmvpe')
+        with self.assertRaisesRegex(ValueError, 'RMVPE'):
+            extract_features(**f)
+
+    def test_poisoned_analyzer_pitch_f0_has_no_effect_on_f0_or_voiced(self):
+        f = fixture(); first = extract_features(**f)
+        f['pitch']['f0_hz'][:] = np.nan
+        f['pitch']['log2_f0_hz'][:] = np.inf
+        f['observations'][:, 0] = 16
+        second = extract_features(**f)
+        for key in ('f0', 'voiced', 'f0_mask', 'base_cents', 'transition_cents', 'vibrato_cents'):
+            np.testing.assert_array_equal(first[key], second[key])
+
+    def test_invalid_onnx_gate_cannot_override_rmvpe_f0_voiced(self):
+        f = fixture(); first = extract_features(**f)
+        f['pitch']['valid_frames'][:] = False
+        f['pitch']['voicing_probability'][:] = 0
+        second = extract_features(**f)
+        for key in ('f0', 'voiced', 'f0_mask', 'voiced_mask', 'f0_weight'):
+            np.testing.assert_array_equal(first[key], second[key])
+        self.assertFalse(second['oral_mask'].any())
+
+    def test_rmvpe_unvoiced_masks_f0_even_when_onnx_is_confident(self):
+        f = fixture()
+        f['rmvpe']['voiced'][:] = False
+        f['rmvpe']['f0_hz'][:] = 0
+        arrays = extract_features(**f)
+        self.assertFalse(arrays['voiced'].any())
+        self.assertFalse(arrays['f0_mask'].any())
+        self.assertTrue(arrays['voiced_mask'].all())
+        self.assertFalse(arrays['f0'].any())
+
+    def test_target_aligned_rmvpe_result_is_preserved_bitwise(self):
+        f = fixture(); frames = len(f['alignment']['frame_mask'])
+        f['rmvpe'] = {'f0_hz': np.linspace(220, 240, frames, dtype=np.float32),
+            'voiced': np.ones(frames, bool), 'valid_frames': np.ones(frames, bool),
+            'frame_times_s': np.arange(frames) * 512 / 44100}
+        actual = extract_features(**f)
+        np.testing.assert_array_equal(actual['f0'], f['rmvpe']['f0_hz'])
+        np.testing.assert_array_equal(actual['voiced'], f['rmvpe']['voiced'])
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

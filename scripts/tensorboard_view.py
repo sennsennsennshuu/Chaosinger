@@ -5,9 +5,22 @@ import argparse
 import json
 import time
 
-from scripts.validate_snapshot import _consumer_lock
+from contextlib import contextmanager
+from filelock import FileLock,Timeout
 from training.tensorboard_view import AcousticEventView
 from utils.checkpoint import contained_path
+
+
+@contextmanager
+def _consumer_lock(directory,*,lock_name):
+    """仅保护本v3展示目录，忙时明确返回，不能复用旧训练快照执行器。"""
+    lock=FileLock(str(directory/lock_name))
+    try:lock.acquire(timeout=0)
+    except Timeout:
+        yield False
+        return
+    try:yield True
+    finally:lock.release()
 
 
 def main(argv=None):

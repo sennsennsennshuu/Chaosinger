@@ -1,52 +1,32 @@
-"""生产训练流水线入口：全新 VAR → 验证选优教师 → embedded 缓存 → 全新 ACO。"""
-from __future__ import annotations
-
+"""显式选择学习阶段与任务：各阶段均先VAR验收，再绑定该VAR训练ACO。"""
 import argparse
-import multiprocessing
-from pathlib import Path
-import sys
-from typing import Sequence
+from scripts.train import main as train_main
 
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--task',required=True,choices=('variance','acoustic'))
+    parser.add_argument('--stage',required=True,choices=('pretrain','finetune'))
+    parser.add_argument('--overlay',action='append',default=[])
+    parser.add_argument('--manifest')
+    parser.add_argument('--resume')
+    parser.add_argument('--init-checkpoint')
+    parser.add_argument('--init-weights',choices=('model','ema'))
+    parser.add_argument('--target-speaker',action='append',default=[])
+    parser.add_argument('--variance-checkpoint')
+    parser.add_argument('--dry-run',action='store_true')
+    args=parser.parse_args(argv)
+    if args.task=='acoustic' and not args.variance_checkpoint:
+        parser.error('ACO任务必须显式绑定该阶段已经验收的VAR权重')
+    if args.resume and args.init_checkpoint:
+        parser.error('resume和init-checkpoint分别属于续训和跨阶段，不能同时指定')
+    command=['--config','configs/'+args.task+'.yaml','--stage',args.stage]
+    for overlay in args.overlay:command+=['--overlay',overlay]
+    for key in ('manifest','resume','init_checkpoint','init_weights','variance_checkpoint'):
+        value=getattr(args,key)
+        if value:command+=['--'+key.replace('_','-'),value]
+    for speaker in args.target_speaker:command+=['--target-speaker',speaker]
+    if args.dry_run:command+=['--dry-run']
+    return train_main(command)
 
-if __package__ in (None, ''):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __name__=='__main__':raise SystemExit(main())
 
-
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """只接受本轮两个新实验；恢复入口必须显式指定，不能自动续接旧实验。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--variance-config', default='configs/variance.yaml')
-    parser.add_argument('--acoustic-config', default='configs/acoustic.yaml')
-    parser.add_argument('--variance-exp', required=True, help='本轮全新 VAR 实验名')
-    parser.add_argument('--acoustic-exp', required=True, help='本轮全新 ACO 实验名')
-    parser.add_argument('--out', required=True, help='项目内相对流水线目录，首次必须为空')
-    parser.add_argument('--loader-workers', type=int, default=4)
-    parser.add_argument('--resume-pipeline', action='store_true',
-                        help='只恢复该 out 中已记录的流水线及其新实验 latest')
-    parser.add_argument('--verify-relocated-audio', action='store_true',
-                        help='跨机恢复缓存准备时，逐录音核原分析库SHA和采样几何；不跳过来源校验')
-    return parser.parse_args(argv)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """帮助信息不导入模型；后台启动与 SSH 连接由调用方负责。"""
-    for stream in (sys.stdout, sys.stderr):
-        if callable(getattr(stream, 'reconfigure', None)):
-            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
-    args = parse_args(argv)
-    try:
-        from training.pipeline import run_pipeline
-        result = run_pipeline(**vars(args))
-        print(f"流水线完成：{result['state_path']}", flush=True)
-        return 0
-    except KeyboardInterrupt:
-        print('流水线中断；阶段和子进程身份已记录，恢复必须使用 --resume-pipeline。', file=sys.stderr)
-        return 130
-    except Exception as error:
-        print(f'流水线失败：{type(error).__name__}: {error}', file=sys.stderr, flush=True)
-        return 1
-
-
-if __name__ == '__main__':
-    multiprocessing.freeze_support()
-    raise SystemExit(main())

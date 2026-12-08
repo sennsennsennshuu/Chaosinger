@@ -1,0 +1,12 @@
+# Project-AIdol 英文来源独立事件扩展词典，UTF-8；格式：词条 TAB 原始事件 code。
+# 仅登记来源实际使用的标签，不删除原标签、不映射到普通音素，不加入跨语种合并组。
+# 源CSV：data/full_lebel/Project-AIdol-Public-English-Dataset-latest/raw/transcriptions.csv
+# 源标签：EP=923次、VF=564次、GS=75次，全部为正时长；71条CSV记录全部保留。
+# 来源说明：data/full_lebel/Project-AIdol-Public-English-Dataset-latest/dataset_update.json
+# 来源upstream_commit：517c98a02f95c1b4c371a9cc9678ab3a974222a9
+# 旧索引词表只读核查：../v2/data/test_v2/vocabulary.json；未修改任何旧表。
+# 语义边界：仅保留原标注语义和独立原code，不能据缩写臆造额外生理真值。
+# 完整SHA与原始计数回执：artifacts/v3_phoneme_contract/project_aidol_event_source.json
+EP	EP
+VF	VF
+GS	GS

@@ -1,18 +1,89 @@
 {
-  "schema_version": 2,
-  "title": "日语 ka-a 语音与延音示例；需完成训练并选择真实歌手",
-  "speaker": "YourSinger",
-  "language": "ja",
-  "controls": {
-    "breathiness": 0.25,
-    "vibrato_rate_hz": 5.5,
-    "vibrato_extent_cents": [[0.0, 0.0], [0.5, 0.0], [1.0, 25.0], [2.0, 30.0]],
-    "onset": "balanced"
-  },
+  "schema_version": 3,
+  "title": "v3词典导入、元音起拍与延音示例",
+  "speaker": "opencpop",
+  "language": "zh",
+  "speaker_strength": 1.0,
+  "dictionary": "dictionaries/opencpop-extension.txt",
+  "pre_roll": 0.0,
   "notes": [
-    {"midi": null, "duration": 0.2},
-    {"midi": 60, "duration": 0.9, "phonemes": ["k", "a"], "phone_durations": [0.1, 0.8]},
-    {"midi": 62, "duration": 0.9, "tie": true},
-    {"midi": null, "duration": 0.3}
-  ]
+    {
+      "midi": null,
+      "duration": 0.2
+    },
+    {
+      "midi": 60,
+      "duration": 0.6,
+      "lyric": "ba",
+      "consonant_lead": 0.06
+    },
+    {
+      "midi": 62,
+      "duration": 0.4,
+      "tie": true
+    },
+    {
+      "midi": 64,
+      "duration": 0.6,
+      "lyric": "ai"
+    },
+    {
+      "midi": null,
+      "duration": 0.12
+    }
+  ],
+  "state": {
+    "base_cents": 0.0,
+    "vibrato_rate_hz": {
+      "times": [
+        0.0,
+        0.2,
+        0.8,
+        1.2,
+        1.8
+      ],
+      "values": [
+        0.0,
+        0.0,
+        5.0,
+        5.5,
+        0.0
+      ]
+    },
+    "vibrato_extent_cents": {
+      "times": [
+        0.0,
+        0.2,
+        0.8,
+        1.2,
+        1.8
+      ],
+      "values": [
+        0.0,
+        0.0,
+        8.0,
+        12.0,
+        0.0
+      ]
+    },
+    "dyn_log_rms": {
+      "times": [
+        0.0,
+        0.2,
+        0.8,
+        1.2,
+        1.8
+      ],
+      "values": [
+        -7.0,
+        -6.0,
+        -4.5,
+        -5.0,
+        -7.0
+      ]
+    },
+    "onset_balanced": 0.6,
+    "onset_breathy": 0.2,
+    "onset_glottal": 0.2
+  }
 }

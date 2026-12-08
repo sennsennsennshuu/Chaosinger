@@ -15,7 +15,7 @@ from torch import nn
 
 from modules.optimizer.chained_optimizer import ChainedOptimizer
 from modules.optimizer.adamw import DeviceAwareAdamW
-from modules.optimizer.muon import Muon, Muon_AdamW
+from modules.optimizer.muon import Muon, Muon_AdamW, get_params_for_muon
 from utils.checkpoint import CheckpointError
 
 
@@ -75,20 +75,101 @@ def build_optimizer(model: nn.Module, config: Any) -> torch.optim.Optimizer:
     """接受 Config、TrainingConfig 或等价映射，返回单个可被 AMP/调度器管理的优化器。"""
     training = _value(config, 'training', config)
     class_name = _value(training, 'optimizer_cls', MUON_CLASS)
-    lr = _number('training.learning_rate', _value(training, 'learning_rate', .0002), positive=True)
+    lr = _number('training.learning_rate', _value(training, 'learning_rate', 8.e-5), positive=True)
     decay = _number('training.weight_decay', _value(training, 'weight_decay', .01))
     muon_args = _arguments(_value(training, 'muon_args', {}), _MUON_KEYS, 'training.muon_args')
     adam_args = _arguments(_value(training, 'adamw_args', {}), _ADAM_KEYS, 'training.adamw_args')
     # 保留旧 AdamW 的确定性默认值；可显式配置 foreach/fused，但不偷偷切换实现。
     adam_args = {'betas': (.9, .999), 'eps': 1e-8, 'foreach': False, 'fused': False, **adam_args}
     if class_name in _MUON_CLASSES:
-        return Muon_AdamW(model, lr=lr, weight_decay=decay, muon_args=muon_args, adamw_args=adam_args)
+        optimizer = Muon_AdamW(model, lr=lr, weight_decay=decay, muon_args=muon_args, adamw_args=adam_args)
+        optimizer_routing_report(model, optimizer)
+        return optimizer
     if class_name in _ADAM_CLASSES:
         parameters = [p for p in model.parameters() if p.requires_grad]
         if not parameters:
             raise ValueError('没有可训练参数')
-        return DeviceAwareAdamW(parameters, lr=lr, **{'weight_decay': decay, **adam_args})
+        optimizer = DeviceAwareAdamW(parameters, lr=lr, **{'weight_decay': decay, **adam_args})
+        optimizer_routing_report(model, optimizer)
+        return optimizer
     raise ValueError(f'不支持的 optimizer_cls: {class_name!r}；只接受自定义 Muon_AdamW 或 AdamW')
+
+
+def learning_rate_for_update(config: Any, update: int) -> float:
+    """计算第 update 次实际优化器更新的 LR，完全不读取最终 max_steps。
+
+    固定参考余弦只取缓降前段，之后每完整 decay_steps 次更新衰减；边界后的
+    第一次更新使用衰减值，与 optimizer.step() 之后调用 StepLR 的时钟一致。
+    公开纯函数供训练器与配置专项测试共用，避免延长训练时曲线被重新拉伸。
+    """
+    if type(update) is not int or update < 1:
+        raise ValueError('update 必须为从 1 开始的实际优化器更新编号')
+    training = _value(config, 'training', config)
+    if _value(training, 'lr_scheduler', 'warmup_step') != 'warmup_step':
+        raise ValueError('v3 学习率只支持固定时钟 warmup_step')
+    base = _number('learning_rate', _value(training, 'learning_rate', 8.e-5), positive=True)
+    warmup = _value(training, 'warmup_steps', 4000)
+    slow = _value(training, 'lr_slow_start_steps', 20000)
+    reference = _value(training, 'lr_slow_start_reference_steps', 100000)
+    interval = _value(training, 'lr_decay_steps', 5000)
+    gamma = _number('lr_decay_gamma', _value(training, 'lr_decay_gamma', .8), positive=True)
+    if (any(type(item) is not int for item in (warmup, slow, reference, interval))
+            or warmup < 0 or slow < 0 or reference < 1 or interval < 1 or gamma >= 1
+            or (slow and not warmup < slow < reference)):
+        raise ValueError('固定 LR 预热、缓降参考周期或衰减间隔越界')
+    if warmup and update <= warmup:
+        return base * update / warmup
+    boundary = warmup
+    if slow:
+        position = (min(update, slow) - warmup) / (reference - warmup)
+        base *= .5 * (1. + math.cos(math.pi * position))
+        if update <= slow:
+            return base
+        boundary = slow
+    periods = max(0, update - boundary - 1) // interval
+    return base * gamma ** periods
+
+
+def optimizer_routing_report(model: nn.Module, optimizer: torch.optim.Optimizer) -> dict[str, Any]:
+    """按实际参数对象审计完整覆盖和唯一所有权；meta 大模型也无需分配权重。
+
+    此检查在 build_optimizer 返回前执行，不依赖训练时才出现的梯度。冻结参数
+    永不进入任一分支；Muon_AdamW 必须严格匹配模块显式标记与二维矩阵规则。
+    """
+    named = {id(parameter): (name, parameter) for name, parameter in model.named_parameters()
+             if parameter.requires_grad}
+    children = optimizer.optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
+    expected_muon = ({id(parameter) for parameter in get_params_for_muon(model)}
+                     if isinstance(optimizer, Muon_AdamW) else None)
+    seen = set()
+    report: dict[str, Any] = {
+        'trainable_tensors': len(named),
+        'trainable_parameters': sum(parameter.numel() for _, parameter in named.values()),
+        'frozen_tensors': sum(not parameter.requires_grad for parameter in model.parameters()),
+        'muon': {'tensor_count': 0, 'parameter_count': 0, 'names': []},
+        'adamw': {'tensor_count': 0, 'parameter_count': 0, 'names': []},
+    }
+    for child in children:
+        if not isinstance(child, (Muon, torch.optim.AdamW)):
+            raise ValueError('参数分组审计只支持 Muon/AdamW')
+        branch = 'muon' if isinstance(child, Muon) else 'adamw'
+        for group in child.param_groups:
+            for parameter in group['params']:
+                identity = id(parameter)
+                if identity not in named or identity in seen:
+                    raise ValueError('优化器包含冻结/未知参数，或同一参数被重复分配')
+                if expected_muon is not None and (identity in expected_muon) != (branch == 'muon'):
+                    raise ValueError(f'参数 {named[identity][0]} 未按显式模块角色分流')
+                seen.add(identity)
+                report[branch]['tensor_count'] += 1
+                report[branch]['parameter_count'] += parameter.numel()
+                report[branch]['names'].append(named[identity][0])
+    if seen != set(named):
+        raise ValueError('优化器遗漏可训练参数')
+    outer = [id(parameter) for group in optimizer.param_groups for parameter in group['params']]
+    if len(outer) != len(set(outer)) or set(outer) != seen:
+        raise ValueError('优化器外层参数集合存在遗漏或重复')
+    return report
 
 
 def _require(condition: bool, message: str) -> None:
@@ -227,4 +308,5 @@ def validate_optimizer_state(saved: dict[str, Any], optimizer: torch.optim.Optim
         raise CheckpointError(f'优化器状态实际加载失败：{exc}') from exc
 
 
-__all__ = ['MUON_CLASS', 'build_optimizer', 'validate_optimizer_state']
+__all__ = ['MUON_CLASS', 'build_optimizer', 'validate_optimizer_state',
+           'learning_rate_for_update', 'optimizer_routing_report']

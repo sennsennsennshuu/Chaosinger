@@ -1,237 +1,173 @@
-"""统一模型的严格配置：根目录相对继承、显式字段映射及 checkpoint 嵌套还原。
+"""Chaosinger v3 严格配置、项目相对路径和可复现序列化。
 
-加载配置只读取 YAML，不探测音频、不生成外部标签，也不创建模型或优化器。
-顶层便于编辑的字段最终均写入同一个 Config；不存在三个模型或三个训练阶段。
+配置加载只读取 YAML，不读取音频、不创建目录、不加载模型。schema 3 不迁移
+旧配置；缺少版本、未知字段、重复键、继承环和同层别名碰撞均立即报错。
+真实分析器提供 119 个观测槽，其中只有 117 个受监督，不能混为 117 维接口。
 """
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+import hashlib
 import json
 import math
+
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def project_path(value: str | Path, *, output: bool = False) -> Path:
-    """仅接受非空相对路径；输出及主配置继承必须限制在真实项目目录内。
+    """解析项目相对路径；只读输入允许显式复用上级目录。
 
-    原始数据和权重读路径仍可使用已授权的上级目录；resolve 同时消除 ..
-    并检查符号链接的真实目标，不能通过链接把输出导向项目外。
+    同时识别 Windows 和 POSIX 的绝对路径，避免 Linux 将 C:\\foo 当作相对路径。
+    output=True 保留原公开 API 的项目内边界；具体生成位置还须由 artifact_path
+    限制在 artifacts，配置文件本身使用单独的 _configuration_path 检查。
     """
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError('项目配置路径必须为非空相对路径')
-    path = Path(value)
-    if path.is_absolute() or path.drive or path.root:
+    text = str(value)
+    windows, posix = PureWindowsPath(text), PurePosixPath(text)
+    if windows.drive or windows.root or posix.is_absolute():
         raise ValueError(f'项目配置必须使用相对路径：{value}')
-    resolved = (PROJECT_ROOT / path).resolve()
+    resolved = (PROJECT_ROOT / Path(text.replace('\\', '/'))).resolve()
     if output and not resolved.is_relative_to(PROJECT_ROOT):
         raise ValueError(f'输出或配置文件不能离开项目目录：{value}')
     return resolved
 
 
+def artifact_path(value: str | Path) -> Path:
+    """生成物必须位于当前 v3/artifacts 内，含 .. 或符号链接时也检查真实目标。"""
+    resolved = project_path(value, output=True)
+    artifact_root = PROJECT_ROOT / 'artifacts'
+    if not resolved.is_relative_to(artifact_root):
+        raise ValueError(f'v3 产物只能写入 artifacts：{value}')
+    return resolved
+
+
+def _configuration_path(value: str | Path) -> Path:
+    """配置只从 v3 内部读取；禁止通过 base_config 混载 v2 模型配置。"""
+    return project_path(value, output=True)
+
+
 @dataclass
 class ModelConfig:
-    hidden_size: int = 256
-    num_heads: int = 4
-    encoder_layers: int = 4
-    state_layers: int = 3
-    phonator_layers: int = 6
-    flow_layers: int = 4
-    ffn_multiplier: int = 3
+    """唯一正式 768d 结构入口；小尺寸仅允许内部单元 fixture 显式构造。"""
+    hidden_size: int = 768
+    num_heads: int = 12
+    encoder_layers: int = 8
+    state_layers: int = 4
+    phonator_layers: int = 12
+    flow_layers: int = 8
+    ffn_multiplier: int = 4
     kernel_size: int = 15
     dropout: float = .1
+    drop_path_rate: float = .1
     state_stride: int = 4
     gradient_checkpointing: bool = True
-    pitch_limit_cents: float = 1200
-    mel_mean: float = -5
-    mel_std: float = 3
+    pitch_limit_cents: float = 1200.
+    mel_mean: float = -5.
+    mel_std: float = 3.
     flow_steps: int = 8
     reflow_t0: float = .4
-    # 学习到的清浊分数判定阈值。旧模型默认 0.5，正式 Variance 可独立校定。
-    voicing_threshold: float = .5
-    # 0/1 保留旧检查点；2 在 PC-NSF 同一相位及内部激励上提供有界补充。
-    source_filter_revision: int = 0
-    # 新正式程序只支持四轴独立声区；旧产品冻结在test归档，不经此训练入口。
-    # 旧checkpoint必须由读取器显式拒绝，不能以数据类默认值冒充新能力。
-    registration_control_revision: int = 2
-    # 1为ACO增加独立歌手残差：声学读出和Reflow均直接读取同一歌手向量。
-    # 旧断点未保存此键时仍为0；不能把新增结构冒充原配置严格续训。
-    acoustic_identity_revision: int = 0
-    # 版本1保留旧学习型共享身份；版本2使用完整训练歌手表的等权均值，
-    # 不新增参数。旧PT缺省0；各版本缺省/100%声线均使用原歌手表。
-    speaker_base_revision: int = 0
-    # 0保留整句相位；1使用音符局部相位和周期幅度锚点，不改变公开声乐轴。
-    variance_vibrato_revision: int = 0
-    # 1将周期载波的两维从旧慢轮廓/声学代理条件中隔离；旧父原在-1附近
-    # 训练，重定心后不能让载波开关同时制造无关的平均音高/音色代理偏移。
-    variance_vibrato_condition_revision: int = 0
-    # 1保留一份冻结旧StateHead维持非载波17轴；2另固定已冻结planner的模式。
-    # 3用于从零联合训练：同形legacy_prior学习17轴，prior学习载波；载波和
-    # phase只读取已断开上游梯度的条件，两个分支自身仍正常训练。
-    # 默认0不创建附加模块，旧检查点的参数键与原前向保持。
-    variance_carrier_branch_revision: int = 0
+    voicing_threshold: float = .45
+    # v3 不保留旧版本回退开关；12 维微观头由模型及声码器合同共同约束。
+    source_filter_revision: int = 3
+    source_filter_residual_limit: float = .25
 
 
 @dataclass
 class LossConfig:
-    # 版本 3 的内部声乐状态只从录音和乐谱拟合，不再接收声乐标签。
+    """直接观测及波形目标；不包含无标签控制、旧状态锚和历史迁移版本。"""
     objective_version: int = 3
-    posterior_mel: float = 1
-    prior_mel: float = 1
+    mel: float = 1.
+    duration: float = .05
     pitch: float = .2
     voicing: float = .1
-    duration: float = .05
-    kl: float = .001
-    kl_free_nats: float = .02
-    kl_warmup_steps: int = 6000
-    state_smoothness: float = .001
+    periodicity: float = .05
+    onset: float = .1
+    vibrato: float = .2
+    dynamics: float = .1
+    glottal: float = .05
+    hf_energy: float = .05
+    oral_projection: float = .1
+    oral_polarity: float = .1
+    oral_trajectory: float = .05
+    # 仅约束固定构音下的录音增益干预，保留原始力度与音色的自然联系。
+    oral_gain_decoupling: float = .05
+    macro_envelope: float = .1
+    macro_difference: float = .05
     flow: float = .5
     flow_start_step: int = 3000
     flow_warmup_steps: int = 6000
-    flow_backbone_grad: float = 1.
-    # 1 保留历史噪声→GT训练桥；2 从部署可得的噪声/粗谱初态学习到GT。
-    # 这是训练目标版本，不改变模型张量、推理时钟或声码器权重。
-    reflow_bridge_revision: int = 1
-    # 低能项仍重建真实录音频谱，不把呼吸/清辅音压成零。默认0保持旧行为。
-    low_energy_mel: float = 0.
-    low_energy_logmel_threshold: float = -8.
-    low_energy_start_step: int = 0
-    low_energy_warmup_steps: int = 0
-    # 默认关闭的部署八步 Heun 终点监督；只校准 Flow，不回传到 Mel 主干。
-    flow_endpoint_full: float = 0.
-    flow_endpoint_low: float = 0.
-    flow_endpoint_low_logmel_threshold: float = -8.
+    # 终点指实际八步 Heun 输出；禁止用单次速度外推替代。
+    flow_endpoint: float = .2
     flow_endpoint_start_step: int = 0
-    flow_endpoint_warmup_steps: int = 64
-    flow_endpoint_chunk_size: int = 4
-    # 复用原单次velocity的线性训练路径终点代理；不是部署Heun终点。
-    # 默认0完全保持原Flow调用；只有主线显式迁移并接入后才可开启。
-    flow_velocity_terminal: float = 0.
-    # 1保留原训练velocity代理；2复用训练条件、额外一次部署t0速度。
-    # 两者都不是八步Heun实际终点，默认1避免旧配置语义静默变化。
-    flow_velocity_terminal_revision: int = 1
-    flow_velocity_terminal_logmel_threshold: float = -8.
-    flow_velocity_terminal_start_step: int = 0
-    flow_velocity_terminal_warmup_steps: int = 64
-    # 演唱高频真实Mel与纹理补充，默认关闭；与静段辅助独立计量。
-    # 不改变波形source_only边界、推理结构或冻结声码器权重。
-    singing_texture: float = 0.
-    flow_singing_texture: float = 0.
-    singing_texture_frequency_hz: float = 5000.
-    singing_texture_window_frames: int = 9
-    singing_texture_start_step: int = 0
-    singing_texture_warmup_steps: int = 64
-    # 默认关闭的时间/跨频带/中频结构补充；它是录音频谱代理，非立体感真值。
-    # 两条路径独立计权，Flow复用已有一次起点预测，不新增声码器或积分调用。
-    singing_structure: float = 0.
-    flow_singing_structure: float = 0.
-    singing_structure_start_step: int = 0
-    singing_structure_warmup_steps: int = 64
-    # 0保留旧起点纹理；正数将原Flow纹理平滑迁往K条完整乐句的真实Heun终点。
-    # 不添加波形梯度，不改主Mel/velocity全批；该路径仅由显式候选配置开启。
-    flow_singing_endpoint_samples: int = 0
-    flow_singing_endpoint_start_step: int = 0
-    flow_singing_endpoint_warmup_steps: int = 64
-    # 独立 Variance 的代理通道及 Acoustic 样本域目标，各自渐入。
-    # 清音类在 balanced BCE 中的风险权重；0.5 对两类等权。
-    clear_voice_loss_share: float = .5
-    proxy_voicing: float = .03
-    acoustic_proxy: float = .025
-    proxy_anti_collapse: float = .005
-    # 0保留旧预测方差下界；1用同向协方差使常量代理仍获得恢复梯度。
-    # 仅改变显式选择的VAR训练目标，不增加模型参数或修改旧推理接口。
-    variance_spread_revision: int = 0
-    # 新音高目标仅在版本1开启：20cents转折与同音符有声轮廓监督。
-    variance_pitch_revision: int = 0
-    variance_pitch_beta: float = .2
-    variance_pitch_delta: float = 0.
-    # 保留绝对时长目标，额外约束部署真实expm1分配的音符内比例。
-    variance_duration_ratio: float = 0.
-    # 仅显式新版VAR使用：观测支持帧改为平滑主轮廓＋相位无关周期解释。
-    # 默认零保留所有旧检查点的训练行为，不能仅靠改导出JSON伪装采用。
-    variance_vibrato_residual: float = 0.
-    variance_vibrato_extent: float = 0.
-    variance_vibrato_rate: float = 0.
-    variance_vibrato_rate_health: float = 0.
-    # 版本0保全历史不确定区间目标；版本1以观测质量加权、直接回归目标，
-    # 不再把检测器的入窗阈值或观测不确定度变成预测输出的免罚带。
-    # 版本2仅把幅度误差换成固定log1p相对尺度，频率沿用版本1。
-    variance_vibrato_target_revision: int = 0
-    variance_vibrato_parameter_beta: float = .05
-    # 版本1分别归一周期/直音类的录音质量，再按有效窗口数量合并。
-    # 不改变检测器或类内质量排序，避免两类置信分数尺度不同形成隐含先验。
-    variance_vibrato_balance_revision: int = 0
-    # 冻结旧VAR状态仅保护与既有ACO的工作坐标对齐，不是人工声乐真值。
-    variance_state_anchor: float = 0.
-    # 用同次发音内的频带比做弱方向比较；0 保留旧权重/旧目标的行为。
-    proxy_direction: float = 0.
-    # 默认兼容原模型。新版 Variance 配置开启带质量和有效掩码的相对构音辅助。
-    articulation_direction: float = 0.
-    articulation_start_step: int = 200
-    articulation_warmup_steps: int = 1000
-    proxy_start_step: int = 200
-    proxy_warmup_steps: int = 1000
+    flow_endpoint_warmup_steps: int = 6000
     waveform: float = .03
-    waveform_start_step: int = 1000
+    waveform_stft: float = 1.
+    waveform_macro: float = .1
+    waveform_macro_difference: float = .05
+    waveform_start_step: int = 0
     waveform_warmup_steps: int = 2000
-    # 旧检查点默认保留完整梯度；新版只校准声门补充头，阻断主声学／Mel。
-    waveform_gradient_mode: str = 'full'
+    waveform_gradient_mode: str = 'coupled'
+    inter_harmonic_valley: float = .05
+    glottal_modulation: float = .05
+    waveform_stft_sizes: list[int] = field(default_factory=lambda: [256, 512, 1024, 2048, 4096])
+    harmonic_frequency_min_hz: float = 2000.
+    harmonic_frequency_max_hz: float = 10000.
 
 
 @dataclass
 class TrainingConfig:
-    seed: int = 20261121
+    """训练执行参数；LR 时钟与 max_steps 独立，所有可写目录均属于 artifacts。"""
+    seed: int = 20261208
     device: str = 'cuda'
     precision: str = 'bf16'
     max_steps: int = 100000
-    learning_rate: float = .0002
-    min_learning_rate: float = .00002
-    warmup_steps: int = 2000
-    # 缺省保留旧PT的余弦语义；正式新训YAML显式选择warmup_step。
-    # 固定步长/倍率只描述衰减时钟，不从max_steps推导，延长训练不重排曲线。
-    lr_scheduler: str = 'warmup_cosine'
+    learning_rate: float = 8.e-5
+    min_learning_rate: float = 0.
+    warmup_steps: int = 4000
+    lr_scheduler: str = 'warmup_step'
     lr_decay_steps: int = 5000
     lr_decay_gamma: float = .8
-    # 0保持纯StepLR；启用时先使用固定参考周期的缓慢余弦前段，
-    # 再从分界点实际LR接上固定StepLR。参考周期与max_steps无关。
-    lr_slow_start_steps: int = 0
+    lr_slow_start_steps: int = 20000
     lr_slow_start_reference_steps: int = 100000
     weight_decay: float = .01
-    # 使用项目内的 DS 风格实现；Embedding/偏置等仍由组合中的 AdamW 处理。
     optimizer_cls: str = 'modules.optimizer.muon.Muon_AdamW'
     muon_args: dict[str, Any] = field(default_factory=lambda: {
         'weight_decay': .1, 'momentum': .95, 'nesterov': True, 'ns_steps': 5})
-    adamw_args: dict[str, Any] = field(default_factory=lambda: {'weight_decay': 0.0})
-    grad_clip: float = 1
-    accumulate_grad_batches: int = 8
-    max_batch_frames: int = 1200
-    max_batch_size: int = 2
+    adamw_args: dict[str, Any] = field(default_factory=lambda: {'weight_decay': 0.})
+    grad_clip: float = 1.
+    accumulate_grad_batches: int = 1
+    max_batch_frames: int = 12000
+    max_batch_size: int = 12
     num_workers: int = 0
-    validate_every: int = 1000
+    validate_every: int = 2000
     save_every: int = 1000
     log_every: int = 25
     keep_checkpoints: int = 5
     permanent_ckpt_start: int = 10000
     permanent_ckpt_interval: int = 10000
-    # 监控文件均落在当前实验内，恢复时继续使用同一个 TensorBoard run。
     tensorboard: bool = True
     tensorboard_media_interval: int = 4000
     num_valid_plots: int = 5
     val_with_vocoder: bool = True
-    finetune_enabled: bool = False
-    finetune_ckpt_path: str | None = None
-    finetune_ignored_params: list[str] = field(default_factory=list)
-    finetune_strict_shapes: bool = True
-    # 微调显式选择完整EMA父；普通断点恢复仍恢复各自model/EMA与优化器。
-    finetune_use_ema: bool = False
+    # 阶段与任务独立：同阶段完整恢复，pretrain→finetune 只继承权重。
+    dataset_stage: str = 'pretrain'
+    pretrain_learning_rate: float = 8.e-5
+    pretrain_warmup_steps: int = 4000
+    finetune_learning_rate: float = 3.e-5
+    finetune_warmup_steps: int = 500
+    init_checkpoint: str | None = None
+    init_use_ema: bool = True
+    target_speakers: list[str] = field(default_factory=list)
+    # 冻结尚未实现，入口显式拒绝；不复用旧控制迁移逻辑。
     freezing_enabled: bool = False
     frozen_params: list[str] = field(default_factory=list)
-    # 自动调节只改变执行资源；不改变精度、逻辑批次或整句注意力。
-    adaptive_resources: bool = True
+    adaptive_resources: bool = False
     resource_interval: int = 50
     min_workers: int = 0
     max_workers: int = 8
@@ -240,194 +176,126 @@ class TrainingConfig:
     cpu_threads: int = 0
     resource_memory_fraction: float = .8
     gpu_memory_reserve_mb: int = 1024
-    gpu_prefetch: bool = True
-    # auto 在启动时按可见 GPU 确定进程数；运行中不热改进程组。
+    gpu_prefetch: bool = False
     devices: str | int = 'auto'
     distributed_backend: str = 'auto'
     ema_decay: float = .999
-    # 训练过程与最终发布声库分开；ONNX 默认导出到 artifacts/<实验名>。
-    output_dir: str = 'checkpoints/test_v2'
-    prepared_dir: str = 'data/test_v2'
+    output_dir: str = 'artifacts/checkpoints/variance'
+    prepared_dir: str = 'artifacts/data'
     variance_checkpoint: str | None = None
-    variance_state_anchor_path: str | None = None
+    acoustic_condition_mode: str = 'online'
+    acoustic_cache_filename: str = 'training_cache.data'
+    # auto 随训练设备；cloud 使用 GPU 教师，local 可显式 CPU，权重始终冻结。
+    teacher_device: str = 'auto'
     teacher_hold_steps: int = 2000
     teacher_decay_steps: int = 8000
     teacher_min_ratio: float = .2
-    # 0保留原插值；1抽整句F0/UV端点；2仅在共同有声帧抽完整F0，概率沿用原日程。
-    teacher_sampling_revision: int = 0
-    # 仅Acoustic identity1/2的训练整句非载波状态扰动；默认0保持旧路径。
-    acoustic_identity_state_dropout: float = 0.0
-    # 音素本身已有语言前缀；训练时按句扰动冗余language_id，检验语言/身份
-    # 绑定。默认0保留原路径，不改音素、歌手、时序、表现条件或真实目标。
-    acoustic_identity_language_augmentation: float = 0.0
-    # 显式身份适配候选：同时形变同音素的条件与Mel，不改源文件或推理时序。
-    # 默认0不构造随机流；波形辅助不能消费形变后的Mel与未形变的原波形。
-    acoustic_identity_timing_augmentation: float = 0.0
-    # 仅版本1保留完整训练乐句的中立端点/中间身份采样及可恢复局部随机流。
-    # 版本0/2必须均为0；版本2的训练曝光沿用原身份，不采样平均身份。
-    speaker_base_probability: float = 0.0
-    speaker_interpolation_probability: float = 0.0
-    # 旧配置保留在线教师；新版声学训练读取离线绑定的表现条件与波形。
-    acoustic_condition_mode: str = 'online'
-    acoustic_cache_filename: str = 'training_cache.data'
-    # 声码器目标独立分组，限制辅助图峰值，不改变主模型的完整乐句批次。
-    waveform_batch_size: int = 8
-    waveform_batch_frames: int = 8192
-    # 0为完整波形辅助批次，旧配置缺键时仍走全量；正整数仅用于Acoustic
-    # source_only辅助估计。严格恢复须消费断点策略，不能以此默认值改旧策略。
-    waveform_samples: int = 0
-    # 真实八步终点辅助默认保留所选整句的有效上下文，省去尾填充与局部重算。
-    # checkpointed 显式回退旧执行路径；只改变执行方式，不改变目标或抽样。
-    flow_singing_endpoint_execution: str = 'direct_trimmed'
-    # 存量配置保持同步验证；独立快照可显式选择CPU或互斥排队的CUDA。
+    # 每步从批内抽取有效 0.5–1.0 s 窗口，不能退化为整批整句声码器反传。
+    waveform_samples: int = 1
+    waveform_min_seconds: float = .5
+    waveform_max_seconds: float = 1.
+    waveform_batch_size: int = 1
+    waveform_batch_frames: int = 86
+    flow_endpoint_samples: int = 1
+    flow_endpoint_execution: str = 'direct_trimmed'
     async_validation: bool = False
-    validation_device: str = 'cpu'
+    validation_device: str = 'cuda'
     validation_cpu_threads: int = 4
+    # 每批 25% 概率附加一次有检查点的 ACO 增益反例；eval/导出不执行。
+    oral_gain_probability: float = .25
+    oral_gain_max_db: float = 3.
+
+    # G：只在训练集拼接同歌手同音色前窗；所有监督由独立 loss mask 限定目标句。
+    context_prob_zero: float = .25
+    context_neighbor_prob: float = .70
+    context_min_seconds: float = .5
+    context_max_seconds: float = 4.
+    context_neighbor_min_seconds: float = 2.
+    context_sp_min_seconds: float = .15
+    context_sp_max_seconds: float = .30
+    # 编码状态只抖动5:32；主F0/清浊和全部监督目标绝不原位修改。
+    aco_state_jitter_std_min: float = .01
+    aco_state_jitter_std_max: float = .02
 
 
 @dataclass
 class AnalysisConfig:
-    """与旧 Mel/F0 独立的只读附加观测。深度模型的分数用于筛查，保持未校准属性。"""
+    """实际 metadata 为119槽/117受监督维度；RMVPE提供主F0，pitch.onnx提供辅助清浊与周期质量。"""
     analyzer_model: str = 'checkpoints/analyzer/analyzer.onnx'
     analyzer_metadata: str = 'checkpoints/analyzer/analyzer_metadata.json'
     pitch_model: str = 'checkpoints/analyzer/pitch.onnx'
     pitch_metadata: str = 'checkpoints/analyzer/pitch_metadata.json'
+    observation_dim: int = 119
+    supervised_observation_dim: int = 117
     filename: str = 'analysis.data'
     minimum_rms_dbfs: float = -65.
     periodicity_threshold: float = .7
+    vr_checkpoint: str = 'checkpoints/vr/model.pt'
+    vr_device: str = 'auto'
+    min_observation_quality: float = .2
+    neighbor_max_gap_seconds: float = 3.
 
 
 @dataclass
 class Config:
-    schema_version: int = 2
-    task: str = 'unified'  # 仅存量模型使用 unified；独立新模型显式声明角色。
+    """公开入口保留 Config.audio/model/loss/training 与完整 to_dict 序列化。"""
+    schema_version: int = 3
+    task: str = 'variance'
     analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
     audio: dict[str, Any] = field(default_factory=lambda: {
         'sample_rate': 44100, 'hop_size': 512, 'n_fft': 2048, 'win_size': 2048,
-        'num_mels': 128, 'fmin': 40, 'fmax': 16000})
+        'num_mels': 128, 'fmin': 40., 'fmax': 16000.})
     model: ModelConfig = field(default_factory=ModelConfig)
     loss: LossConfig = field(default_factory=LossConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
     data: dict[str, Any] = field(default_factory=lambda: {
-        'max_phrase_seconds': 12.0, 'min_phrase_seconds': .25, 'validation_fraction': .05,
+        'max_phrase_seconds': 42., 'min_phrase_seconds': .25, 'validation_fraction': .05,
         'channel_policy': 'reject', 'alignment_tolerance_seconds': .05,
         'missing_score': 'reject', 'pitch_device': 'cpu', 'rest_voicing_policy': 'mask'})
-    dataset_config: str = 'configs/datasets.yaml'
+    dataset_config: str = 'configs/dataset.yaml'
     vocoder_checkpoint: str = 'checkpoints/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.ckpt'
     pitch_checkpoint: str = 'checkpoints/rmvpe/model.pt'
 
     def to_dict(self) -> dict[str, Any]:
-        """保存完整生效值；不把继承路径、顶层别名或 YAML 语法带入 checkpoint。"""
-        result = asdict(self)
-        if self.model.speaker_base_revision == 0:
-            # 未启用的新能力不能改变历史检查点的规范化字典与配置指纹。
-            result['model'].pop('speaker_base_revision')
-            if self.training.speaker_base_probability == self.training.speaker_interpolation_probability == 0.:
-                result['training'].pop('speaker_base_probability')
-                result['training'].pop('speaker_interpolation_probability')
-        if self.training.lr_scheduler == 'warmup_cosine':
-            # 历史配置没有这些键，不能因新增可选调度器改变其config_hash，
-            # 更不能让已选完整PT在导出/严格恢复时被当成另一份训练配置。
-            for name in ('lr_scheduler', 'lr_decay_steps', 'lr_decay_gamma',
-                         'lr_slow_start_steps', 'lr_slow_start_reference_steps'):
-                result['training'].pop(name)
-        elif not self.training.lr_slow_start_steps:
-            # 未启用的缓降段不改变已有纯StepLR断点的序列化合同。
-            result['training'].pop('lr_slow_start_steps')
-            result['training'].pop('lr_slow_start_reference_steps')
-        return result
+        """保存全部有效字段；不删除调度时钟、不携带继承指令或依赖默认版本。"""
+        return asdict(self)
 
 
-# 这是有意限制的公开顶层字段表；只映射本项目实际实现的配置，
-# 不接受其它任务选择器或未实现字段。
+# 顶层简写只用于编辑便利；同文件出现简写与嵌套写法时始终拒绝碰撞。
 TOP_LEVEL_FIELD_MAP: dict[str, tuple[str, ...]] = {
-    'audio_sample_rate': ('audio', 'sample_rate'),
-    'audio_num_mel_bins': ('audio', 'num_mels'),
-    'hop_size': ('audio', 'hop_size'),
-    'fft_size': ('audio', 'n_fft'),
-    'win_size': ('audio', 'win_size'),
-    'fmin': ('audio', 'fmin'),
-    'fmax': ('audio', 'fmax'),
-    'hidden_size': ('model', 'hidden_size'),
-    'num_heads': ('model', 'num_heads'),
-    'encoder_layers': ('model', 'encoder_layers'),
-    'state_layers': ('model', 'state_layers'),
-    'phonator_layers': ('model', 'phonator_layers'),
-    'flow_layers': ('model', 'flow_layers'),
-    'ffn_multiplier': ('model', 'ffn_multiplier'),
-    'kernel_size': ('model', 'kernel_size'),
-    'dropout': ('model', 'dropout'),
-    'state_stride': ('model', 'state_stride'),
-    'gradient_checkpointing': ('model', 'gradient_checkpointing'),
-    'pitch_limit_cents': ('model', 'pitch_limit_cents'),
-    'mel_mean': ('model', 'mel_mean'),
-    'mel_std': ('model', 'mel_std'),
-    'flow_steps': ('model', 'flow_steps'),
-    'seed': ('training', 'seed'),
-    'device': ('training', 'device'),
-    'precision': ('training', 'precision'),
-    'max_updates': ('training', 'max_steps'),
-    'min_learning_rate': ('training', 'min_learning_rate'),
-    'warmup_steps': ('training', 'warmup_steps'),
-    'lr_scheduler': ('training', 'lr_scheduler'),
-    'lr_decay_steps': ('training', 'lr_decay_steps'),
-    'lr_decay_gamma': ('training', 'lr_decay_gamma'),
-    'lr_slow_start_steps': ('training', 'lr_slow_start_steps'),
-    'lr_slow_start_reference_steps': ('training', 'lr_slow_start_reference_steps'),
-    'grad_clip': ('training', 'grad_clip'),
-    'accumulate_grad_batches': ('training', 'accumulate_grad_batches'),
-    'max_batch_frames': ('training', 'max_batch_frames'),
-    'max_batch_size': ('training', 'max_batch_size'),
-    'ds_workers': ('training', 'num_workers'),
-    'val_check_interval': ('training', 'validate_every'),
-    'save_every': ('training', 'save_every'),
-    'log_every': ('training', 'log_every'),
-    'num_ckpt_keep': ('training', 'keep_checkpoints'),
-    'permanent_ckpt_start': ('training', 'permanent_ckpt_start'),
-    'permanent_ckpt_interval': ('training', 'permanent_ckpt_interval'),
-    'tensorboard': ('training', 'tensorboard'),
-    'tensorboard_media_interval': ('training', 'tensorboard_media_interval'),
-    'num_valid_plots': ('training', 'num_valid_plots'),
-    'val_with_vocoder': ('training', 'val_with_vocoder'),
-    'finetune_enabled': ('training', 'finetune_enabled'),
-    'finetune_ckpt_path': ('training', 'finetune_ckpt_path'),
-    'finetune_ignored_params': ('training', 'finetune_ignored_params'),
-    'finetune_strict_shapes': ('training', 'finetune_strict_shapes'),
-    'finetune_use_ema': ('training', 'finetune_use_ema'),
-    'freezing_enabled': ('training', 'freezing_enabled'),
-    'frozen_params': ('training', 'frozen_params'),
-    'adaptive_resources': ('training', 'adaptive_resources'),
-    'resource_interval': ('training', 'resource_interval'),
-    'min_workers': ('training', 'min_workers'),
-    'max_workers': ('training', 'max_workers'),
-    'prefetch_factor': ('training', 'prefetch_factor'),
-    'pin_memory': ('training', 'pin_memory'),
-    'cpu_threads': ('training', 'cpu_threads'),
-    'resource_memory_fraction': ('training', 'resource_memory_fraction'),
-    'gpu_memory_reserve_mb': ('training', 'gpu_memory_reserve_mb'),
-    'gpu_prefetch': ('training', 'gpu_prefetch'),
-    'pl_trainer_devices': ('training', 'devices'),
-    'distributed_backend': ('training', 'distributed_backend'),
-    'ema_decay': ('training', 'ema_decay'),
-    'output_dir': ('training', 'output_dir'),
-    'binary_data_dir': ('training', 'prepared_dir'),
-    'vocoder_ckpt': ('vocoder_checkpoint',),
-    'pe_ckpt': ('pitch_checkpoint',),
+    'audio_sample_rate': ('audio', 'sample_rate'), 'audio_num_mel_bins': ('audio', 'num_mels'),
+    'hop_size': ('audio', 'hop_size'), 'fft_size': ('audio', 'n_fft'), 'win_size': ('audio', 'win_size'),
+    'fmin': ('audio', 'fmin'), 'fmax': ('audio', 'fmax'),
+    **{name: ('model', name) for name in (
+        'hidden_size', 'num_heads', 'encoder_layers', 'state_layers', 'phonator_layers',
+        'flow_layers', 'ffn_multiplier', 'kernel_size', 'dropout', 'drop_path_rate',
+        'state_stride', 'gradient_checkpointing', 'pitch_limit_cents', 'mel_mean', 'mel_std', 'flow_steps')},
+    **{name: ('training', name) for name in (
+        'seed', 'device', 'precision', 'min_learning_rate', 'warmup_steps', 'lr_scheduler',
+        'lr_decay_steps', 'lr_decay_gamma', 'lr_slow_start_steps', 'lr_slow_start_reference_steps',
+        'grad_clip', 'accumulate_grad_batches', 'max_batch_frames', 'max_batch_size', 'save_every',
+        'log_every', 'permanent_ckpt_start', 'permanent_ckpt_interval', 'tensorboard',
+        'tensorboard_media_interval', 'num_valid_plots', 'val_with_vocoder', 'dataset_stage',
+        'pretrain_learning_rate', 'pretrain_warmup_steps', 'finetune_learning_rate',
+        'finetune_warmup_steps', 'init_checkpoint', 'init_use_ema', 'target_speakers', 'teacher_device',
+        'freezing_enabled', 'frozen_params', 'adaptive_resources', 'resource_interval', 'min_workers',
+        'max_workers', 'prefetch_factor', 'pin_memory', 'cpu_threads', 'resource_memory_fraction',
+        'gpu_memory_reserve_mb', 'gpu_prefetch', 'distributed_backend', 'ema_decay', 'output_dir')},
+    'max_updates': ('training', 'max_steps'), 'ds_workers': ('training', 'num_workers'),
+    'val_check_interval': ('training', 'validate_every'), 'num_ckpt_keep': ('training', 'keep_checkpoints'),
+    'pl_trainer_devices': ('training', 'devices'), 'binary_data_dir': ('training', 'prepared_dir'),
+    'vocoder_ckpt': ('vocoder_checkpoint',), 'pe_ckpt': ('pitch_checkpoint',),
 }
-OPTIMIZER_FIELD_MAP = {'lr': ('training', 'learning_rate'),
-                       'weight_decay': ('training', 'weight_decay'),
-                       'optimizer_cls': ('training', 'optimizer_cls'),
-                       'muon_args': ('training', 'muon_args'),
-                       'adamw_args': ('training', 'adamw_args')}
-_SECTION_CLASSES = {'model': ModelConfig, 'loss': LossConfig,
-                    'training': TrainingConfig, 'analysis': AnalysisConfig}
-_SECTION_FIELDS = {name: {spec.name for spec in fields(cls)}
-                   for name, cls in _SECTION_CLASSES.items()}
+OPTIMIZER_FIELD_MAP = {name: ('training', target) for name, target in (
+    ('lr', 'learning_rate'), ('weight_decay', 'weight_decay'), ('optimizer_cls', 'optimizer_cls'),
+    ('muon_args', 'muon_args'), ('adamw_args', 'adamw_args'))}
+_SECTION_CLASSES = {'model': ModelConfig, 'loss': LossConfig, 'training': TrainingConfig, 'analysis': AnalysisConfig}
+_SECTION_FIELDS = {name: {spec.name for spec in fields(cls)} for name, cls in _SECTION_CLASSES.items()}
 _SECTION_FIELDS.update(audio=set(Config().audio), data=set(Config().data))
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
-    """先校验容器和键类型，让错误 YAML 始终获得可定位的配置错误。"""
+    """不接受 None、序列或非字符串键，避免 YAML 错误静默落入默认配置。"""
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise ValueError(f'{label} 必须是字符串键的配置映射')
     return value
@@ -440,8 +308,10 @@ def _known_keys(values: dict[str, Any], allowed: set[str], label: str) -> None:
 
 
 def _validate_tree(value: Any, active: set[int] | None = None) -> None:
-    """拒绝 YAML 自引用锚点；普通共享锚点允许，不能用其构造无限递归配置。"""
-    if not isinstance(value, (dict, list)):
+    """共享 YAML 锚点允许，自引用锚点拒绝；所有嵌套数值必须有限。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError('配置不能包含 NaN 或 Inf')
+    if not isinstance(value, (dict, list, tuple)):
         return
     active = set() if active is None else active
     identity = id(value)
@@ -458,7 +328,6 @@ def _validate_tree(value: Any, active: set[int] | None = None) -> None:
 
 
 def _assign(values: dict[str, Any], target: tuple[str, ...], item: Any, source: str) -> None:
-    """同一文件只允许一种写法；即使值相同也拒绝顶层/嵌套碰撞。"""
     destination = values if len(target) == 1 else values.setdefault(target[0], {})
     if target[-1] in destination:
         raise ValueError(f'配置碰撞：{source} 与 {".".join(target)} 重复指定同一项')
@@ -466,11 +335,13 @@ def _assign(values: dict[str, Any], target: tuple[str, ...], item: Any, source: 
 
 
 def _normalize_fields(values: Any) -> dict[str, Any]:
-    """每个继承层独立规范化，再合并；不会让默认层的嵌套字段阻断显式覆盖。"""
+    """每个继承层先检查版本及未知键，旧父配置不能被 schema:3 子层覆盖洗白。"""
     values = _mapping(values, '配置根节点')
+    if 'schema_version' in values and (type(values['schema_version']) is not int or values['schema_version'] != 3):
+        raise ValueError('此入口只接受 schema_version: 3；拒绝 v2 配置及旧检查点')
     canonical = {spec.name for spec in fields(Config)}
     _known_keys(values, canonical | set(TOP_LEVEL_FIELD_MAP) | {'optimizer_args'}, 'Config')
-    normalized = {}
+    normalized: dict[str, Any] = {}
     for name in canonical & values.keys():
         item = values[name]
         if name in _SECTION_FIELDS:
@@ -488,16 +359,15 @@ def _normalize_fields(values: Any) -> dict[str, Any]:
 
 
 def _construct(cls: type, values: dict[str, Any]):
-    values = _mapping(values, cls.__name__)
+    _mapping(values, cls.__name__)
     _known_keys(values, {spec.name for spec in fields(cls)}, cls.__name__)
     return cls(**values)
 
 
 def _validate_scalar_types(value: Any) -> None:
-    """bool 是 int 子类，必须排除；浮点字段允许整数数值但不能接受 NaN/Inf。"""
+    """bool 不能冒充 int，所有标量类型必须与公开 dataclass 声明一致。"""
     for spec in fields(value):
-        item = getattr(value, spec.name)
-        expected = spec.type
+        item, expected = getattr(value, spec.name), spec.type
         if expected in (int, 'int') and type(item) is not int:
             raise ValueError(f'{type(value).__name__}.{spec.name} 必须为整数')
         if expected in (bool, 'bool') and type(item) is not bool:
@@ -508,10 +378,62 @@ def _validate_scalar_types(value: Any) -> None:
             raise ValueError(f'{type(value).__name__}.{spec.name} 必须为有限数值')
 
 
+def _positive_ints(values: dict[str, Any], names: tuple[str, ...], label: str, *, zero: bool = False) -> None:
+    for name in names:
+        value = values[name]
+        if type(value) is not int or value < (0 if zero else 1):
+            raise ValueError(f'{label}.{name} 必须为{"非负" if zero else "正"}整数')
+
+
+def _finite_number(value: Any, label: str, *, minimum: float = 0.) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
+        raise ValueError(f'{label} 必须为不小于 {minimum} 的有限数值')
+
+
+def _validate_optimizer(training: TrainingConfig) -> None:
+    """配置读取不导入 Torch；与构建器使用同一组受支持超参数。"""
+    if training.optimizer_cls not in ('modules.optimizer.muon.Muon_AdamW', 'torch.optim.AdamW'):
+        raise ValueError('optimizer_cls 只支持项目 Muon_AdamW 或显式 torch.optim.AdamW')
+    allowed = {
+        'muon_args': {'weight_decay', 'momentum', 'nesterov', 'ns_steps'},
+        'adamw_args': {'weight_decay', 'betas', 'eps', 'amsgrad', 'maximize', 'foreach', 'fused',
+                       'capturable', 'differentiable'},
+    }
+    for label, names in allowed.items():
+        args = _mapping(getattr(training, label), f'training.{label}')
+        _known_keys(args, names, f'training.{label}')
+        for name, value in args.items():
+            if name in ('nesterov', 'amsgrad', 'maximize', 'capturable', 'differentiable'):
+                if type(value) is not bool:
+                    raise ValueError(f'{label}.{name} 必须为布尔值')
+            elif name in ('foreach', 'fused'):
+                if value is not None and type(value) is not bool:
+                    raise ValueError(f'{label}.{name} 必须为布尔值或 null')
+            elif name == 'ns_steps':
+                if type(value) is not int or not 1 <= value <= 20:
+                    raise ValueError('muon_args.ns_steps 必须为 1..20 的整数')
+            elif name == 'betas':
+                if not isinstance(value, (list, tuple)) or len(value) != 2:
+                    raise ValueError('adamw_args.betas 必须包含两个 [0,1) 数值')
+                for beta in value:
+                    _finite_number(beta, 'adamw_args.beta')
+                    if beta >= 1:
+                        raise ValueError('adamw_args.beta 必须小于 1')
+            else:
+                _finite_number(value, f'{label}.{name}')
+                if (name == 'eps' and value <= 0) or (name == 'momentum' and value >= 1):
+                    raise ValueError(f'{label}.{name} 越界')
+    adam = training.adamw_args
+    if adam.get('capturable') or adam.get('differentiable') or (adam.get('foreach') and adam.get('fused')):
+        raise ValueError('不支持图捕获/可微 AdamW，且 foreach 与 fused 不能同时开启')
+
+
 def config_from_dict(values: dict[str, Any]) -> Config:
-    """恢复生效配置，旧字典缺省的新字段由默认值补齐；不解释 base_config 文件指令。"""
+    """从有效字典严格恢复 v3；版本必须显式提供，绝不升级缺版本或 v2 字典。"""
     _validate_tree(values)
     values = _normalize_fields(values)
+    if values.get('schema_version') != 3:
+        raise ValueError('v3 配置必须显式提供 schema_version: 3；拒绝缺版本旧配置')
     for name, cls in _SECTION_CLASSES.items():
         if name in values:
             values[name] = _construct(cls, values[name])
@@ -519,343 +441,152 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     for name in ('audio', 'data'):
         values[name] = {**getattr(defaults, name), **values.get(name, {})}
     config = _construct(Config, values)
-    m, t = config.model, config.training
-    for section in (config, m, t, config.loss, config.analysis):
+    m, t, loss, analysis = config.model, config.training, config.loss, config.analysis
+    for section in (config, m, t, loss, analysis):
         _validate_scalar_types(section)
-    if config.schema_version != 2:
-        raise ValueError('此入口只读取 Chaosinger v2 配置；不接受其它配置格式')
-    if config.task not in ('unified', 'acoustic', 'variance'):
-        raise ValueError('task 只允许 acoustic、variance 或存量 unified')
-    if not 0. <= m.reflow_t0 < 1.:
-        raise ValueError('model.reflow_t0 必须在 [0,1)')
-    if not 0. < m.voicing_threshold < 1.:
-        raise ValueError('model.voicing_threshold 必须在 (0,1)')
-    if type(m.registration_control_revision) is not int or m.registration_control_revision != 2:
-        raise ValueError('新正式程序仅允许model.registration_control_revision=2，旧模型请使用2.3.5')
-    if m.source_filter_revision not in (0, 1, 2) or (m.source_filter_revision and config.task != 'acoustic'):
-        raise ValueError('model.source_filter_revision 仅支持 0 或 Acoustic 的版本 1/2')
-    if (type(m.acoustic_identity_revision) is not int or m.acoustic_identity_revision not in (0, 1, 2)
-            or (m.acoustic_identity_revision and config.task != 'acoustic')):
-        raise ValueError('model.acoustic_identity_revision仅支持0或Acoustic的版本1/2')
-    if (type(m.speaker_base_revision) is not int or m.speaker_base_revision not in (0, 1, 2)
-            or (m.speaker_base_revision and config.task not in ('variance', 'acoustic'))):
-        raise ValueError('model.speaker_base_revision仅支持0或VAR/ACO的版本1/2')
-    if m.speaker_base_revision and config.task == 'acoustic' and m.acoustic_identity_revision != 2:
-        raise ValueError('共享中立底模的ACO必须使用完整身份版本2，保证各注入支路同源')
-    if (not 0. <= t.speaker_base_probability <= 1.
-            or not 0. <= t.speaker_interpolation_probability <= 1.
-            or t.speaker_base_probability + t.speaker_interpolation_probability > 1.):
-        raise ValueError('底模端点与中间身份采样概率须在[0,1]，合计不能超过1')
-    if ((t.speaker_base_probability or t.speaker_interpolation_probability)
-            and m.speaker_base_revision != 1):
-        raise ValueError('身份强度采样只允许用于版本1共享中立底模；版本0/2的两项采样概率必须为0')
-    if (type(m.variance_vibrato_revision) is not int or m.variance_vibrato_revision not in (0, 1)
-            or (m.variance_vibrato_revision and config.task != 'variance')):
-        raise ValueError('model.variance_vibrato_revision仅支持0或Variance的版本1')
-    if (type(m.variance_vibrato_condition_revision) is not int
-            or m.variance_vibrato_condition_revision not in (0, 1)
-            or (m.variance_vibrato_condition_revision
-                and (config.task != 'variance' or m.variance_vibrato_revision != 1))):
-        raise ValueError('颤音条件隔离只支持显式新版VAR，旧配置默认0保持原行为')
-    if (type(m.variance_carrier_branch_revision) is not int
-            or m.variance_carrier_branch_revision not in (0, 1, 2, 3)
-            or (m.variance_carrier_branch_revision and (config.task != 'variance'
-                or m.variance_vibrato_revision != 1 or m.variance_vibrato_condition_revision != 1))):
-        raise ValueError('独立载波分支只支持Variance的音符相位/条件隔离版本1、2或从零联合版本3')
-    if t.teacher_hold_steps < 0 or t.teacher_decay_steps < 1 or not 0. <= t.teacher_min_ratio <= 1.:
-        raise ValueError('教师强制步数与比例配置越界')
-    if (type(t.teacher_sampling_revision) is not int or t.teacher_sampling_revision not in (0, 1, 2)
-            or (t.teacher_sampling_revision and (config.task != 'acoustic'
-                or config.loss.objective_version != 5))):
-        raise ValueError('教师端点抽样只支持Acoustic v5的显式版本1/2，默认0保留旧路径')
-    if (not 0. <= t.acoustic_identity_state_dropout <= 1.
-            or (t.acoustic_identity_state_dropout > 0.
-                and (config.task != 'acoustic' or m.acoustic_identity_revision not in (1, 2)))):
-        raise ValueError('training.acoustic_identity_state_dropout须在[0,1]，非零仅支持Acoustic identity1/2')
-    if (not 0. <= t.acoustic_identity_language_augmentation <= 1.
-            or (t.acoustic_identity_language_augmentation > 0.
-                and (config.task != 'acoustic' or m.acoustic_identity_revision != 2))):
-        raise ValueError('training.acoustic_identity_language_augmentation须在[0,1]，非零仅支持Acoustic identity2')
-    if not 0. <= t.acoustic_identity_timing_augmentation <= 1.:
-        raise ValueError('training.acoustic_identity_timing_augmentation须在[0,1]')
-    if t.acoustic_identity_timing_augmentation > 0.:
-        if config.task != 'acoustic' or m.acoustic_identity_revision != 2:
-            raise ValueError('时长形变候选仅支持Acoustic独立逐层身份版本2')
-        if any(getattr(config.loss, field) != 0. for field in (
-                'waveform', 'flow_velocity_terminal', 'flow_singing_texture', 'flow_singing_structure',
-                'flow_endpoint_full', 'flow_endpoint_low')):
-            raise ValueError('时长形变候选须关闭原波形及独立Flow端点辅助，避免混用不同时间轴目标')
-    if t.acoustic_condition_mode not in ('online', 'cached', 'embedded'):
-        raise ValueError('training.acoustic_condition_mode 只允许 online、cached 或 embedded')
-    if (Path(t.acoustic_cache_filename).name != t.acoustic_cache_filename
-            or Path(t.acoustic_cache_filename).suffix != '.data'
-            or t.acoustic_cache_filename.casefold() in ('features.data', config.analysis.filename.casefold())
-            or any(c in t.acoustic_cache_filename for c in '\\/:')):
-        raise ValueError('training.acoustic_cache_filename 必须为独立的 .data 文件名')
-    if min(t.waveform_batch_size, t.waveform_batch_frames, t.validation_cpu_threads) < 1:
-        raise ValueError('波形分组预算和验证 CPU 线程必须大于零')
-    if t.validation_device not in ('cpu', 'cuda', 'cuda:0'):
-        raise ValueError('独立验证设备只允许 cpu、cuda 或 cuda:0；CUDA评估共用队列互斥锁')
-    if t.flow_singing_endpoint_execution not in ('direct_trimmed', 'checkpointed'):
-        raise ValueError('training.flow_singing_endpoint_execution只允许direct_trimmed或checkpointed')
-    if config.loss.waveform_gradient_mode not in ('full', 'source_only'):
-        raise ValueError('loss.waveform_gradient_mode 只允许 full 或 source_only')
-    if type(t.waveform_samples) is not int or t.waveform_samples < 0:
-        raise ValueError('training.waveform_samples必须为非负整数，不能使用bool')
-    if t.waveform_samples > 0 and (config.task != 'acoustic'
-                                  or config.loss.waveform_gradient_mode != 'source_only'):
-        raise ValueError('波形辅助抽样仅支持Acoustic的source_only梯度模式')
-    if t.variance_checkpoint is not None:
-        if config.task != 'acoustic' or not isinstance(t.variance_checkpoint, str):
-            raise ValueError('variance_checkpoint 仅为 Acoustic 的项目相对冻结检查点路径')
-        project_path(t.variance_checkpoint, output=True)
-    analysis = config.analysis
-    for path in (analysis.analyzer_model, analysis.analyzer_metadata, analysis.pitch_model, analysis.pitch_metadata):
-        project_path(path, output=True)
-    if (Path(analysis.filename).name != analysis.filename or Path(analysis.filename).suffix != '.data'
-            or analysis.filename.casefold() == 'features.data' or any(c in analysis.filename for c in '\\/:')):
-        raise ValueError('analysis.filename 必须为独立的 .data 文件名，不得使用 features.data')
-    if not -120. <= analysis.minimum_rms_dbfs <= 0. or not .5 < analysis.periodicity_threshold <= 1.:
-        raise ValueError('附加分析的 RMS 或周期性阈值越界，周期性阈值必须大于 0.5')
-    if m.hidden_size < 16 or m.num_heads < 1 or m.hidden_size % (2 * m.num_heads):
-        raise ValueError('hidden_size 必须能被 2*num_heads 整除，以保持完整的旋转注意力')
-    if any(v < 1 for v in (m.encoder_layers, m.state_layers, m.phonator_layers,
-                           m.flow_layers, m.state_stride, m.flow_steps, m.ffn_multiplier)):
-        raise ValueError('模型层数、stride、flow 步数必须为正整数')
-    if (m.kernel_size < 3 or m.kernel_size % 2 == 0 or not 0 <= m.dropout < 1
-            or m.mel_std <= 0 or m.pitch_limit_cents <= 0):
-        raise ValueError('模型的卷积核、dropout、mel 尺度或音高边界无效')
-    if t.precision not in ('fp32', 'bf16', 'fp16') or t.device not in ('cpu', 'cuda', 'auto'):
-        raise ValueError('precision 只允许 fp32/bf16/fp16，device 只允许 cpu/cuda/auto')
-    if min(t.max_steps, t.accumulate_grad_batches, t.max_batch_frames, t.max_batch_size,
-           t.validate_every, t.save_every, t.log_every, t.keep_checkpoints) <= 0:
-        raise ValueError('训练步数、batch、间隔与保留数量必须大于零')
-    if not 0 <= t.seed < 2**63 or not 0 <= t.warmup_steps < t.max_steps:
-        raise ValueError('seed 必须位于 [0, 2**63)，warmup_steps 必须位于 [0, max_steps)')
-    if (t.num_workers < 0 or t.learning_rate <= 0
-            or not 0 <= t.min_learning_rate <= t.learning_rate or not 0 <= t.ema_decay < 1):
-        raise ValueError('优化器或 EMA 配置无效')
-    if t.lr_scheduler not in ('warmup_cosine', 'warmup_step'):
-        raise ValueError('lr_scheduler只支持旧warmup_cosine或固定时钟warmup_step')
-    if t.lr_decay_steps < 1 or not 0 < t.lr_decay_gamma < 1:
-        raise ValueError('lr_decay_steps必须为正整数，lr_decay_gamma必须位于(0,1)')
-    if t.lr_scheduler == 'warmup_step' and t.min_learning_rate != 0:
-        raise ValueError('warmup_step不使用固定LR下限，请将min_learning_rate显式设为0')
-    if t.lr_slow_start_steps < 0 or t.lr_slow_start_reference_steps < 1:
-        raise ValueError('LR缓降分界不能为负，固定参考周期必须为正整数')
-    if (t.lr_scheduler == 'warmup_step' and t.lr_slow_start_steps
-            and not t.warmup_steps < t.lr_slow_start_steps < t.lr_slow_start_reference_steps):
-        raise ValueError('LR缓降分界必须位于warmup与固定参考周期之间')
-    if t.grad_clip <= 0 or t.weight_decay < 0:
-        raise ValueError('梯度边界或权重衰减无效')
-    if t.optimizer_cls not in ('modules.optimizer.muon.Muon_AdamW', 'torch.optim.AdamW'):
-        raise ValueError('optimizer_cls 只支持项目自定义 Muon_AdamW 或显式旧版 AdamW；不使用 torch.optim.Muon')
-    for label, args, allowed in (
-            ('muon_args', t.muon_args, {'weight_decay', 'momentum', 'nesterov', 'ns_steps'}),
-            ('adamw_args', t.adamw_args, {'weight_decay', 'betas', 'eps', 'amsgrad'})):
-        _mapping(args, label)
-        _known_keys(args, allowed, label)
-        for name, val in args.items():
-            if name in ('nesterov', 'amsgrad'):
-                if type(val) is not bool:
-                    raise ValueError(f'{label}.{name} 必须为布尔值')
-            elif name == 'ns_steps':
-                if type(val) is not int or not 1 <= val <= 20:
-                    raise ValueError('muon_args.ns_steps 必须为 1..20 的整数')
-            elif name == 'betas':
-                if (not isinstance(val, (tuple, list)) or len(val) != 2
-                        or any(type(x) not in (int, float) or not 0 <= x < 1 for x in val)):
-                    raise ValueError('adamw_args.betas 必须是两个 [0,1) 数值')
-            elif (type(val) not in (int, float) or not math.isfinite(val) or val < 0
-                  or (name == 'momentum' and val >= 1) or (name == 'eps' and val <= 0)):
-                raise ValueError(f'{label}.{name} 无效')
-    if (min(t.permanent_ckpt_start, t.permanent_ckpt_interval, t.num_valid_plots,
-            t.min_workers, t.cpu_threads, t.gpu_memory_reserve_mb) < 0
-            or min(t.tensorboard_media_interval, t.resource_interval, t.prefetch_factor) <= 0
-            or t.max_workers < t.min_workers or t.max_workers > 64
-            or not 0 < t.resource_memory_fraction < 1):
-        raise ValueError('检查点/监控/自适应资源的边界或间隔无效')
-    if (t.devices != 'auto' and (type(t.devices) is not int or t.devices < 1)):
-        raise ValueError('pl_trainer_devices 只支持 auto 或正整数进程数')
+    if config.task not in ('variance', 'acoustic'):
+        raise ValueError('v3 task 只支持 variance 或 acoustic')
+    formal_structure = (m.hidden_size, m.num_heads, m.encoder_layers, m.state_layers,
+                        m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.kernel_size)
+    if formal_structure != (768, 12, 8, 4, 12, 8, 4, 15):
+        raise ValueError('正式配置固定 768d/12heads/8,4,12,8 层/FFN4/kernel15；小模型只允许内部单元 fixture')
+    if min(m.encoder_layers, m.state_layers, m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.state_stride) < 1:
+        raise ValueError('模型层数、FFN 倍数及 stride 必须为正整数')
+    if m.kernel_size < 3 or m.kernel_size % 2 == 0 or not 0 <= m.dropout < 1 or not 0 <= m.drop_path_rate < 1:
+        raise ValueError('模型卷积核或 dropout/drop_path_rate 无效')
+    if m.mel_std <= 0 or m.pitch_limit_cents <= 0 or not 0 < m.voicing_threshold < 1 or not 0 <= m.reflow_t0 < 1:
+        raise ValueError('Mel 尺度、音高范围、清浊阈值或 Reflow 起点无效')
+    if m.flow_steps != 8 or m.source_filter_revision != 3 or not 0 < m.source_filter_residual_limit <= .25:
+        raise ValueError('v3 要求 flow_steps=8、source_filter_revision=3 和 (0,.25] 残差预算')
+    if loss.objective_version != 3 or loss.waveform_gradient_mode != 'coupled':
+        raise ValueError('v3 要求 objective_version=3 和 waveform_gradient_mode=coupled')
+    for name, value in asdict(loss).items():
+        if name not in ('waveform_gradient_mode', 'waveform_stft_sizes') and value < 0:
+            raise ValueError(f'loss.{name} 必须为非负数')
+    if (not isinstance(loss.waveform_stft_sizes, list)
+            or loss.waveform_stft_sizes != [256, 512, 1024, 2048, 4096]
+            or any(type(size) is not int for size in loss.waveform_stft_sizes)):
+        raise ValueError('v3 波形 STFT 必须使用 [256,512,1024,2048,4096] 五种窗长')
+    if analysis.observation_dim != 119 or analysis.supervised_observation_dim != 117:
+        raise ValueError('实际 analyzer metadata 为 119 维接口，其中 117 维受监督')
+    if not 0 < analysis.periodicity_threshold < 1:
+        raise ValueError('analysis.periodicity_threshold 必须在 (0,1)')
+    if analysis.vr_device not in ('cpu', 'cuda', 'auto'):
+        raise ValueError('analysis.vr_device 只允许 cpu/cuda/auto')
+    if not 0 <= analysis.min_observation_quality <= 1 or analysis.neighbor_max_gap_seconds < 0:
+        raise ValueError('观测质量应在[0,1]且相邻间隔应非负')
+    if not -120 <= analysis.minimum_rms_dbfs <= 0:
+        raise ValueError('minimum_rms_dbfs 必须在[-120,0] dBFS内')
+    for probability in (t.context_prob_zero, t.context_neighbor_prob):
+        if not 0 <= probability <= 1:
+            raise ValueError('只读前窗概率必须在[0,1]')
+    if not 0 < t.context_min_seconds <= t.context_neighbor_min_seconds <= t.context_max_seconds <= 4:
+        raise ValueError('前窗要求0<min<=neighbor_min<=max<=4秒')
+    if not .15 <= t.context_sp_min_seconds <= t.context_sp_max_seconds <= .30:
+        raise ValueError('前窗SP必须为0.15~0.30秒')
+    if not 0 <= t.aco_state_jitter_std_min <= t.aco_state_jitter_std_max <= .1:
+        raise ValueError('状态微抖动std必须满足0<=min<=max<=0.1')
+    for name in ('sample_rate', 'hop_size', 'n_fft', 'win_size', 'num_mels'):
+        _positive_ints(config.audio, (name,), 'audio')
+    if tuple(config.audio[name] for name in ('sample_rate', 'hop_size', 'num_mels')) != (44100, 512, 128):
+        raise ValueError('当前冻结 PC-NSF 要求 44100 Hz、hop=512、128 Mel')
+    if not 0 <= loss.harmonic_frequency_min_hz < loss.harmonic_frequency_max_hz <= config.audio['sample_rate'] / 2:
+        raise ValueError('谐波峰谷监督频段越界')
+    if config.audio['win_size'] > config.audio['n_fft']:
+        raise ValueError('audio.win_size 不能超过 n_fft')
+    for name in ('fmin', 'fmax'):
+        _finite_number(config.audio[name], f'audio.{name}')
+    if not config.audio['fmin'] < config.audio['fmax'] <= config.audio['sample_rate'] / 2:
+        raise ValueError('Mel 频率上下限越界')
+    if t.device not in ('cpu', 'cuda', 'auto') or t.precision not in ('fp32', 'bf16', 'fp16'):
+        raise ValueError('device 只支持 cpu/cuda/auto，precision 只支持 fp32/bf16/fp16')
+    positive_names = ('max_steps', 'accumulate_grad_batches', 'max_batch_frames', 'max_batch_size',
+                      'validate_every', 'save_every', 'log_every', 'keep_checkpoints', 'lr_decay_steps',
+                      'lr_slow_start_reference_steps', 'resource_interval', 'prefetch_factor',
+                      'tensorboard_media_interval', 'waveform_samples', 'waveform_batch_size',
+                      'waveform_batch_frames', 'flow_endpoint_samples', 'validation_cpu_threads')
+    _positive_ints(asdict(t), positive_names, 'training')
+    nonnegative_names = ('warmup_steps', 'lr_slow_start_steps', 'num_workers', 'permanent_ckpt_start',
+                         'permanent_ckpt_interval', 'min_workers', 'max_workers', 'cpu_threads',
+                         'gpu_memory_reserve_mb', 'num_valid_plots', 'teacher_hold_steps')
+    _positive_ints(asdict(t), nonnegative_names, 'training', zero=True)
+    if not 0 <= t.seed < 2**63 or t.learning_rate <= 0 or t.weight_decay < 0 or t.grad_clip <= 0:
+        raise ValueError('随机种子、学习率、衰减或梯度裁剪无效')
+    if t.lr_scheduler != 'warmup_step' or t.min_learning_rate != 0 or not 0 < t.lr_decay_gamma < 1:
+        raise ValueError('v3 仅支持无固定下限的 warmup_step 及 (0,1) 衰减倍率')
+    if t.lr_slow_start_steps and not t.warmup_steps < t.lr_slow_start_steps < t.lr_slow_start_reference_steps:
+        raise ValueError('固定缓降分界必须介于 warmup 与参考周期之间，与 max_steps 无关')
+    if not 0 <= t.ema_decay < 1 or not 0 < t.resource_memory_fraction < 1 or t.max_workers < t.min_workers or t.max_workers > 64:
+        raise ValueError('EMA、自适应资源比例或 worker 范围无效')
+    if t.devices != 'auto' and (type(t.devices) is not int or t.devices < 1):
+        raise ValueError('devices 只支持 auto 或正整数')
     if t.distributed_backend not in ('auto', 'gloo', 'nccl'):
         raise ValueError('distributed_backend 只支持 auto/gloo/nccl')
-    for name in ('frozen_params', 'finetune_ignored_params'):
-        values_list = getattr(t, name)
-        if (not isinstance(values_list, list) or any(not isinstance(x, str) or not x.strip() for x in values_list)
-                or len(values_list) != len(set(values_list))):
-            raise ValueError(f'{name} 必须为不重复的非空参数前缀/模式列表')
-    if t.finetune_enabled:
-        if not isinstance(t.finetune_ckpt_path, str) or not t.finetune_ckpt_path.strip():
-            raise ValueError('finetune_enabled 需要 finetune_ckpt_path')
-        project_path(t.finetune_ckpt_path, output=True)
-    elif t.finetune_ckpt_path is not None and not isinstance(t.finetune_ckpt_path, str):
-        raise ValueError('finetune_ckpt_path 必须为相对路径字符串或 null')
-    for key, val in asdict(config.loss).items():
-        if key in ('waveform_gradient_mode', 'low_energy_logmel_threshold',
-                   'flow_endpoint_low_logmel_threshold', 'flow_velocity_terminal_logmel_threshold'):
-            # 枚举已在前面单独验证，不能按数值损失权重比较。
-            continue
-        if val < 0:
-            raise ValueError(f'loss.{key} 必须是有限非负数')
-    objective_versions = {'unified': (3,), 'variance': (4,), 'acoustic': (4, 5)}[config.task]
-    if config.loss.objective_version not in objective_versions:
-        raise ValueError(f'{config.task} 的 objective_version 必须属于 {objective_versions}，且匹配独立训练状态')
-    if (type(config.loss.variance_spread_revision) is not int
-            or config.loss.variance_spread_revision not in (0, 1)):
-        raise ValueError('loss.variance_spread_revision 只支持0（旧方差）或1（同向协方差）')
-    if config.loss.variance_spread_revision != 0 and config.task != 'variance':
-        raise ValueError('同向代理展开目标只用于Variance')
-    if (type(config.loss.variance_pitch_revision) is not int
-            or config.loss.variance_pitch_revision not in (0, 1)):
-        raise ValueError('loss.variance_pitch_revision 只支持0或1')
-    if config.loss.variance_pitch_beta <= 0.:
-        raise ValueError('loss.variance_pitch_beta必须为正数')
-    if (config.loss.variance_pitch_revision or config.loss.variance_pitch_delta > 0.
-            or config.loss.variance_duration_ratio > 0.) and config.task != 'variance':
-        raise ValueError('音高轮廓与音符内比例目标只用于Variance')
-    if config.loss.variance_pitch_delta > 0. and config.loss.variance_pitch_revision == 0:
-        raise ValueError('音高轮廓监督需要显式选择新版音高目标')
-    vibrato_weights = (config.loss.variance_vibrato_residual, config.loss.variance_vibrato_extent,
-                       config.loss.variance_vibrato_rate, config.loss.variance_vibrato_rate_health)
-    if (type(config.loss.variance_vibrato_target_revision) is not int
-            or config.loss.variance_vibrato_target_revision not in (0, 1, 2)):
-        raise ValueError('loss.variance_vibrato_target_revision只支持0、1或2')
-    if (type(config.loss.variance_vibrato_balance_revision) is not int
-            or config.loss.variance_vibrato_balance_revision not in (0, 1, 2)):
-        raise ValueError('loss.variance_vibrato_balance_revision只支持0、1或2')
-    if config.loss.variance_vibrato_balance_revision and (config.task != 'variance'
-            or m.variance_vibrato_revision != 1 or config.loss.variance_vibrato_target_revision not in (1, 2)):
-        raise ValueError('分类质量归一必须绑定新版VAR时钟和无死区目标')
-    if (isinstance(config.loss.variance_vibrato_parameter_beta, bool)
-            or not isinstance(config.loss.variance_vibrato_parameter_beta, (int, float))
-            or not math.isfinite(config.loss.variance_vibrato_parameter_beta)
-            or config.loss.variance_vibrato_parameter_beta <= 0.):
-        raise ValueError('loss.variance_vibrato_parameter_beta必须为有限正数')
-    if config.loss.variance_vibrato_target_revision and (config.task != 'variance'
-            or m.variance_vibrato_revision != 1):
-        raise ValueError('无死区颤音目标必须绑定新版VAR时钟')
-    if any(vibrato_weights) and (config.task != 'variance' or m.variance_vibrato_revision != 1
-                                or config.loss.variance_pitch_revision != 1):
-        raise ValueError('相位无关颤音目标要求显式新版VAR时钟和新版音高目标')
-    if config.loss.variance_state_anchor > 0. and config.task != 'variance':
-        raise ValueError('冻结VAR状态锚只用于Variance，不能替代声学条件')
-    if t.variance_state_anchor_path is not None:
-        if not isinstance(t.variance_state_anchor_path, str) or not t.variance_state_anchor_path.strip():
-            raise ValueError('variance_state_anchor_path必须为项目相对路径或null')
-        project_path(t.variance_state_anchor_path, output=True)
-    if config.loss.variance_state_anchor > 0. and t.variance_state_anchor_path is None:
-        raise ValueError('状态锚损失必须绑定已离线核验的原父状态缓存')
-    if config.loss.articulation_direction > 0. and config.task != 'variance':
-        raise ValueError('articulation_direction 只用于 Variance 的声乐状态训练')
-    if not 0. < config.loss.clear_voice_loss_share < 1.:
-        raise ValueError('loss.clear_voice_loss_share 必须在 (0,1)')
-    if config.loss.flow_backbone_grad > 1:
-        raise ValueError('loss.flow_backbone_grad 必须在 [0, 1]')
-    if config.loss.reflow_bridge_revision not in (1, 2):
-        raise ValueError('loss.reflow_bridge_revision 只支持1（历史桥）或2（部署一致桥）')
-    if config.loss.reflow_bridge_revision != 1 and config.task != 'acoustic':
-        raise ValueError('部署一致Reflow训练桥只用于Acoustic')
-    if config.loss.low_energy_mel > 0. and config.task != 'acoustic':
-        raise ValueError('低能Mel补充只用于Acoustic')
-    if config.loss.low_energy_logmel_threshold >= 0.:
-        raise ValueError('loss.low_energy_logmel_threshold 必须为负的自然对数Mel阈值')
-    if config.loss.flow_endpoint_low_logmel_threshold >= 0.:
-        raise ValueError('loss.flow_endpoint_low_logmel_threshold 必须为负自然对数Mel阈值')
-    if config.loss.flow_endpoint_chunk_size < 1:
-        raise ValueError('loss.flow_endpoint_chunk_size 必须为正整数')
-    if config.loss.flow_endpoint_full > 0. or config.loss.flow_endpoint_low > 0.:
-        if config.task != 'acoustic' or m.flow_steps != 8:
-            raise ValueError('Flow终点监督只支持Acoustic实际部署的8步Heun')
-    if config.loss.flow_velocity_terminal_logmel_threshold >= 0.:
-        raise ValueError('loss.flow_velocity_terminal_logmel_threshold必须为负自然对数Mel阈值')
-    if config.loss.flow_velocity_terminal_revision not in (1, 2):
-        raise ValueError('loss.flow_velocity_terminal_revision只支持1（训练velocity）或2（部署起点一阶代理）')
-    if config.loss.flow_velocity_terminal > 0.:
-        if config.task != 'acoustic' or config.loss.flow <= 0.:
-            raise ValueError('flow_velocity_terminal仅用于已有正权重Flow的Acoustic训练')
-        if config.loss.waveform_gradient_mode != 'source_only':
-            raise ValueError('flow_velocity_terminal候选必须保留现行source_only波形梯度边界')
-        if config.loss.flow_endpoint_full > 0. or config.loss.flow_endpoint_low > 0.:
-            raise ValueError('线性velocity终点代理不能与旧Heun终点热叠加，需主线显式目标迁移')
-    if config.loss.singing_texture > 0. or config.loss.flow_singing_texture > 0.:
-        if config.task != 'acoustic' or config.loss.waveform_gradient_mode != 'source_only':
-            raise ValueError('演唱纹理辅助仅用于Acoustic/source_only')
-        if not 0. <= config.loss.singing_texture_frequency_hz < config.audio['fmax']:
-            raise ValueError('演唱高频下界必须落在原音频通带内')
-        window = config.loss.singing_texture_window_frames
-        if type(window) is not int or window < 3 or window % 2 != 1:
-            raise ValueError('演唱纹理统计窗必须为至少3帧的奇数')
-    if config.loss.flow_singing_texture > 0.:
-        if (config.loss.flow_velocity_terminal <= 0. or config.loss.flow_velocity_terminal_revision != 2
-                or config.loss.flow <= 0.):
-            raise ValueError('Flow演唱纹理必须复用已开启的revision2一次部署起点预测')
-    for name in ('singing_structure', 'flow_singing_structure'):
-        value = getattr(config.loss, name)
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0.:
-            raise ValueError(f'loss.{name}必须为有限非负数')
-    for name in ('singing_structure_start_step', 'singing_structure_warmup_steps'):
-        value = getattr(config.loss, name)
-        if type(value) is not int or value < 0:
-            raise ValueError(f'loss.{name}必须为非负整数')
-    if config.loss.singing_structure > 0. or config.loss.flow_singing_structure > 0.:
-        if config.task != 'acoustic' or config.loss.waveform_gradient_mode != 'source_only':
-            raise ValueError('演唱结构补充仅用于Acoustic/source_only，不能改变波形梯度边界')
-    if config.loss.flow_singing_structure > 0.:
-        if (config.loss.flow_velocity_terminal <= 0. or config.loss.flow_velocity_terminal_revision != 2
-                or config.loss.flow <= 0.):
-            raise ValueError('Flow演唱结构必须复用已开启的revision2一次部署起点预测')
-    for name in ('flow_singing_endpoint_samples', 'flow_singing_endpoint_start_step',
-                 'flow_singing_endpoint_warmup_steps'):
-        value = getattr(config.loss, name)
-        if type(value) is not int or value < 0:
-            raise ValueError(f'loss.{name}必须为非负整数')
-    if config.loss.flow_singing_endpoint_samples:
-        if (config.task != 'acoustic' or config.loss.waveform_gradient_mode != 'source_only'
-                or config.loss.flow <= 0. or config.loss.flow_velocity_terminal <= 0.
-                or config.loss.flow_velocity_terminal_revision != 2 or m.flow_steps != 8
-                or config.loss.flow_singing_texture + config.loss.flow_singing_structure <= 0.):
-            raise ValueError('终点纹理候选必须保留Acoustic/source_only、revision2及实际8步Flow正权重')
-    if any(type(v) not in (int, float) or not math.isfinite(v) for v in config.audio.values()):
-        raise ValueError('audio 只允许有限数值')
-    dimensions = ('sample_rate', 'hop_size', 'n_fft', 'win_size', 'num_mels')
-    if any(type(config.audio[key]) is not int for key in dimensions):
-        raise ValueError('采样率、hop、FFT、窗长与 mel 数必须为整数')
-    if min(config.audio[key] for key in dimensions) <= 0:
-        raise ValueError('音频尺寸必须为正')
-    if max(config.audio['hop_size'], config.audio['win_size']) > config.audio['n_fft']:
-        raise ValueError('audio.hop_size 和 audio.win_size 不得大于 audio.n_fft')
-    if not 0 <= config.audio['fmin'] < config.audio['fmax'] <= config.audio['sample_rate'] / 2:
-        raise ValueError('mel 频率边界无效')
-    for key in ('min_phrase_seconds', 'max_phrase_seconds', 'validation_fraction', 'alignment_tolerance_seconds'):
-        if type(config.data[key]) not in (int, float) or not math.isfinite(config.data[key]):
-            raise ValueError(f'data.{key} 必须为有限数值')
-    if (not 0 < config.data['min_phrase_seconds'] < config.data['max_phrase_seconds']
-            or not 0 < config.data['validation_fraction'] < 1):
-        raise ValueError('乐句长度或验证集比例无效')
+    if t.validation_device not in ('cpu', 'cuda', 'auto') and not (
+            t.validation_device.startswith('cuda:') and t.validation_device[5:].isdigit()):
+        raise ValueError('validation_device 必须为 cpu/cuda/auto 或 cuda:<索引>')
+    if t.teacher_device not in ('cpu', 'cuda', 'auto') and not (
+            t.teacher_device.startswith('cuda:') and t.teacher_device[5:].isdigit()):
+        raise ValueError('teacher_device 必须为 cpu/cuda/auto 或 cuda:<索引>')
+    if not .5 <= t.waveform_min_seconds <= t.waveform_max_seconds <= 1.:
+        raise ValueError('v3 波形片段必须在 0.5–1.0 秒内')
+    if t.flow_endpoint_execution not in ('direct_trimmed', 'checkpointed'):
+        raise ValueError('flow_endpoint_execution 只支持 direct_trimmed/checkpointed')
+    if not 0 <= t.oral_gain_probability <= 1 or not 0 < t.oral_gain_max_db <= 6.:
+        raise ValueError('D 增益概率必须在 [0,1]，最大增益须在 (0,6] dB，禁止强扰动代替声学监督')
+    if t.acoustic_condition_mode not in ('embedded', 'online') or t.teacher_decay_steps < 1 or not 0 <= t.teacher_min_ratio <= 1:
+        raise ValueError('声学条件模式或教师日程无效')
+    for name in ('target_speakers', 'frozen_params'):
+        patterns = getattr(t, name)
+        if not isinstance(patterns, list) or any(not isinstance(item, str) or not item.strip() for item in patterns):
+            raise ValueError(f'training.{name} 必须为非空字符串列表（允许空列表）')
+        if len(patterns) != len(set(patterns)):
+            raise ValueError(f'training.{name} 不能重复')
+    for name in ('init_checkpoint', 'variance_checkpoint'):
+        value = getattr(t, name)
+        if value is not None:
+            artifact_path(value)
+    if t.dataset_stage not in ('pretrain', 'finetune'):
+        raise ValueError('dataset_stage 仅支持 pretrain/finetune，与任务 VAR/ACO 独立')
+    if t.init_checkpoint and t.dataset_stage != 'finetune':
+        raise ValueError('跨阶段初始化只允许用于 finetune')
+    if t.target_speakers and t.dataset_stage != 'finetune':
+        raise ValueError('目标歌手子集仅用于 finetune')
+    for name in ('pretrain_learning_rate', 'finetune_learning_rate'):
+        _finite_number(getattr(t, name), 'training.' + name)
+        if getattr(t, name) <= 0:
+            raise ValueError(name + ' 必须为正数')
+    _positive_ints(asdict(t), ('pretrain_warmup_steps', 'finetune_warmup_steps'), 'training', zero=True)
+    for label, filename in (('training.acoustic_cache_filename', t.acoustic_cache_filename),
+                            ('analysis.filename', analysis.filename)):
+        if not filename.strip() or filename in ('.', '..') or any(char in filename for char in '/\\:'):
+            raise ValueError(f'{label} 只能为跨平台普通文件名，不能含路径或盘符')
+    for name in ('max_phrase_seconds', 'min_phrase_seconds', 'validation_fraction', 'alignment_tolerance_seconds'):
+        _finite_number(config.data[name], f'data.{name}')
+    if not 0 < config.data['min_phrase_seconds'] < config.data['max_phrase_seconds'] or not 0 < config.data['validation_fraction'] < 1:
+        raise ValueError('数据片段时长或验证比例越界')
     if config.data['channel_policy'] not in ('reject', 'mean') or config.data['missing_score'] != 'reject':
-        raise ValueError('声道策略只支持 reject/mean；数据层只支持 missing_score: reject')
-    if config.data['alignment_tolerance_seconds'] < 0 or config.data['pitch_device'] not in ('cpu', 'cuda', 'auto'):
-        raise ValueError('对齐容差或音高观察设备无效')
-    if config.data['rest_voicing_policy'] not in ('mask', 'reject'):
-        raise ValueError('休止/有声冲突策略只能为 mask 或 reject')
-    project_path(config.dataset_config, output=True)
-    for value in (config.vocoder_checkpoint, config.pitch_checkpoint):
+        raise ValueError('声道策略只支持 reject/mean，缺乐谱必须拒绝')
+    if config.data['pitch_device'] not in ('cpu', 'cuda', 'auto') or config.data['rest_voicing_policy'] not in ('mask', 'reject'):
+        raise ValueError('数据音高设备或休止冲突策略无效')
+    _validate_optimizer(t)
+    _configuration_path(config.dataset_config)
+    for value in (config.vocoder_checkpoint, config.pitch_checkpoint, analysis.analyzer_model,
+                  analysis.analyzer_metadata, analysis.pitch_model, analysis.pitch_metadata, analysis.vr_checkpoint):
         project_path(value)
-    for value in (t.output_dir, t.prepared_dir):
-        if project_path(value, output=True) == PROJECT_ROOT:
-            raise ValueError('训练和数据输出目录不能是项目根目录')
+    artifact_path(t.output_dir)
+    artifact_path(t.prepared_dir)
     return config
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """普通 SafeLoader 会覆盖重复键；主配置改为逐节点拒绝任何重复声明。"""
+    """拒绝重复键和 << 合并，主配置仅使用一种显式跨文件继承语义。"""
 
     def construct_mapping(self, node, deep=False):
         if not isinstance(node, yaml.MappingNode):
             raise ValueError('YAML 配置必须使用映射节点')
         result = {}
         for key_node, value_node in node.value:
-            # 不让 YAML << 合并产生第二套覆盖规则；跨文件复用统一使用 base_config。
             if key_node.tag == 'tag:yaml.org,2002:merge':
                 raise ValueError('主配置不支持 YAML << 合并，请使用 base_config 列表')
             key = self.construct_object(key_node, deep=deep)
@@ -868,27 +599,26 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """映射逐层合并，标量和列表整体替换；返回独立副本，避免共享 YAML 锚点被修改。"""
+    """映射递归覆盖，列表/标量整体替换，锚点与读取缓存均使用独立副本。"""
     merged = deepcopy(base)
-    for name, item in override.items():
-        if name in merged and isinstance(merged[name], dict) and isinstance(item, dict):
-            merged[name] = _deep_merge(merged[name], item)
-        else:
-            merged[name] = deepcopy(item)
+    for name, value in override.items():
+        merged[name] = (_deep_merge(merged[name], value)
+                        if name in merged and isinstance(merged[name], dict) and isinstance(value, dict)
+                        else deepcopy(value))
     return merged
 
 
-def load_config(path: str | Path = 'configs/base.yaml') -> Config:
-    """按 base_config 列表从左到右继承，最后应用当前文件；所有路径相对项目根。
+def load_config(path: str | Path = 'configs/base.yaml', *, overlays: list[str | Path] | None = None) -> Config:
+    """继承路径和 overlay 均相对项目根；最后一个 overlay 具有最高优先级。
 
-    每个文件先查重复键、循环引用、未知字段与写法碰撞，防止错误被子层覆盖掩盖。
-    只有最终生效的数值需要满足完整运行约束；父层可以只提供部分默认字段。
+    例如 load_config('configs/acoustic.yaml', overlays=['configs/cloud.yaml'])。
+    overlay 只声明环境差异，不复制任务或宽度；可在 Windows 读取并核验云端配置。
     """
     cache: dict[Path, dict[str, Any]] = {}
     active: list[Path] = []
 
     def read(relative: str | Path) -> dict[str, Any]:
-        resolved = project_path(relative, output=True)
+        resolved = _configuration_path(relative)
         if resolved in active:
             chain = ' -> '.join(item.relative_to(PROJECT_ROOT).as_posix() for item in (*active, resolved))
             raise ValueError(f'base_config 存在循环继承：{chain}')
@@ -903,15 +633,15 @@ def load_config(path: str | Path = 'configs/base.yaml') -> Config:
             raw = dict(_mapping(raw, '配置根节点'))
             parents = raw.pop('base_config', [])
             if not isinstance(parents, list) or any(not isinstance(item, str) or not item.strip() for item in parents):
-                raise ValueError('base_config 必须是非空相对路径字符串组成的列表（可为空列表）')
+                raise ValueError('base_config 必须为相对路径字符串列表')
             normalized = _normalize_fields(raw)
             merged: dict[str, Any] = {}
             seen: set[Path] = set()
             for parent in parents:
-                canonical_path = project_path(parent, output=True)
-                if canonical_path in seen:
-                    raise ValueError(f'base_config 列表重复引用：{parent}')
-                seen.add(canonical_path)
+                canonical = _configuration_path(parent)
+                if canonical in seen:
+                    raise ValueError(f'base_config 重复引用：{parent}')
+                seen.add(canonical)
                 merged = _deep_merge(merged, read(parent))
             merged = _deep_merge(merged, normalized)
             cache[resolved] = merged
@@ -921,11 +651,20 @@ def load_config(path: str | Path = 'configs/base.yaml') -> Config:
         finally:
             active.pop()
 
-    return config_from_dict(read(path))
+    merged = read(path)
+    if overlays is not None and (not isinstance(overlays, list) or any(not isinstance(item, (str, Path)) for item in overlays)):
+        raise ValueError('overlays 必须为项目相对配置路径列表')
+    seen = {_configuration_path(path)}
+    for overlay in overlays or []:
+        canonical = _configuration_path(overlay)
+        if canonical in seen:
+            raise ValueError(f'overlay 重复引用：{overlay}')
+        seen.add(canonical)
+        merged = _deep_merge(merged, read(overlay))
+    return config_from_dict(merged)
 
 
 def config_fingerprint(config: Config) -> str:
-    """沿用原 SHA256 编码方式；完整生效值参与指纹，继承语法与顶层写法不参与。"""
-    import hashlib
-    return hashlib.sha256(json.dumps(config.to_dict(), sort_keys=True, ensure_ascii=False,
-                                     allow_nan=False).encode('utf-8')).hexdigest()
+    """完整有效值参与 SHA256；继承写法和字典键顺序不影响指纹。"""
+    payload = json.dumps(config.to_dict(), sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()

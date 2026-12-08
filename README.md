@@ -1,16 +1,17 @@
-本 README 由 Qwen4-Max 编写，Gemini-4-Neon 修订更新。
+本 README 由 Gemini-4-Carbon 编写。
 
 ```mermaid
 flowchart TB
-  subgraph DEPLOY["部署推理路径（实线：逐句演唱运行）"]
-    SCORE["乐谱 JSON<br/>已对齐音素（词表内带语言前缀）<br/>目标歌手身份 / 身份强度"]
-    VARONNX["VAR 图 model.onnx<br/>VarianceSinger"]
-    VOUT["逐音素时长 · F0 · 清浊<br/>19 维发声状态"]
-    ACOONNX["ACO 图 model.onnx<br/>AcousticSinger<br/>独立歌手身份条件（声学 + Reflow/归一化调制）"]
-    COARSE["粗 Mel"]
-    REFINE["全谱 Flow / Heun 细化<br/>步数固化在导出图内"]
-    VOCODER["独立冻结声码器<br/>内部激励 + 有界声门补充头"]
-    WAV["output/example.wav"]
+  subgraph DEPLOY["部署推理路径（实线：逐句演唱运行 · chaosinger.v3.onnx.v1）"]
+    SCORE["乐谱 JSON（schema_version=3）<br/>词典查表 / 显式音素 · 全局音素与跨语种共享词表<br/>元音起拍与延音 · 歌手身份 / 身份强度<br/>可选 32 维物理覆盖与 mouth_opening 手柄"]
+    VARONNX["VAR 图 model.onnx（>2 GiB external_data）<br/>VarianceSinger（768d 全独立层）"]
+    VOUT["逐音素时长 · F0 · 清浊<br/>32 维物理状态（分解音高 / 渐起颤音 / 接触商<br/>高频谐波与非周期 / 150ms 起音 / 3 维动态 / 4 轴口腔投影）"]
+    ACOONNX["ACO 图 model.onnx（>2 GiB external_data）<br/>AcousticSinger（768d 全独立层）<br/>逐层歌手身份 + 动态轨迹 + 口腔动作投影 FiLM 调制"]
+    COARSE["粗 Mel + 4x 亚帧双极性宏观包络"]
+    REFINE["全谱 8 步 Heun Reflow 细化 Mel<br/>+ 12 维微观激励头（source_filter_revision=3<br/>声门谐波残差 <=0.25 + 有声周期锁相气声门控，清音 alpha=0）"]
+    VOCODER["Vocoder 图 model.onnx<br/>独立冻结 PC-NSF-HiFiGAN + 周期锁相微观激励层"]
+    WAV["单声道 44.1 kHz WAV"]
+
     SCORE --> VARONNX
     VARONNX --> VOUT
     VOUT --> ACOONNX
@@ -21,384 +22,280 @@ flowchart TB
     VOCODER --> WAV
   end
 
-  subgraph TRAIN["离线准备与训练（虚线）"]
-    REC["录音与标注<br/>transcriptions.csv + wavs/<br/>按歌曲 / 成对组别 group"]
-    BIN["scripts.binarize<br/>features.data（VAR / ACO 共用）"]
-    ANALYZER["外部辅助分析器（仅准备与监督）<br/>analyzer_model / pitch_model ONNX"]
-    ANADATA["analysis.data<br/>弱相对观测 + 有效掩码"]
-    VARTRAIN["VAR 训练与验收<br/>configs/variance.yaml"]
-    CACHE["scripts.prepare_training_cache<br/>--variance-checkpoint<br/>原始监督波形 + 冻结 VAR 条件"]
-    ACOTRAIN["ACO 训练<br/>Mel / Flow 各自目标<br/>source_only 仅更新声门补充头"]
-    EXPORT["scripts.export<br/>model.onnx / config.yaml / manifest.json / 词表 / .emb"]
-    EXTW["外部声码器权重与 config（自行获取）"]
+  subgraph TRAIN["离线双轨准备、两阶段耦合训练与导出路径（虚线）"]
+    FULL["完整标注轨 data/full_label<br/>transcriptions.csv + wavs/"]
+    RAW["无标签纯音频轨 data/no_label<br/>原始干声 wavs/"]
+    V2M["无标签预处理流水线（Vocal2Midi 2.0）<br/>整曲纯线性 LUFS 对齐 -> 12-36s 呼吸前/长静音灵活切片<br/>-> Qwen3-ASR / G2P -> TiFA 对齐 -> GAME 离散音符"]
+    DICT["跨语种词表策略（configs/dataset.yaml）<br/>global_phonemes（AP/SP）+ merged_phoneme_groups<br/>并查集共享唯一 Token ID"]
+    RMVPE["RMVPE 音高提取<br/>两轨唯一连续线性 F0 与基础 voiced"]
+    VRSEP["VR 谐波/非周期分离（checkpoints/vr）<br/>harmonic / aperiodic 两轨同频段 STFT<br/>-> 6-20 kHz 八维高频实声与气声能量（dB）"]
+    ANALYZER["外部物理与构音分析器（仅准备与监督）<br/>analyzer.onnx（独有接触商与构音观测）+ pitch.onnx（周期置信）<br/>-> 口腔动作直接投影（R3MOE 净唇距加权与圆唇闭合扣减）及三值极性"]
+    BIN["scripts.binarize 增量可编辑双缓存<br/>features.data + analysis.data + tables.json + manifest.json<br/>（记录同源相邻句索引 · 支持增量增删改与离线紧缩）"]
+    VARTRAIN["两阶段 VAR 训练与验收（Pretrain -> Finetune）<br/>0-4s 同歌手同音色只读前窗 + 0.15-0.3s SP 跨句衔接 · Muon_AdamW"]
+    ACOTRAIN["两阶段 ACO 在线教师条件训练（Pretrain -> Finetune）<br/>0-4s 只读前窗 + 32 维非 F0/voiced 状态微高斯抖动（std 0.01-0.02）<br/>coupled 冻结声码器 VJP 波形反传（纯净目标音频与目标 Mel）"]
+    EXPORT["scripts.export + deployment.ort_validate<br/>三图 suite.json / CPU 与 CUDA ORT 零回退数值验真"]
+    EXTW["外部声码器权重与配置（自行获取）"]
   end
 
-  REC -.-> BIN
-  REC -.-> ANALYZER
-  ANALYZER -.-> ANADATA
+  RAW -.-> V2M
+  FULL -.-> BIN
+  V2M -.-> BIN
+  DICT -.-> BIN
+  FULL -.-> RMVPE
+  RAW -.-> RMVPE
+  RMVPE -.-> BIN
+  FULL -.-> VRSEP
+  RAW -.-> VRSEP
+  VRSEP -.-> BIN
+  FULL -.-> ANALYZER
+  RAW -.-> ANALYZER
+  ANALYZER -.-> BIN
   BIN -.-> VARTRAIN
-  ANADATA -.-> VARTRAIN
-  VARTRAIN -.-> CACHE
-  BIN -.-> CACHE
-  CACHE -.-> ACOTRAIN
-  ANADATA -.-> ACOTRAIN
+  BIN -.-> ACOTRAIN
+  VARTRAIN -.-> ACOTRAIN
   EXTW -.-> ACOTRAIN
   VARTRAIN -.-> EXPORT
   ACOTRAIN -.-> EXPORT
+  EXTW -.-> EXPORT
   EXPORT -.-> VARONNX
   EXPORT -.-> ACOONNX
-  EXTW --> VOCODER
+  EXPORT -.-> VOCODER
 
   classDef solid fill:#e8f0fe,stroke:#3355aa,color:#111;
   classDef dashed fill:#f6f6f6,stroke:#888,stroke-dasharray: 5 4,color:#333;
-  class SCORE,VARONNX,VOUT,ACOONNX,COARSE,REFINE,VOCODER,WAV,EXTW solid;
-  class REC,BIN,ANALYZER,ANADATA,VARTRAIN,CACHE,ACOTRAIN,EXPORT dashed;
+  class SCORE,VARONNX,VOUT,ACOONNX,COARSE,REFINE,VOCODER,WAV solid;
+  class FULL,RAW,V2M,DICT,RMVPE,VRSEP,ANALYZER,BIN,VARTRAIN,ACOTRAIN,EXPORT,EXTW dashed;
 ```
 
-## 来源与许可
+## 参考项目与许可
 
-本项目自身源码见根目录 `LICENSE`（Apache-2.0）。第三方运行库、改编模块及外部模型分别遵守其自身许可；依赖声明文件不改变依赖库的许可。以下外部框架、模块与模型的名称仅在本节列出，本项目不将外部代码宣称为原创，也不移除任何原始版权信息。
+本项目自身源码见根目录 `LICENSE`（Apache-2.0）。第三方运行库、改编模块及外部模型分别遵守其自身许可；依赖声明文件（`requirements.txt`）不改变依赖库的许可。以下列出本项目参考或调用的上游开源项目，本项目不将外部代码或模型宣称为原创，也不移除任何原始版权信息：
 
-- 项目框架基于 openvpi/diffsinger：https://github.com/openvpi/DiffSinger
-- 音高提取使用 rmvpe：https://github.com/Dream-High/RMVPE
-- 声码器使用 pc-nsf-hifigan：https://github.com/openvpi/vocoders
-- 训练辅助观测使用 Multimodal-Phonation-and-Articulation-Data-Transformation-model：https://github.com/sennsennsennshuu/Multimodal-Phonation-and-Articulation-Data-Transformation-model
+- 项目架构参考 `openvpi/diffsinger`：https://github.com/openvpi/DiffSinger
+- 无标签预处理流水线使用 `vocal2midi2`（`Xiantaidu/Vocal2Midi`）：https://github.com/Xiantaidu/Vocal2Midi
+- F0 提取使用 `rmvpe`：https://github.com/Dream-High/RMVPE
+- 口腔动作的直接投影参数优化参考 `r3moe`：https://github.com/KakaruHayate/R3MOE
+- 声码器使用 `pc-nsf-hifigan`：https://github.com/openvpi/vocoders
+- 高频谐波与非周期分离标签计算使用 OpenVPI `vr`（`CascadedNet` HN-SEP）：https://github.com/openvpi/DiffSinger
+- 部分物理参数提取使用 `Multimodal-Phonation-and-Articulation-Data-Transformation-model`：https://github.com/sennsennsennshuu/Multimodal-Phonation-and-Articulation-Data-Transformation-model
 
-外部权重需自行从上述项目获取，并在使用前核对许可条款与音频 / 特征规格。**本项目许可不涵盖任何外部权重，本仓库也不提供模型或运行库下载。**
+外部权重与原生运行库需由使用者自行从上述上游项目获取，并在使用前逐项核对许可条款与音频/特征规格。**本项目许可不涵盖任何外部权重，本仓库也不分发任何语料、模型权重或运行库归档。**
 
-# Chaosinger v2
+# Chaosinger v3
 
-Chaosinger v2 是一个歌声合成（Singing Voice Synthesis）源码仓库。当前正式流程拆分为两个任务：
+Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌声合成（Singing Voice Synthesis）源码仓库。完整推理与训练链路由三个组件构成：
 
-- **VAR（VarianceSinger）**：接收乐谱、带语言前缀的已对齐音素与目标歌手身份，输出逐音素时长、F0、清浊标记，以及 19 维发声状态（12 个连续操作轴 + 4 个独立声区强度 + 3 个起音权重）。
-- **ACO（AcousticSinger）**：使用同一份乐谱与音素时间轴，接收外部传入的 F0、清浊与发声状态，并另有独立的歌手身份条件进入声学网络与 Reflow/归一化调制，生成粗 Mel；随后经全谱 Flow / Heun 细化，交由**独立且冻结的声码器**合成波形。声门补充头在声码器内部激励之上做**有界补充**。
+- **VAR（VarianceSinger）**：接收 `schema_version=3` 乐谱、共享词表音素序列、元音起拍时轴与目标歌手身份，预测逐音素时长、实唱连续 `F0`、清浊标记，以及 **32 维物理发声与构音投影状态**（分解音高、周期锁相清晰度、渐起颤音、声门接触商、高频谐波与非周期分离能量、150 ms 起音轨迹、3 维句内动态轨迹与 4 轴口腔动作直接投影）。
+- **ACO（AcousticSinger）**：共享同一份音素与谱面时间轴，接收 `VAR` 输出（或乐谱显式覆盖）的 `F0`、清浊与 32 维物理状态，在每一层通过歌手身份、动态轨迹与口腔动作投影的 FiLM 条件调制生成粗 `Mel` 与 `4x` 亚帧双极性宏观包络，再经 **8 步 Heun Reflow** 细化全频带 `Mel`，并同步输出 12 维 `source_filter_revision=3` 微观声门激励参数。
+- **Vocoder（独立冻结声码器包）**：基于冻结 `PC-NSF-HiFiGAN` 主干与周期锁相微观激励层合成 `44.1 kHz` 单声道波形。在训练阶段，`ACO` 采用 `coupled` 耦合波形梯度模式，样本域波形损失经冻结声码器反向传播，同时更新粗 `Mel`、`8` 步 `Reflow` 真实终点与微观激励头。
 
-仓库提供数据声明、预处理、训练、缓存准备、导出与双 ONNX 推理的完整脚本链路，以及可编辑的配置示例。
-
-`configs/base.yaml` 是唯一共同配置，`configs/variance.yaml` 与 `configs/acoustic.yaml`
-直接继承它。音频、模型、优化器及目标权重对照已选 VAR 68k、ACO 60512 步
-权重的内嵌配置。ACO 的正式 Flow 纹理监督采用真实八步输出，每步抽取 1 条完整乐句，
-沿用 3000 步开始、6000 步渐入的原纹理日程；保留 `source_only` 波形边界。
+仓库采用单一正式大模型规格（`768d` 隐藏维、`12` 注意力头、`FFN x4`、`8/4/12/8` 全独立层，在 500 唯一音素 ID、20 歌手、3 语言基准下 `VAR` 为 `588,776,525` 参数、`ACO` 为 `605,877,784` 参数，双模型合计约 **1.195B** 参数），并提供双轨数据注册、无标签自动标注、两阶段训练（`Pretrain -> Finetune`）、跨越 `2 GiB` Protobuf 边界的 `external_data` 三图 ONNX 导出及跨解释器 CPU/CUDA ORT 验真工具链。
 
 ## 仓库边界（请先阅读）
 
-- 本仓库只公开**源码与配置示例**，**不发布任何 wheel、runtime 归档或模型资产**：没有训练语料、原始音频、模型 / 声库 / 预训练权重 / 自训权重 / embedding / ONNX 模型、训练断点，也没有本地实验回执。
-- 之所以连运行库归档也不分发：原先使用的 ONNX Runtime wheel 内部含有三个示例 ONNX 模型。为严格遵守「不上传任何模型」的边界，运行库归档同样不随仓库分发，需由使用者按下文自行准备。
-- 因此 **fresh clone 不能直接生成歌声**，也不能直接完成安装。在缺少运行库文件、外部资产与自训断点的情况下，只能进行源码阅读、配置检查、控制契约（维度、词表、身份表）核对等工作。
-- 输入是**已对齐的音素序列**，仓库不附带歌词自动音素化器。
-- 词表与身份表**绑定训练断点**；遇到未知音素应当报错，而不是静默映射。
-- 支持中文 / 日语 / 英语的**数据声明**（`zh` / `ja` / `en`），这只是声明语言的能力，**不等于附带歌词转音素**，也不保证任意语言的任意数据可以直接通用。
-- 许可：本项目自身源码见根目录 `LICENSE`（Apache-2.0）；第三方运行库、改编模块及外部模型分别遵守其自身许可。依赖声明文件（`requirements.txt`）**不改变任何依赖库的许可**，本项目许可也不覆盖任何外部权重。
+- 本仓库只公开**源码、词典文本与配置示例**，**不发布任何训练语料、原始音频、预训练底模、自训检查点、导出的 ONNX 声库包或二进制 wheel / 运行库归档**。
+- `data/`、`checkpoints/` 与 `artifacts/` 在公开仓库中仅保留目录结构占位（`.gitkeep`）；所有生成缓存、检查点、门禁报告与导出产物统一写入 `artifacts/`，不污染原始输入目录。
+- 因此 **fresh clone 不能直接训练或直接合成歌声**。在未按本文准备好 Python 环境、原生共享库、外部冻结输入模型与自训权重前，仓库仅可用于源码审计、配置契约校验与小结构单元测试。
+- `schema_version=3`、模型持久化标量 `_chaosinger_contract_revision=3` 与部署接口 `chaosinger.v3.onnx.v1` 执行严格版本隔离：任何旧版 `v2` 权重、19 维旧状态缓存或未声明字段均会被直接拒绝，不提供静默降级或 `UNK` 未知音素替换。
 
-## 音频与特征规格
+## 音频与模型规格
 
-| 项目 | 默认值 |
+| 项目 | 正式规格 |
 | --- | --- |
-| 采样率 | 44100 Hz |
-| Mel bins | 128 |
-| FFT 长度 | 2048 |
-| hop length | 512 |
-| fmin | 40 Hz |
-| fmax | 16000 Hz |
+| 音频采样率 / 声道 | `44100 Hz` / 单声道（多声道原录音仅在显式配置 `channel_policy: mean` 时于读入阶段等权转单声道） |
+| STFT / Mel 规格 | `n_fft=2048`, `win_size=2048`, `hop_size=512`, `num_mels=128`, `fmin=40 Hz`, `fmax=16000 Hz` |
+| 隐藏维 / 注意力头 / FFN | `hidden_size=768`, `num_heads=12` (`head_dim=64`), `ffn_multiplier=4`, `kernel_size=15` |
+| 网络层数（全层独立权重） | `encoder_layers=8`, `state_layers=4`, `phonator_layers=12`, `flow_layers=8` |
+| Reflow 步数与微观激励 | `flow_steps=8`（Heun 求解），`source_filter_revision=3`（谐波残差预算 `0.25` + 有声周期锁相气声门控） |
+| 优化器与精度 | `Muon_AdamW`（内部二维矩阵走 `Muon`，嵌入/归一化/一维参数与全部输出头走 `AdamW`），`BF16` SDPA |
 
-修改规格必须与声码器的**真实配置和权重**匹配。仅改采样率并不会带来细节提升，也不能据此宣称音质改善。
+## 32 维物理状态、口腔动作直接投影与跨语种共享词表
 
-## 发声状态：19 维控制契约
+### 1. 唯一 32 维物理状态契约（`basics/contract.py`）
 
-**12 个连续操作轴**
+`v3` 移除了无直接真值支撑的四声区标签与主观具名控制轴，仅保留由 `RMVPE`、`checkpoints/vr` 谐噪分离同频段 STFT、原音频波形及外部辅助分析器（保留 `analyzer.onnx` 负责独有的声门接触商与口腔构音观测槽，配合 `quality_scores * valid_frames` 门控，严禁读取未训练的空输出头）直接支撑的 9 组共 **32 维物理状态**：
 
-`breath_support`、`vocal_effort`、`adduction`、`breathiness`、`vocal_weight`、`vowel_openness`、`resonance_brightness`、`twang`、`nasality`、`legato`、`vibrato_rate_hz`、`vibrato_extent_cents`
+| 切片区间 | 维度 | 字段名 | 物理含义与监督来源 |
+| --- | --- | --- | --- |
+| `0..4` | 4 | `f0`, `base_cents`, `transition_cents`, `vibrato_cents` | `RMVPE` 连续线性基频与音符基准/过渡/颤音音分分解 |
+| `4..7` | 3 | `voiced`, `voicing_probability`, `local_probability_mass` | `RMVPE` 基础清浊与 `pitch.onnx` 周期概率/局部概率集中度 |
+| `7..9` | 2 | `vibrato_rate_hz`, `vibrato_extent_cents` | 音符内渐起绽放颤音速率（Hz）与幅度（音分），保留慢轮廓与动态耦合 |
+| `9..10` | 1 | `egg_contact_quotient` | `analyzer.onnx` 独有声门接触商代理观测（按质量分数与有效帧加权） |
+| `10..18` | 8 | `hf_harmonic_db_0..3`, `hf_aperiodic_db_0..3` | `checkpoints/vr` 分离出的 `harmonic` 与 `aperiodic` 两轨按 `6-20 kHz` 四子带同频段 STFT 直接计算（dB） |
+| `18..25` | 7 | `onset_glide_cents`, `onset_attack_slope`, `onset_glottal_stiffness`, `onset_breathy_ratio`, `onset_balanced/breathy/glottal` | 音符/元音起始 `0-150 ms` 滑音斜率、响度爬升率、声门起音刚度、气起音比及兼容三态起音分布 |
+| `25..28` | 3 | `dyn_log_rms`, `dyn_velocity`, `dyn_sf_ring` | 帧级对数能量包络、能量变化速度与 `2.4-4.5 kHz` 歌手共振峰相对中低频能量差（dB） |
+| `28..32` | 4 | `jaw_lip_aperture`, `tongue_constriction_glide`, `pharyngeal_resonance_expansion`, `glottal_air_polarity` | 跨歌手局部去均值口腔动作直接投影连续轴（`[-1, 1]`），训练期配合 `{-1, 0, +1}` 三值运动极性监督 |
 
-**4 个独立声区强度**：`chest`、`head`、`mix`、`falsetto`
-**3 个起音权重**：`balanced`、`breathy`、`glottal`
+客观边界说明：上述由声学分析模型提取的构音描述子与接触商属于受有效掩码约束的**相对代理观测**，不等同于对新歌手做过临床解剖尺寸或真实硬件传感器校准；工程接口连通也不替代训练收敛后的听感验收。
 
-正式新流程仅接受 `model.registration_control_revision: 2`。四个声区分别取
-0..1，可以同时为 1，彼此不按总和归一化，也不分配剩余份额。图接口中的
-`registration_strengths` 和 `registration_mask` 均为 `[B,T,4]`；每一项的
-mask 独立表示是否覆盖，显式 0 与自动预测不同。起音仍采用原三类分布。
-新 VAR／ACO 导出接口分别为 `chaosinger.v2.onnx.variance.v4` 和
-`chaosinger.v2.onnx.acoustic.v4`，供 TLX 2.4.1 使用。旧凸权重声库仅由
-独立的 TLX 2.3.5 支持；旧 checkpoint、缓存与状态锚不能用于新流程，
-也不能通过修改清单冒充新声库。完整合同见 [docs/reference.md](docs/reference.md#一四轴独立声区正式合同revision-2)。
+### 2. 口腔动作直接投影优化与前端 `mouth_opening` 手柄
 
-关于这 19 维，必须明确以下限制：
+- **净唇口开度加权与圆唇闭合扣减**：参考 `R3MOE` 的净辐射开口建模思想，第 1 轴 `jaw_lip_aperture` 优先加权双唇垂直净距（`UL_y - LL_y`）与前唇气道槽位，并在双唇前突（`UL_x, LL_x`）与前唇收窄证据同时有效时扣除撮唇/圆唇闭合量，避免 `/u/`、`/m/` 及复合元音归韵时因下颌未全闭而高估有效辐射开度。低质量或无声几何帧通过 `oral_mask=False` 排除，有效死区 `0` 表示稳态而非强制闭嘴。
+- **防“响度等于张嘴”伪相关的成对增益解耦**：`ACO` 训练以 `25%` 概率执行上限 `3 dB` 的同录音固定构音增益成对干预，在保持构音投影与音高不变的条件下监督 `Mel` 的对应增益变化，抑制模型将呼吸声压与张嘴开度混为同一自由度（推理与导出图不引入任何随机扰动）。
+- **直观单轴别名 `mouth_opening`**：乐谱 `state` 支持用 `mouth_opening` 直接覆盖 `jaw_lip_aperture`（二者互斥）。默认按 `signed` 范围 `[-1, 1]` 解析；若使用 `[0, 1]` 归一化开度，显式写为 `{"range": "unit", "value": 0.4}` 或在折线字典中声明 `"range": "unit"`。
 
-- 它们是**模型相对控制量 / 操作目标**，不是由麦克风直接测得的生理百分比。
-- 其语义与听觉效果需要通过标注、独立测量、成对录音与听评来确立；**不能把 19 维接口存在等同于模型已全部学会这些控制**。
-- 辅助分析器与音高模块给出的观测**不是真实 MRI / EGG 测量，也不是声区真值**。相关监督是由真实证据与有效掩码约束的**弱相对监督**；基础 F0 与清浊仍保持原有提取观察。
-- 歌声质量与生理层面的泛化**尚未全面验收**，本 README 不做此类承诺。
+### 3. DiffSinger 式全局音素与跨语种合并音素组
+
+`configs/dataset.yaml` 顶层显式声明各语种词典（如 `zh`、`ja`、`en`、`nan` 及特定语料事件扩展词典）、`global_phonemes`（默认 `[AP, SP]`，不加语种前缀，全语种共享同一全局 ID）与 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
 
 ## 歌手身份与身份强度
 
-- **0%**：本模型完整训练说话人表的**等权平均 embedding**。
-- **100%**：目标声线的原始向量。
-- **中间强度**：在上述二者之间混合。
-- VAR 与 ACO 使用**各自的底模**计算该平均，不新增任何学习型“中立”参数。
-- 训练阶段的身份采样概率为 **0**。
+- **`speaker_strength = 0.0`**：使用该模型完整训练说话人表的**等权平均身份向量**。
+- **`speaker_strength = 1.0`**：使用目标歌手的原始身份向量。
+- **中间值 `(0.0, 1.0)`**：在等权平均底模与目标歌手之间线性插值，`ACO` 各层独立身份 FiLM 分支同步接收同一插值强度。
 
-## 准备外部资产及运行库（安装前提）
+## 耦合波形学习（`coupled` VJP + `source_filter_revision: 3`）
 
-当前单机参考环境为 **Windows x64 + 标准 CPython 3.15 + 项目内 `env`**。PyTorch / CUDA 版本以 `requirements.txt` 的实际固定声明为准；`requirements.txt` 是真实且唯一的依赖清单，本项目不做改动。其它平台的整套安装流程未做验收。
+- **打通声码器波形梯度**：废除旧版仅更新补充头的梯度截断。每步从批内选取有效乐句保留完整上下文计算 `8` 步 Heun `Reflow` 终点，裁取 `0.5-1.0 s` 中心窗经冻结 `PC-NSF-HiFiGAN` 反传 VJP，梯度同时优化粗 `Mel`、`Reflow` 终点与微观激励头。
+- **窄带谐波谷底与声门锁相气声**：样本域联合监督 `256 / 512 / 1024 / 2048 / 4096` 五尺度 STFT、`2-10 kHz` F0 梳状谐波间谷底抑制（抑制谐波间隙噪声雾）、高频包络基频周期调制以及 `4x` 亚帧正峰/负峰/RMS 双极性宏观包络。`source_filter_revision=3` 将相位对齐声门脉冲谐波残差上限设为 `0.25`（零初始化起步），并对有声段噪声施加声门周期锁相调制门（清音帧强制关闭周期调制）。
 
-### 1. 两份本地运行库 wheel（必须自行准备）
+## 环境与外部资产准备
 
-`requirements.txt` 中当前 Python 3.15 / Windows 组合所需的两份 wheel，需要使用者**自行按相同版本与 ABI 构建或提供**，并放到以下确切的项目相对路径：
+### 1. 准备外部冻结模型（放置于项目内 `checkpoints/`）
 
-```
-runtime/wheels/onnxruntime-1.32.0-cp315-cp315-win_amd64.whl
-runtime/dependencies/h5py/h5py-3.16.0-cp315-cp315-win_amd64.whl
-```
+请从文首 [参考项目与许可](#参考项目与许可) 对应上游获取模型并核对规格，按 `configs/base.yaml` 与 `configs/dataset.yaml` 相对路径放置：
 
-- 实测 PyPI 上这两个版本**均没有 cp315 / win_amd64 的 wheel**，因此**不能声称直接 pip 就能装全**，本 README 也不提供任何下载地址。
-- `scripts/setup_env.ps1` 已增加前置核验：**先检查这两份文件是否存在**；缺少时会在**尚未创建或改动 `env`、也尚未开始安装**之前明确报错退出。
-- 这两份文件是运行库，不是模型或权重；仓库不附带它们，也不附带整个 runtime 环境。
+- `checkpoints/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/`：`model.ckpt`、`config.json` 及原始许可声明文件（`NOTICE.txt` / `NOTICE.zh-CN.txt`）。
+- `checkpoints/rmvpe/model.pt`：`RMVPE` 音高提取权重。
+- `checkpoints/vr/`：`model.pt` 与 `config.yaml`（`CascadedNet` 谐波/非周期分离权重，用于按同频段 STFT 精确提取 `6-20 kHz` 的 `hf_harmonic_db_0..3` 与 `hf_aperiodic_db_0..3` 高频实声及气声标签）。
+- `checkpoints/analyzer/`：`analyzer.onnx`、`analyzer_metadata.json`、`pitch.onnx`、`pitch_metadata.json`（负责 `egg_contact_quotient`、4 轴口腔动作投影及周期置信门控；仅数据预处理与训练监督使用，部署推理不依赖）。
+- `checkpoints/vocal2midi2/`（使用 `data/no_label` 无标签自动标注轨时必需）：`Qwen3-ASR-1.7B-dml`、`tifa-1.0-onnx`、`GAME-1.0.3-medium-onnx`、`kashi-g2p-onnx`、`pinyinASR`、`romajiASR`。
 
-### 2. 外部模型资产（本库不提供模型下载）
+### 2. 安装 Python 环境与原生共享库
 
-外部模型请自行从对应上游项目获取，并**逐项核对许可与规格**（采样率、Mel 维度、hop、频带范围等）。来源见文首 [来源与许可](#来源与许可)。
-
-在 `configs/base.yaml` 中配置：
-
-- `pe_ckpt`：音高提取模型路径。
-- `vocoder_ckpt`：声码器权重路径（需同时准备其配套 config）。
-- `analysis` 段仅公开两个 ONNX 路径：`analyzer_model`、`pitch_model`。请把与这两个 ONNX **配套的元信息 JSON** 一并放好，并与配置中的路径保持一致；元信息相关的内部默认路径沿用现有约定。
-
-外部辅助分析器**只用于数据准备与训练监督**，不是逐句演唱推理的依赖；正式演唱运行只依赖 VAR 图、ACO 图与独立声码器权重。
-
-### 3. doctor 自检的额外前提
-
-`setup_env.ps1` 末尾的 `doctor` 自检，除运行库外**还需要已配置好的声码器权重与 config**。请先完成上面两步，再运行 / 重跑自检，否则会因缺文件报错并造成误导。
-
-## 安装
-
-已有 Python 3.15 时，在项目根目录执行：
+所有命令均在项目根目录下执行。安装脚本默认优先使用清华与阿里云 PyPI 镜像（PyTorch CUDA 轮子从官方源拉取）：
 
 ```powershell
-py -3.15 -m venv env
-.\scripts\setup_env.ps1
+# Linux / Windows 通用环境创建与依赖校验（Linux 推荐 CPython 3.12）
+python -B -m scripts.setup_env --python <python解释器路径>
+
+# 可选：使用 CPython 3.12 创建独立 CUDA ORT 跨解释器验真环境 env-ort
+python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
+
+# 使用无标签自动标注轨前，显式编译/准备固定版本 llama.cpp (b9453) 原生共享库
+./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir artifacts/vocal2midi_runtime/b9453 --build-jobs 1
 ```
 
-`setup_env.ps1` 会复用已存在的 `env`，优先使用清华 / 阿里镜像，**不会自动更换 Python 解释器**；并如上所述先核验两份本地 wheel 是否就位。
+注：若在 Windows + CPython 3.15 下使用本机自建环境，需预先准备对应 ABI 的本地 wheel（如 `onnxruntime` 与 `h5py`），再调用 `scripts/setup_env.ps1`。
 
-## 源码准备与发布检查
-
-仓库附带参考文档 [docs/reference.md](docs/reference.md#二公开源码边界与发布检查)，可先阅读其中的公开边界与检查项。在无外部模型权重的情况下，可直接运行公开打包审计与四轴独立声区 CPU/ONNX 合同验证：
+### 3. 运行环境体检与工程总门禁
 
 ```powershell
-.\env\Scripts\python.exe -B -m unittest test.test_github_release -v
-.\env\Scripts\python.exe -B -m test.test_registration_v2_suite
-.\env\Scripts\python.exe -m scripts.prepare_github
+./env/Scripts/python.exe -B -m scripts.doctor --check-cuda
+./env/Scripts/python.exe -B -m unittest discover -s test -p 'test_v3_*.py' -v
+./env/Scripts/python.exe -B -m scripts.preflight --run-tests --replay-deployment --finalize
 ```
 
-`scripts.prepare_github` 用于**本地源码准备**，**不执行推送**。本地 TODO、历史 `use.md` 与研究文档不入库。
+## 双轨数据注册与二值化预处理
 
-## 数据集配置
+数据来源统一在 `configs/dataset.yaml` 中显式声明，分为两条物理轨道：
 
-仅在本地配置尚不存在时，从示例复制，避免覆盖你已有的配置：
+1. **完整标注轨（`data/full_label/<dataset_name>`，`label_mode: full_label`）**：包含原始音频目录与 `transcriptions.csv`（含 `name`、`ph_seq`、`ph_dur`、`ph_num`、`note_seq`、`note_dur` 等标准列，音素无需手工加语种前缀）。
+2. **无标签纯音频轨（`data/no_label/<dataset_name>`，`label_mode: auto_vocal2midi2`）**：仅需放入干声音频，预处理在切片前先对每首完整原曲按有声段积分响度（Gated LUFS，默认 `-19.0 LUFS`，配合 `-1.0 dBTP` 真峰值静态上限，零压缩限幅、零单切片拉升，完整保持微观波形正负不对称与宏观包络）做纯线性增益对齐，再调用 `Vocal2Midi 2.0` 流水线按呼吸前导与长段静音执行 **`12-36 s` 灵活乐句切片**（自然短句下限 `0.25 s`），完成歌词识别、词音素边界对齐与离散音符提取，最后由 `RMVPE` 提取连续线性 `F0`、由 `checkpoints/vr` 分离计算高频谐波/气声 STFT 标签。
+3. **参数多样性与二值化增量增删改**：支持全局及单数据集级 `auto_labeling` 细粒度参数覆盖，自动记录同曲/同原录音紧邻前句 `prev_uid`；二值化缓存支持按数据集或 `uid` **增量新增（`--incremental`）、局部修改重算（`--update-dataset` / `--recompute-analysis-only`）、增量删除（`--remove-dataset` / `--prune-removed`）与离线紧缩（`--compact`）**，无需每次全量重新预处理。
 
 ```powershell
-if (-not (Test-Path configs/datasets.yaml)) { Copy-Item configs/dataset.yaml configs/datasets.yaml }
+# 1. 只读扫描双轨目录的已注册/待注册状态（不猜测语种或个人身份）
+./env/Scripts/python.exe -B -m scripts.binarize --scan-only
+
+# 2. 批量注册无标签轨数据集（不带 --apply 可先预览候选配置）
+./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode auto_vocal2midi2 --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --quality-tier standard --apply
+
+# 3. 构建预训练特征缓存（写入 artifacts/data/pretrain，支持中断续跑）
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --cpu-threads 4
+
+# 3b. 对已有二值化缓存做增量新增、单数据集参数重算、删除或碎片紧缩（免全量重跑）
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --incremental --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --update-dataset <dataset_name> --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --remove-dataset <dataset_name> --compact
+
+# 4. 构建精调特征缓存（必须通过 --tables-dir 继承预训练完整词表与同曲目划分）
+./env/Scripts/python.exe -B -m scripts.binarize --stage finetune --tables-dir artifacts/data/pretrain --output artifacts/data/finetune --cpu-threads 4
 ```
 
-随后编辑这份未跟踪的本地配置 `configs/datasets.yaml`。
+## 两阶段训练、恢复与可视化
 
-示例默认指向 `data/raw/YourSinger`，`speaker` 为 `YourSinger`，`language` 为 `zh`；如需日语 / 英语，请新增明确的 `ja` / `en` 条目。**语言由数据配置显式给出**。
+- **跨句情绪衔接短前文滑窗与 `0-4 s` 只读增强**：相邻乐句可拼入上一句末尾 `2-4 s` 作为只读上下文（参与自注意力编码，通过 `loss_frame_mask` / `loss_token_mask` 完全排除在 loss 之外），获取跨句呼吸与强弱情绪承接而避免整曲自注意力算力灾难。训练期启用 `0-4 s` 只读前窗数据增强（默认 `25%` 概率 `0 s` 保底无前文推理，其余优先取真实相邻前句 `2-4 s` 或**同一歌手同一音色**样本末尾 `0.5-4 s`），并在前窗与本句之间自动插入 `0.15-0.30 s` 的全局静音 `"SP"`（前窗与 `"SP"` 均只读不计损）。
+- **ACO 物理状态输入微高斯抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..5]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态输入（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与推理关闭），提升 `ACO` 对上游 `VAR` 预测微小偏差的鲁棒性与气声细腻度。
 
-每个数据目录需包含 `transcriptions.csv` 与 `wavs/`。CSV 至少包含六列：
+### 1. 第一阶段：底模预训练（Pretrain）
 
-| 列 | 说明 |
-| --- | --- |
-| `name` | 条目名，与 `wavs/` 中音频对应 |
-| `ph_seq` | **原始音素列表**，不需要自行添加语言前缀 |
-| `ph_dur` | 逐音素时长，单位**秒** |
-| `ph_num` | 仅保留原始的音素—音符归属证据 |
-| `note_seq` | 音符序列 |
-| `note_dur` | 逐音符时长，单位**秒** |
-| `note_slur` | 可选，连音标记 |
-
-说明：
-
-- **带语言前缀的词表由预处理建立**，用户不要在 CSV 里手工加前缀。
-- `ph_num` 只是原始归属证据，**不强制音素与音符边界对齐**。
-- **谱面与音素是两条独立时间轴**，不要假设二者长度或边界一致。
-
-请按歌曲 / 成对组别正确配置 `group`，以避免训练与验证之间的泄漏；仓库**不宣称默认配置每次都实现了歌曲隔离**，需要自行核对。
-
-列出已识别的数据集：
+每个阶段均先训练并验收 `VAR`，再将已验收的 `VAR` 检查点通过 `--variance-checkpoint` 在线绑定给 `ACO`（无需离线重写 `features.data`）：
 
 ```powershell
-.\env\Scripts\python.exe -m scripts.binarize --config configs/base.yaml --list-datasets
+# 预训练 Variance（先 --dry-run 核验样本数与参数规模，再正式启动）
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json
+
+# 绑定已验收 VAR 检查点，启动预训练 Acoustic
+$pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --variance-checkpoint $pretrainVar
 ```
 
-## 预处理与辅助分析
+### 2. 第二阶段：优质子集精调（Finetune）与同阶段续训（Resume）
 
-基础预处理（生成 VAR / ACO 共用的 `features.data`）：
+精调通过 `--init-checkpoint` 从同任务预训练底模（默认读取 `ema` 权重）热启动，重置优化器与学习率日程（默认预训练 `lr=8e-5, warmup=4000`，精调 `lr=3e-5, warmup=500`；前 `20k` 步按固定参考缓降，此后每 `5k` 步乘 `0.8`），可选 `--target-speaker` 仅曝光指定歌手并完整保留原歌手表行号。同阶段中断恢复使用 `--resume`（与 `--init-checkpoint` 严格互斥）。两任务均永久保留 `10k` 整数倍检查点并滚动保留最近 `5` 次完整提交。
 
 ```powershell
-.\env\Scripts\python.exe -m scripts.binarize --config configs/base.yaml
+# 从预训练底模 EMA 热启动精调 Variance 与 Acoustic
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
+
+$finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar
+
+# 启动增强版 TensorBoard（自动按勾选 run 隐藏空卡片、按步数稳定排序并折叠 preview/sample 组）
+./env/Scripts/python.exe -B -m scripts.tensorboard --logdir artifacts/checkpoints --port 6006
 ```
 
-追加辅助分析观测（生成额外的 `analysis.data`）：
+## 三图 ONNX 导出与乐谱合成推理
+
+### 1. 导出 `chaosinger.v3.onnx.v1` 三图包与 CUDA ORT 验真
+
+正式 `768d` 大图自动启用外部权重（`external_data > 2 GiB`），在暂存目录内完成 PyTorch 与 ORT 动态形状逐值校验及 SHA 清单签名后原子发布（输出目录必须是 `artifacts/` 下尚不存在的新路径）：
 
 ```powershell
-.\env\Scripts\python.exe -m scripts.binarize --config configs/base.yaml --append-analysis
+# 一次性导出配对核验后的完整声库（对齐 v2 格式：var/、aco/、vocoder/、config.yaml、.emb/base.emb 与 suite.json）
+./env/Scripts/python.exe -B -m scripts.export --variance-checkpoint artifacts/checkpoints/variance/finetune/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/finetune/latest.json --out artifacts/export/YourSinger_suite
+
+# 可选：跨解释器验证 CUDAExecutionProvider 零计算节点回退与数值等价
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/YourSinger_suite/var --output artifacts/export/variance_cuda_report.json --provider cuda
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/YourSinger_suite/aco --output artifacts/export/acoustic_cuda_report.json --provider cuda
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/YourSinger_suite/vocoder --output artifacts/export/vocoder_cuda_report.json --provider cuda
 ```
 
-核验辅助分析结果：
+### 2. 乐谱推理（`scripts.infer`）
+
+参照 [samples/example_score.json](samples/example_score.json) 准备 `schema_version=3` 乐谱（支持词典 `lyric` 查表或显式 `phonemes`、延音 `tie`、元音拍点 `vowel_index`、辅音前借 `consonant_lead`，以及 `state` 内任意物理轴或 `mouth_opening` 折线覆盖），可通过三图 `suite`、独立 ONNX 目录或原生 PyTorch 检查点直接合成 `44.1 kHz` WAV：
 
 ```powershell
-.\env\Scripts\python.exe -m scripts.binarize --config configs/base.yaml --check-analysis
+# 使用导出的三图 suite 包推理（--device 支持 cpu 或 cuda）
+./env/Scripts/python.exe -B -m scripts.infer --suite artifacts/export/YourSinger_suite --score samples/example_score.json --output artifacts/infer/example.wav --device cpu --overwrite
+
+# 或直接读取已训练的原生 PyTorch 检查点推理
+./env/Scripts/python.exe -B -m scripts.infer --variance-checkpoint artifacts/checkpoints/variance/finetune/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/finetune/latest.json --score samples/example_score.json --output artifacts/infer/example_native.wav --device cuda --overwrite
 ```
 
-## 训练 VAR
-
-先做预检，再正式训练；**VAR 需先训练并验收**，之后才能进入 ACO 阶段。
-
-```powershell
-.\env\Scripts\python.exe -m scripts.train --config configs/variance.yaml --exp_name my_variance --dry-run
-```
-
-```powershell
-.\env\Scripts\python.exe -m scripts.train --config configs/variance.yaml --exp_name my_variance
-```
-
-## 准备 ACO 训练缓存
-
-从验证结果中挑选一个**真实存在**的 VAR 断点，替换下面的占位路径（步数与 ID 以实际保存文件为准，不要照抄任何示例数字）：
-
-```powershell
-$teacher='checkpoints/my_variance/step_<实际保存步数>_<实际ID>.pt'
-.\env\Scripts\python.exe -m scripts.prepare_training_cache --config configs/acoustic.yaml --variance-checkpoint $teacher --replace
-```
-
-该命令把**原始监督波形与冻结的 VAR 条件写入同一份 `features.data`**，因此 ACO 训练每一步都不需要再建立教师网络。重新生成缓存必须显式加 `--replace`。
-
-## 训练 ACO
-
-```powershell
-.\env\Scripts\python.exe -m scripts.train --config configs/acoustic.yaml --exp_name my_acoustic --hparams "training.variance_checkpoint=$teacher" --dry-run
-```
-
-```powershell
-.\env\Scripts\python.exe -m scripts.train --config configs/acoustic.yaml --exp_name my_acoustic --hparams "training.variance_checkpoint=$teacher"
-```
-
-关于波形梯度模式：`source_only` **只更新声门补充头**，该头在 `hidden.detach` 之上重算，不向 ACO / Mel 反传；Mel 与 Flow 由各自的目标函数学习。`direct_trimmed` 是终点执行优化的默认模式，但其 GPU 速度表现**未做验收**，本 README 不给出任何速度结论。
-
-## 续训、重置与微调
-
-- 已存在的实验会自动读取该实验冻结的 `config.yaml` 并续训；命令行上新传入的 `--config` **不会覆盖旧快照**。
-- 需要从零开始时，请使用**新的实验名**，或显式使用 `--reset`（归档旧运行，新建优化器 / LR / RNG 状态）。
-- `--resume` 表示**严格恢复完整状态**；它与「微调」不是同一件事，不要混用。
-
-## 检查点保留与学习率
-
-两个任务使用同一套规则：
-
-- **保留策略**：步数为 10k 正整数倍的检查点永久保留，同时保留最近 5 次完整提交，最终取二者**并集**。
-- **学习率**：独立于最终 `max_updates`。预热之后、20k 之前按固定参考做缓降；此后每 5k 步乘 0.8，长期趋近 0。
-
-## 可视化与异步验证
-
-启动 TensorBoard：
-
-```powershell
-.\env\Scripts\python.exe -m scripts.tensorboard --logdir checkpoints --host 127.0.0.1 --port 6006
-```
-
-图与音频按 `preview` / `sample` 分组；ACO 每句提供 `aux` / `diff` / `gt` 三路对照。
-
-启用 `async_validation` 时，在停止训练或重新训练之前，先查看收割脚本的实际参数说明（不要凭猜测传 `--exp` / `--config`）：
-
-```powershell
-.\env\Scripts\python.exe -m scripts.validate_snapshot --help
-```
-
-确认后按其说明使用 `--publish-results` 收割待发布结果，避免丢失未落盘的验证产物。
-
-## 导出 ONNX
-
-导出属于**离线准备**步骤，不在逐句演唱运行时执行。每个任务导出一张 `model.onnx`。**输出目录必须是新目录**：已存在的目录会被拒绝覆盖，请另选新目录，或先自行备份迁走旧产物（导出脚本没有覆盖开关）。
-
-```powershell
-.\env\Scripts\python.exe -m scripts.export --exp my_acoustic --out artifacts/YourSinger/aco --export_spk YourSinger --include-vocoder
-```
-
-```powershell
-.\env\Scripts\python.exe -m scripts.export --exp my_variance --out artifacts/YourSinger/var --export_spk YourSinger
-```
-
-输出内容包括 `model.onnx`、`config.yaml`、`manifest.json`、词表以及相应的 `.emb`；使用 `--include-vocoder` 时，声码器输出位于 `artifacts/YourSinger/vocoder/`。**声库、`.emb`、ONNX 均不纳入本仓库。**
-
-常用参数：
-
-| 参数 | 作用 |
-| --- | --- |
-| `--ckpt` | 指定已保留的步数 |
-| `--checkpoint` | 指定项目相对路径的完整 PT 文件 |
-| `--steps` | 指定导出图内的 Flow 步数 |
-| `--export_spk` | 导出指定歌手，可重复传入 |
-| `--freeze_spk` | 与 `--export_spk` 二选一 |
-| `--emb_name` | 修改 embedding 文件名 |
-| `--vocoder_out` | 指定同级声码器输出目录 |
-| `--acoustic-reference` | 新版颤音 VAR 显式配对既有 ACO 目录；仅绑定图 SHA 并转换接收坐标，不复制 ACO |
-
-## 合成推理
-
-先把示例乐谱复制为本地文件，再修改其中的 `speaker` 为 `YourSinger`，并使 `language` 与 `phonemes` 与导出包内的词表一致（词表中的音素带语言前缀）：
-
-```powershell
-Copy-Item samples/example_score.json samples/score.json
-```
-
-然后执行：
-
-```powershell
-.\env\Scripts\python.exe -m scripts.infer --variance artifacts/YourSinger/var --acoustic artifacts/YourSinger/aco --score samples/score.json --output output/example.wav
-```
-
-注意：
-
-- 当前双 ONNX 命令行使用 **ONNX Runtime CPU** 执行；Flow 步数已固化在图内。
-- 因此**不能**给 `scripts.infer` 传 `--device cuda` 或 `--steps`。
-- 底层原生训练路径可以使用 CUDA，这与上面的 ONNX 推理路径是两回事，不要混淆。
-
-## TuneLab 插件（GitHub Releases）
-
-Windows x64 版 TuneLab 插件（.NET 8 / TuneLab 2.1.1 / SDK 1.1）通过 GitHub Releases 单独发布，两个正式版本**互斥**，请按声库合同选择：
-
-- `chaosingerfortunelab-2.3.5.tlx`：**旧声库专版**（仅支持旧凸权重声库，不加载新独立声区声库）。
-- `chaosingerfortunelab-2.4.1.tlx`：**新独立声区专版**（仅支持 `revision 2` / VAR & ACO v4 导出声库）。
-
-安装包不含声库、RMVPE 或训练数据；配套构音与分析工具跟随原版 TuneLab 启动。
+更多详细命令行参数表与状态编辑细则见 [use.md](use.md)。
 
 ## 目录结构（公开路径）
 
-| 路径 | 内容 |
+| 路径 | 用途 |
 | --- | --- |
-| `artifacts/` | 声库导出目录，仅含空 `.gitkeep` |
-| `checkpoints/` | 权重与训练断点目录，仅含空 `.gitkeep` |
-| `data/` | 本地语料及二值化目录，仅含空 `.gitkeep` |
-| `basics/` | 基础组件与公共定义 |
-| `configs/` | 配置与示例配置 |
-| `deployment/` | 部署相关内容 |
-| `dictionaries/` | 词表相关资源 |
-| `docs/` | 公开参考文档（`docs/reference.md`：四轴独立声区合同与发布边界） |
-| `inference/` | 推理侧实现 |
-| `modules/` | 模型与网络模块 |
-| `preprocessing/` | 预处理实现 |
-| `scripts/` | 命令行入口脚本 |
-| `training/` | 训练侧实现 |
-| `utils/` | 通用工具 |
-| `samples/` | 示例乐谱等输入样例 |
-| `test/` | 测试 |
+| `basics/` | `schema_version=3` 严格配置、32 维物理状态契约、跨语种音素策略与 `mouth_opening` 别名定义 |
+| `modules/` | `768d` 全独立层 `VarianceSinger`、`AcousticSinger`、`CascadedNet` VR 谐噪分离、`Muon_AdamW` 优化器与冻结声码器封装 |
+| `preprocessing/` | 双轨数据注册、`12-36s` 灵活自动标注、`RMVPE` 与 `VR` 高频分离提取、口腔动作投影与可增量增删改双文件缓存 |
+| `training/` | 帧预算采样、`0-4s + SP` 只读前窗增强、ACO 状态微抖动、32 维物理与耦合波形损失及严格事务断点恢复 |
+| `inference/` | `schema_version=3` 乐谱规划、物理轨迹覆盖、原生 PyTorch 推理与三图 ONNX 推理 |
+| `deployment/` | `>2 GiB external_data` ONNX 导出、公开声库元数据生成与跨解释器 CPU/CUDA ORT 验真 |
+| `configs/` | `base.yaml`、`variance.yaml`、`acoustic.yaml` 与 `dataset.yaml` |
+| `dictionaries/` | 多语种发音词典与特殊事件扩展词典文本 |
+| `scripts/` | 环境安装、体检预检、数据登记、二值化、训练、TensorBoard、导出、推理与云端同步命令行入口 |
+| `samples/` | `schema_version=3` 示例乐谱（`samples/example_score.json`） |
+| `test/` | `test_v3_*.py` 单元与全链路契约测试套件 |
+| `data/`、`checkpoints/`、`artifacts/` | 原始双轨语料、外部冻结输入模型与全部生成产物目录（公开仓库仅含 `.gitkeep`） |
 
 ## 已知限制汇总
 
-- 不发布任何 wheel / runtime 归档与模型资产；两份 cp315 / win_amd64 运行库 wheel 需自行构建或提供并放到指定路径，缺失时安装脚本会在改动环境前报错。
-- 无训练语料、无任何权重与断点；无模型时只能做源码 / 配置 / 控制契约层面的检查。
-- 不附带歌词自动音素化器；未知音素报错；词表与身份表绑定断点。
-- 19 维发声状态为相对控制目标，语义与听感需另行标注、测量与听评，未全面验收。
-- 辅助分析观测非真实生理测量，亦非声区真值；相关监督为掩码约束下的弱相对监督。
-- 仅 Windows x64 + CPython 3.15 的单机参考环境经过实际使用，其它平台整套安装未验收。
-- `direct_trimmed` 的 GPU 速度、以及歌声与生理泛化效果，均未通过质量验收，本文不给出任何性能数字或效果结论。
+- 本仓库不分发任何音频语料、预训练/自训模型权重、ONNX 声库文件或二进制运行库归档；使用前必须自行按上游许可准备外部模型与运行环境。
+- `1.195B` 全独立层规格面向大显存 GPU（如 32 GB 级或以上显卡及多卡 DDP）设计，不提供低显存小尺寸模型配置。
+- 32 维状态中的声门接触商、高频能量及 4 轴口腔动作投影均属于由声学模型提取的受掩码约束相对代理量，不代表跨歌手解剖绝对尺度或临床生理真值；工程与数值门禁通过不替代正式训练后的听觉质量验收。

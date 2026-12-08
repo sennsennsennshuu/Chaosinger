@@ -1,9 +1,8 @@
-"""有界 CPU 流水与单实例音高观察器；不改变切片、特征或训练标签。"""
+"""有界 CPU 基础流水；按原始顺序产出，失败时完整收回本次线程。"""
 from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-import threading
 
 
 def ordered_bounded_map(function, items, workers):
@@ -41,27 +40,3 @@ def ordered_bounded_map(function, items, workers):
             future.cancel()
         executor.shutdown(wait=True, cancel_futures=True)
 
-
-class SerializedPitch:
-    """线程间共享一个 RMVPE，锁覆盖返回值和 CUDA 完成，不复制模型或改算法。"""
-
-    def __init__(self, extractor):
-        self.extractor = extractor
-        self._lock = threading.Lock()
-
-    @property
-    def device(self):
-        # 工程测试或自有观察器未暴露设备时，沿用准备器原本的 CPU 默认值。
-        return getattr(self.extractor, 'device', 'cpu')
-
-    @property
-    def model(self):
-        return self.extractor.model
-
-    def extract(self, *args, **kwargs):
-        with self._lock:
-            result = self.extractor.extract(*args, **kwargs)
-            if str(self.device).startswith('cuda'):
-                import torch
-                torch.cuda.synchronize(self.device)
-            return result

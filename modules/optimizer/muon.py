@@ -22,9 +22,13 @@ from .adamw import DeviceAwareAdamW
 class AdamWLinear(nn.Linear):
     """仅标记本层交给 AdamW；不改变已有初始化，也不改模型权重名称。"""
 
+    optimizer_type = 'adamw'
+
 
 class AdamWConv1d(nn.Conv1d):
     """卷积输出头的显式 AdamW 标记；与 DS 的参数分流规则相同。"""
+
+    optimizer_type = 'adamw'
 
 
 def _check_iteration(matrix: Tensor, steps: int) -> None:
@@ -92,7 +96,7 @@ def gram_newton_schulz(G: Tensor, steps: int) -> Tensor:
 class Muon(torch.optim.Optimizer):
     """同形状参数成组执行 DS 的 Gram Muon，附带可验证的局部更新计数。"""
 
-    def __init__(self, params, lr: float = 5e-4, weight_decay: float = .1,
+    def __init__(self, params, lr: float = 8e-5, weight_decay: float = .1,
                  momentum: float = .95, nesterov: bool = True, ns_steps: int = 5):
         for name, value in [('lr', lr), ('weight_decay', weight_decay), ('momentum', momentum)]:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -105,8 +109,8 @@ class Muon(torch.optim.Optimizer):
                                       nesterov=nesterov, ns_steps=ns_steps))
         for group in self.param_groups:
             for parameter in group['params']:
-                if parameter.ndim < 2 or not parameter.is_floating_point() or parameter.is_complex():
-                    raise ValueError('Muon 只能更新至少二维的实数浮点参数')
+                if parameter.ndim != 2 or not parameter.is_floating_point() or parameter.is_complex():
+                    raise ValueError('Muon 只能更新内部二维实数浮点矩阵')
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -152,36 +156,68 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
-def get_params_for_muon(model: nn.Module, *, adamw_module_names: Iterable[str] = ()) -> list[nn.Parameter]:
-    """按实际参数对象去重；embedding、显式输出头及标量/向量交由 AdamW。
+def mark_adamw(module: nn.Module) -> nn.Module:
+    """显式标记整个输出头容器，包含其内部隐藏层；返回原模块便于构造器内调用。
 
-    共享参数只要有一个所有者被声明为 AdamW 就全部交给 AdamW，避免同一权重
-    被重复更新。具名额外排除由构建器明确列出，不用模糊子串猜测模块用途。
+    例如 self.duration = mark_adamw(nn.Sequential(...))。不能根据 duration、mel、
+    flow 等名称子串推断用途；主干中同名/相似名模块完全不受此标记影响。
     """
+    if not isinstance(module, nn.Module):
+        raise TypeError('mark_adamw 只接受 nn.Module')
+    module.optimizer_type = 'adamw'
+    return module
+
+
+_NORMALIZATION_TYPES = (
+    nn.LayerNorm, nn.RMSNorm, nn.GroupNorm,
+    nn.modules.batchnorm._NormBase,
+)
+
+
+def get_params_for_muon(model: nn.Module, *, adamw_module_names: Iterable[str] = (),
+                        include_frozen: bool = False) -> list[nn.Parameter]:
+    """只把内部二维矩阵分给 Muon；其余参数及显式输出头均属于 AdamW。
+
+    include_frozen 只供构建器预登记后续解冻路由，不把冻结参数加入优化器。
+    归一化参数可以是多维 LayerNorm，不能只检查 ndim==1。共享参数只要任一
+    所有者为嵌入、归一化或显式输出头，就整体归 AdamW。模块名称仅允许完整
+    匹配调用方传入的显式清单，绝不做子串、后缀或正则猜测。
+    """
+    if type(include_frozen) is not bool:
+        raise ValueError('include_frozen 必须是布尔值')
+    if isinstance(adamw_module_names, (str, bytes)):
+        raise ValueError('adamw_module_names 必须为完整模块名列表，不能是单个字符串')
     excluded = set(adamw_module_names)
-    modules = dict(model.named_modules())
+    if any(not isinstance(name, str) for name in excluded):
+        raise ValueError('AdamW 模块名称必须为字符串')
+    # 保留共享模块的全部别名，否则按完整名称传入的第二个所有者会被漏查。
+    modules = dict(model.named_modules(remove_duplicate=False))
     missing = excluded - set(modules)
     if missing:
         raise ValueError(f'AdamW 输出头不存在: {sorted(missing)}')
     adam_ids = set()
     for name, module in modules.items():
-        if (isinstance(module, (nn.Embedding, nn.EmbeddingBag, AdamWLinear, AdamWConv1d))
-                or name in excluded or getattr(module, 'optimizer_type', None) == 'adamw'):
-            adam_ids.update(id(p) for p in module.parameters())
+        role = getattr(module, 'optimizer_type', None)
+        if role not in (None, 'adamw', 'muon'):
+            raise ValueError(f'模块 {name!r} 的 optimizer_type 无效：{role!r}')
+        if (isinstance(module, (nn.Embedding, nn.EmbeddingBag, *_NORMALIZATION_TYPES))
+                or name in excluded or role == 'adamw'):
+            adam_ids.update(id(parameter) for parameter in module.parameters())
     return [parameter for parameter in model.parameters()
-            if parameter.requires_grad and parameter.ndim >= 2 and id(parameter) not in adam_ids]
+            if (parameter.requires_grad or include_frozen) and parameter.ndim == 2 and id(parameter) not in adam_ids]
 
 
 class Muon_AdamW(ChainedOptimizer):
     """DS 风格联合优化；冻结教师永不进入任一子优化器。"""
 
-    def __init__(self, model: nn.Module, lr: float = .0005, weight_decay: float = 0.,
+    def __init__(self, model: nn.Module, lr: float = 8e-5, weight_decay: float = 0.,
                  muon_args: dict | None = None, adamw_args: dict | None = None,
                  verbose: bool = False, *, adamw_module_names: Iterable[str] = ()):
         named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
         if not named:
             raise ValueError('没有可训练参数')
-        muon_ids = {id(p) for p in get_params_for_muon(model, adamw_module_names=adamw_module_names)}
+        muon_ids = {id(p) for p in get_params_for_muon(
+            model, adamw_module_names=adamw_module_names, include_frozen=True)}
         specs = [OptimizerSpec(Muon, dict(muon_args or {}), lambda p: id(p) in muon_ids),
                  OptimizerSpec(DeviceAwareAdamW, dict(adamw_args or {}), None)]
         callback = (lambda p, index: print(f'优化器分流: shape={tuple(p.shape)}, branch={index}')) if verbose else None

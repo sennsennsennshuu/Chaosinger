@@ -1,128 +1,87 @@
-"""把两个独立 checkpoint 导成声学图或表现图；全部公开名称仍由主发布器净化。"""
+"""纯 v3 三图包装；物理编码、声门相位和八步 Flow 均直接复用训练模型。"""
 from __future__ import annotations
 
 import torch
 from torch import nn
 
-from basics.controls import CATEGORIES, CONTINUOUS, CONTROL_DIM, REGISTRATION_STRENGTHS
-from basics.vocal_outputs import VARIANCE_OUTPUT_NAMES
-from deployment.onnx import _BATCH_FIELDS, _OVERRIDE_FIELDS
+from basics.contract import STATE_NAMES
 from modules.neural.acoustic_waveform import render_acoustic_waveform
 
-
-_VARIANCE_OVERRIDES = _OVERRIDE_FIELDS
+# 显式提供 token 音符，确保时长预测不依赖尚未布局的逐帧 mel2ph。
+BATCH_FIELDS = ('tokens', 'speaker_id', 'language_id', 'speaker_strength',
+                'token_note_midi', 'token_note_rest', 'mel2ph', 'frame_mask',
+                'note_midi', 'note_rest', 'note_phase', 'phone_phase', 'note_duration')
+OVERRIDE_FIELDS = ('state', 'state_mask')
 
 
 class VarianceGraph(nn.Module):
-    output_names = VARIANCE_OUTPUT_NAMES
+    """VAR 同图提供时长、实际送入 ACO 的32维状态及具名物理读出。"""
+    output_names = ('durations', 'f0', 'voiced', 'condition_state') + tuple(
+        name for name in STATE_NAMES if name not in ('f0', 'voiced')) + (
+        'vibrato_phase', 'oral_polarity_logits')
 
-    def __init__(self, model, frozen_speaker=None):
+    def __init__(self, model, frozen_speaker: int | None = None):
         super().__init__()
         self.model = model
         self.frozen_speaker = frozen_speaker
-        self.registration_control_revision = model.config.model.registration_control_revision
-        self.override_names = _OVERRIDE_FIELDS
-        self.input_names = tuple(name for name in _BATCH_FIELDS
-                                 if name != 'speaker_id' or frozen_speaker is None) + self.override_names
+        batch_fields = tuple(name for name in BATCH_FIELDS if frozen_speaker is None or name != 'speaker_id')
+        self.input_names = batch_fields + OVERRIDE_FIELDS
 
     def forward(self, *arguments):
         inputs = dict(zip(self.input_names, arguments, strict=True))
-        batch = {name: inputs[name] for name in _BATCH_FIELDS if name in inputs}
+        batch = {name: inputs[name] for name in BATCH_FIELDS if name in inputs}
         if self.frozen_speaker is not None:
-            batch['speaker_id'] = torch.full_like(batch['language_id'], self.frozen_speaker)
-        values = self.model.predict(batch, {name: inputs[name] for name in self.override_names})
-        # 已编辑的 mel2ph 原样进入表现模型。时长头输出供下一次布局选择，
-        # 不在图内重算编辑器提供的音素边界。
-        duration = torch.expm1(values['duration_logits'].float().clamp(0., 10.)).clamp_min(1e-4)
-        duration = duration * (batch['tokens'] != 0)
-        core = (duration, values['f0'], values['voiced'], values['state'], values['base_cents'],
-                values['transition_cents'], values['vibrato_cents'],
-                values['periodicity_logits'].sigmoid() * batch['frame_mask'])
-        state, mask = values['state'], batch['frame_mask']
-        # 直接读取真正送往 ACO 的同一状态；不增加随机头，也不重新推断声乐参数。
-        # 连续轴从 [-1,1] 转到公开单位；padding 必须再次遮蔽，不能变成中性值。
-        continuous = tuple(((state[..., i] + 1.) * (.5 * (spec.upper - spec.lower))
-                            + spec.lower) * mask for i, spec in enumerate(CONTINUOUS))
-        # 声区和起音已按模型契约编码为连续权重，保留原值及原分组顺序。
-        categories = tuple(state[..., CONTROL_DIM + i]
-            for i in range(sum(len(choices) for choices in CATEGORIES.values())))
-        return core + continuous + categories
+            # 冻结单声线模式与 v2 一致：从图输入移除 speaker_id，内部固定路由到第 0 行。
+            batch['speaker_id'] = torch.full((inputs['tokens'].shape[0],), self.frozen_speaker,
+                                             dtype=torch.long, device=inputs['tokens'].device)
+        result = self.model.predict(batch, {name: inputs[name] for name in OVERRIDE_FIELDS})
+        # 不重编码、不重新归一化，condition_state就是模型本次最终状态。
+        return tuple(result[name] for name in self.output_names)
 
 
 class AcousticGraph(nn.Module):
-    def __init__(self, model, steps, use_flow, frozen_speaker=None, vocoder=None,
-                 expose_source_filter=False):
+    """ACO 严格接收上游物理条件和显式 Mel 噪声，八步终点与原生推理相同。"""
+    output_names = ('mel', 'f0', 'voiced', 'source_filter',
+                    'macro_pos_env', 'macro_neg_env', 'macro_rms_env')
+
+    def __init__(self, model, frozen_speaker: int | None = None, *, steps: int | None = None):
         super().__init__()
-        self.model, self.steps, self.use_flow = model, steps, use_flow
-        self.registration_control_revision = model.config.model.registration_control_revision
-        self.acoustic_identity_revision = getattr(model.config.model, 'acoustic_identity_revision', 0)
-        if self.acoustic_identity_revision in (1, 2):
-            # 导出不另建歌手表或二次叠加；严格复用核心render_external中的
-            # 两个无bias投影。投影有误时应在生成任何发布文件之前失败。
-            width = model.config.model.hidden_size
-            for name in ('identity_acoustic', 'identity_flow'):
-                projection = getattr(model, name, None)
-                if (not isinstance(projection, nn.Linear) or projection.bias is not None
-                        or projection.in_features != width or projection.out_features != width):
-                    raise ValueError('声学身份版本1要求同宽且无bias的两个Linear投影')
-            if self.acoustic_identity_revision == 2:
-                # 层数和形状都取真正的训练模型，不能仅靠manifest冒充新架构。
-                layers = getattr(model, 'identity_phonator', None)
-                if (not isinstance(layers, nn.ModuleList) or len(layers) != len(model.phonator.layers)
-                        or not layers or any(not isinstance(layer, nn.Linear) or layer.bias is not None
-                            or layer.in_features != width or layer.out_features != 2 * width
-                            for layer in layers)):
-                    raise ValueError('声学身份版本2要求逐层完整的同歌手FiLM投影')
-                self.identity_film_layers = len(layers)
-        elif self.acoustic_identity_revision != 0:
-            raise ValueError('未知声学身份版本，拒绝静默导出旧接口')
-        self.frozen_speaker, self.vocoder = frozen_speaker, vocoder
-        self.expose_source_filter = expose_source_filter
-        if expose_source_filter and vocoder is not None:
-            raise ValueError('声门参数对外输出与内联声码器不能同时启用')
-        self.input_names = tuple(name for name in _BATCH_FIELDS if name != 'speaker_id' or frozen_speaker is None)
-        self.input_names += ('condition_f0', 'condition_voiced', 'condition_state')
-        if use_flow:
-            self.input_names += ('noise',)
-        if vocoder is not None and vocoder.has_noise:
-            self.input_names += ('vocoder_noise',)
-        self.output_names = ('mel', 'f0', 'voiced') + (('waveform',) if vocoder is not None else ())
-        if expose_source_filter:
-            self.output_names += ('source_filter',)
+        self.model = model
+        self.frozen_speaker = frozen_speaker
+        if model.config.model.flow_steps != 8 or model.config.model.source_filter_revision != 3:
+            raise ValueError('v3导出要求真实八步Flow与声门revision3')
+        self.steps = 8 if steps is None else int(steps)
+        if type(self.steps) is not int or not 1 <= self.steps <= 64:
+            raise ValueError('ONNX 固定 flow 积分步数 steps 必须为 1..64 的整数')
+        batch_fields = tuple(name for name in BATCH_FIELDS if frozen_speaker is None or name != 'speaker_id')
+        self.input_names = batch_fields + ('condition_f0', 'condition_voiced', 'condition_state', 'noise')
 
     def forward(self, *arguments):
         inputs = dict(zip(self.input_names, arguments, strict=True))
-        batch = {name: inputs[name] for name in _BATCH_FIELDS if name in inputs}
+        batch = {name: inputs[name] for name in BATCH_FIELDS if name in inputs}
         if self.frozen_speaker is not None:
-            batch['speaker_id'] = torch.full_like(batch['language_id'], self.frozen_speaker)
-        result = self.model.render_external(batch, inputs['condition_f0'], inputs['condition_voiced'],
-                                            inputs['condition_state'], noise=inputs.get('noise'), steps=self.steps)
-        mel, f0, voiced = (result[name] for name in ('mel', 'f0', 'voiced'))
-        if self.vocoder is None:
-            return ((mel, f0, voiced, result['source_filter']) if self.expose_source_filter
-                    else (mel, f0, voiced))
-        noise = (inputs['vocoder_noise'],) if self.vocoder.has_noise else ()
-        waveform = render_acoustic_waveform(self.vocoder, self.model.wave_source,
-            result['source_filter'], mel, f0, voiced, batch['frame_mask'], *noise)
-        return mel, f0, voiced, waveform
+            batch['speaker_id'] = torch.full((inputs['tokens'].shape[0],), self.frozen_speaker,
+                                             dtype=torch.long, device=inputs['tokens'].device)
+        result = self.model.render_external(batch,
+            inputs['condition_f0'], inputs['condition_voiced'], inputs['condition_state'],
+            noise=inputs['noise'], steps=self.steps)
+        return tuple(result[name] for name in self.output_names)
 
 
-def prepare_examples(model, examples):
-    if model.config.task == 'acoustic':
-        for example in examples:
-            mask = example['frame_mask']
-            pitch = (440. * torch.exp2((example['note_midi'] - 69.) / 12.)).float()
-            voiced = mask & (example['mel2ph'] % 3 != 0)
-            example['condition_f0'] = torch.where(voiced, pitch, 0.)
-            example['condition_voiced'] = voiced
-            state = model.neutral_state.expand(*mask.shape, -1).clone()
-            state[..., 3] = example['controls'][..., 3]
-            # 测试同时覆盖连续声区混合；此处权重仅用于工程数值验收。
-            state[..., CONTROL_DIM:CONTROL_DIM + 4] = torch.tensor([.2, .3, .4, .1])
-            example['condition_state'] = state
-    elif model.config.task in ('variance', 'unified'):
-        for example in examples:
-            mask = example['frame_mask'][..., None]
-            example['registration_mask'] = example['registration_mask'] * mask
-            # 多轴满值与显式零都是有效操作，样例不执行sum=1归一化。
-            example[REGISTRATION_STRENGTHS] = torch.tensor([1., 1., 0., .6]) * example['registration_mask']
+class VocoderGraph(nn.Module):
+    """噪声固定为[B,1,T*upp]，与训练共用唯一波形渲染函数。"""
+    input_names = ('mel', 'f0', 'voiced', 'frame_mask', 'source_filter', 'vocoder_noise')
+    output_names = ('waveform',)
+
+    def __init__(self, vocoder, source_filter):
+        super().__init__()
+        self.vocoder = vocoder
+        self.source_filter = source_filter
+        if source_filter.revision != 3:
+            raise ValueError('v3声码器图拒绝旧微观激励接口')
+
+    def forward(self, *arguments):
+        inputs = dict(zip(self.input_names, arguments, strict=True))
+        return render_acoustic_waveform(self.vocoder, self.source_filter,
+            inputs['source_filter'], inputs['mel'], inputs['f0'], inputs['voiced'],
+            inputs['frame_mask'], inputs['vocoder_noise'])

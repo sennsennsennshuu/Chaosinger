@@ -1,72 +1,59 @@
-"""Chaosinger v2 训练入口；模块导入不会解析命令行或启动训练。"""
+"""v3正式训练入口；门禁不齐或旧权重/缓存一律拒绝。"""
 from __future__ import annotations
-
-import argparse
-import json
-import multiprocessing
+import argparse,json,multiprocessing
 from pathlib import Path
-import sys
-import traceback
-from typing import Sequence
+from basics.config import PROJECT_ROOT,load_config
+from training.runner import run_training
+from training.transfer import configure_stage
 
-# 支持模块入口与直接执行脚本；Windows spawn 子进程仍不会进入 main。
-if __package__ in (None, ''):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+def main(argv=None):
+    parser=argparse.ArgumentParser(description='Chaosinger v3唯一768d正式训练')
+    parser.add_argument('--config',required=True,choices=('configs/variance.yaml','configs/acoustic.yaml'))
+    parser.add_argument('--overlay',action='append',default=[])
+    parser.add_argument('--stage',choices=('pretrain','finetune'),help='数据/学习阶段，独立于VAR和ACO任务')
+    parser.add_argument('--manifest',help='v3已封口特征manifest，相对项目根')
+    parser.add_argument('--resume',help='v3完整检查点或latest.json；严格恢复')
+    parser.add_argument('--init-checkpoint',help='精调首次启动的v3预训练父检查点，与resume互斥')
+    parser.add_argument('--init-weights',choices=('model','ema'),default=None,help='跨阶段只继承模型或EMA，默认EMA')
+    parser.add_argument('--target-speaker',action='append',default=None,help='精调仅曝光指定完整歌手名，可重复')
+    parser.add_argument('--variance-checkpoint',help='ACO使用的已验收v3 VAR检查点，相对项目根')
+    parser.add_argument('--dry-run',action='store_true',help='检查阶段、冻结数据和模型结构，不加载权重或更新参数')
+    args=parser.parse_args(argv)
+    if Path.cwd().resolve()!=PROJECT_ROOT:raise ValueError('请从v3项目根目录执行')
+    if args.resume and args.init_checkpoint:
+        parser.error('同阶段resume和跨阶段init-checkpoint不能同时指定')
+    if args.dry_run and args.resume:
+        parser.error('dry-run不加载检查点；请分开执行结构检查与严格resume')
+    config=load_config(args.config,overlays=args.overlay)
+    configure_stage(config,args.stage or config.training.dataset_stage,init_checkpoint=args.init_checkpoint,
+                    use_ema=config.training.init_use_ema if args.init_weights is None else args.init_weights=='ema',
+                    target_speakers=args.target_speaker)
+    if args.variance_checkpoint:
+        if config.task!='acoustic':raise ValueError('只有ACO任务可指定VAR教师')
+        config.training.variance_checkpoint=args.variance_checkpoint
+    if args.dry_run:
+        import torch
+        from training.runner import _build
+        from training.v3_data import V3Dataset
+        manifest=args.manifest or str(Path(config.training.prepared_dir)/'manifest.json')
+        dataset=V3Dataset(manifest,split='train',stage=config.training.dataset_stage,
+                          target_speakers=config.training.target_speakers)
+        with torch.device('meta'):model=_build(config,dataset.tables)
+        result={'schema_version':3,'task':config.task,'dataset_stage':config.training.dataset_stage,
+                'train_samples':len(dataset),'learning_rate':config.training.learning_rate,
+                'warmup_steps':config.training.warmup_steps,'output_dir':config.training.output_dir,
+                'parameters':sum(p.numel() for p in model.parameters()),'weights_loaded':False,'optimizer_updates':0}
+    else:
+        # 省略字段可从已验签断点恢复，显式字段必须逐值匹配；False/空列表也不能丢。
+        explicit=set()
+        for name,value in (('dataset_stage',args.stage),('init_checkpoint',args.init_checkpoint),
+                           ('init_use_ema',args.init_weights),('target_speakers',args.target_speaker)):
+            if value is not None:explicit.add(name)
+        result=run_training(config,args.resume,manifest=args.manifest,resume_explicit_fields=explicit)
+    print(json.dumps(result,ensure_ascii=False),flush=True)
+    return 0
 
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Windows spawn 子进程不会进入此函数，只有主进程处理训练参数。"""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Chaosinger v2 单卡/多卡训练、验证和严格断点恢复")
-    parser.add_argument("--config", default=None, help="项目内相对 YAML；已有实验优先读取其 config.yaml")
-    parser.add_argument("--exp_name", help="实验名；输出至 checkpoints/<exp_name>，再次启动自动续训")
-    parser.add_argument("--hparams", default="", help="临时配置覆盖，如 max_updates=100000,optimizer_args.lr=2e-4")
-    parser.add_argument('--loader_workers', type=int,
-                        help='固定每 rank 的训练取数进程数；仅影响本次执行，可用于严格续训')
-    parser.add_argument('--waveform_samples', type=int, default=None,
-                        help='声门辅助录音抽样：0为全量，正整数只对source_only生效；新训省略读YAML waveform_samples，续训省略恢复断点策略')
-    parser.add_argument('--deterministic', action=argparse.BooleanOptionalAction, default=None,
-                        help='明确选择严格确定性GPU执行；省略则续训复用该运行已登记策略，新训练保留库默认')
-    start_mode = parser.add_mutually_exclusive_group()
-    start_mode.add_argument("--reset", action="store_true",
-                            help="重新训练：持训练锁归档旧运行，从步数0新建模型/EMA/优化器/LR调度/RNG；不能与 --resume 或微调并用")
-    start_mode.add_argument("--resume", default=None, help="项目内相对 .pt 或 latest.json 路径；严格恢复全部训练状态")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="只检查配置、文件存在和 CPU 模型参数，不创建优化器或开始训练")
-    arguments = parser.parse_args(argv)
-    try:
-        # 延迟依赖导入，--help 不需要加载 torch、模型或数据 worker。
-        from basics.config import PROJECT_ROOT
-        if Path.cwd().resolve() != PROJECT_ROOT:
-            raise ValueError("请在项目根目录执行 python -m scripts.train，确保所有路径相对项目")
-        from scripts.experiments import training_arguments
-        config, resume = training_arguments(arguments.config, arguments.exp_name,
-            hparams=arguments.hparams, reset=arguments.reset, resume=arguments.resume)
-        if not arguments.dry_run:
-            from training.execution_policy import configure
-            configure(config, resume=resume, explicit=arguments.deterministic)
-        from training.runner import run_training
-        result = run_training(config, resume, dry_run=arguments.dry_run, restart=arguments.reset,
-                              loader_workers=arguments.loader_workers, waveform_samples=arguments.waveform_samples)
-        if arguments.dry_run:
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False), flush=True)
-        return 0
-    except KeyboardInterrupt:
-        print("训练已被中断；请使用最后成功提交的 checkpoint 恢复，诊断快照不作续训断点。", file=sys.stderr)
-        return 130
-    except ModuleNotFoundError as error:
-        print(f"缺少运行依赖或尚未落盘的模块：{error.name}。请检查项目 env 和模块文件；入口不会自动安装依赖。", file=sys.stderr)
-        traceback.print_exc()
-        return 1
-    except Exception as error:
-        print(f"训练入口失败：{type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        traceback.print_exc()
-        return 1
-
-
-if __name__ == "__main__":
+if __name__=='__main__':
     multiprocessing.freeze_support()
     raise SystemExit(main())
+

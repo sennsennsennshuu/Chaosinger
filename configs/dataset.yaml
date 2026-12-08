@@ -1,19 +1,148 @@
-# 公开的数据来源模板；从项目根目录复制为 configs/datasets.yaml 后编辑。
-# raw_data_dir 直接包含 transcriptions.csv 与 wavs/，不根据目录名猜测语言或身份。
-# 录音、标签及实际歌手配置均由使用者自行准备，不随源码仓库发布。
-datasets:
-  - name: example_zh
-    raw_data_dir: data/raw/YourSinger
-    speaker: YourSinger
-    language: zh
-    # 默认以单份录音为分组，不能把它当作完整歌曲隔离的证明。
-    # 同曲切片、成对唱法请用真实歌曲列或显式规则统一 group 后再划分。
-    group:
-      mode: recording
-      namespace: example_zh
-
-# 日语、英语各自添加 language: ja / en 的显式条目。
-# 多歌手可以使用 speaker: {mode: column, column: speaker}，并填写唯一的 name。
-# 若 CSV 已有真实 song 列，可将 group 改为：
-# group: {mode: column, column: song, namespace: example_zh, verified_song_identity: false}
-# verified_song_identity 只有在实际核对歌曲身份后才能置为 true。
+# Chaosinger v3 公开双轨数据注册模板；请按本机实际语料目录填写 datasets 条目。
+# pretrain 默认 full_label + auto_vocal2midi2；finetune 默认仅 full_label（不再强制 quality_tier=high）。
+# datasets 每条必须显式配置 dataset_name/label_mode/stages/quality_tier/speaker/language。
+# 扫描只发现数据集名称；不根据目录猜语言或个人身份。也不默认回读旧 v2。
+# 可以用 metadata_template 显式选择下方既有规则；模板本身不激活来源。
+# 示例（有真实数据后才注册）：
+# - name: corpus_zh
+#   dataset_name: corpus
+#   label_mode: full_label
+#   stages: [pretrain, finetune]
+#   quality_tier: standard
+#   speaker: explicit_training_identity
+#   language: zh
+#   transcriptions: transcriptions.csv
+#   audio_dir: wavs
+# 所有切片、自动标注和二值化结果写 artifacts，不写原始 data 两根。
+# 预训练：scripts/binarize.py --stage pretrain --output artifacts/v3_features/pretrain
+# 精调：scripts/binarize.py --stage finetune --tables-dir artifacts/v3_features/pretrain --output artifacts/v3_features/finetune
+# 精调保留完整词表/语言/旧歌手行，只按名称追加新歌手；同歌曲继承预训练 split。
+# 首次准备本平台CPU运行库（显式联网bootstrap，与正式预处理分开执行）：
+# ./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir artifacts/vocal2midi_runtime/b9453
+# 正式预处理没有自动下载/模型替代；缺少上述本地资源时明确失败。
+schema_version: 3
+# E节统一词表：读取实际 TSV 第二列；扩展词典以同语种路径列表显式追加。
+# 全局音素不带语种；组内仅共享音素嵌入，句级 language_id 继续区分韵律。
+dictionaries:
+  zh: dictionaries/opencpop-extension.txt
+  ja: dictionaries/dictionary-ja.txt
+  # 原英语词典与真实来源事件分开审计；这三个原code独立保留，不合并为普通音素。
+  en:
+    - dictionaries/dictionary-en.txt
+    - dictionaries/project-aidol-events-en.txt
+  nan: dictionaries/dictionary-zh-nan-tw.txt
+global_phonemes: [AP, SP]
+# 普通话 b/d/g 对应不送气清塞音，闽南语同类是 p/t/k；不能只按字母合并。
+# 英文元音选常用声学近邻；跨语种细微音质与协同发音差异保留在 language_id。
+merged_phoneme_groups:
+  - [zh/a, ja/a, nan/a, en/aa]
+  - [zh/i, ja/i, nan/i, en/iy]
+  - [zh/u, ja/u, nan/u, en/uw]
+  - [zh/E, ja/e, nan/e, en/eh]
+  - [zh/o, ja/o, nan/oo]
+  - [zh/m, ja/m, nan/m, en/m]
+  - [zh/n, ja/n, nan/n, en/n]
+  - [nan/ng, en/ng]
+  - [zh/b, ja/p, nan/p]
+  - [zh/d, ja/t, nan/t]
+  - [zh/g, ja/k, nan/k]
+  - [ja/b, nan/b, en/b]
+  - [ja/d, en/d]
+  - [ja/g, nan/g, en/g]
+  - [zh/f, ja/f, en/f]
+  - [zh/s, ja/s, nan/s, en/s]
+  - [zh/l, nan/l, en/l]
+  - [zh/w, ja/w, en/w]
+  - [zh/y, ja/y, en/y]
+data_roots:
+  full_label: data/full_label
+  auto_vocal2midi2: data/no_label
+# 显式绑定双阶段标签轨道；无标签自动标注仅参与预训练。
+stage_label_modes:
+  pretrain:
+  - full_label
+  - auto_vocal2midi2
+  finetune:
+  - full_label
+quality_tiers:
+  pretrain:
+  - high
+  - standard
+  finetune:
+  - high
+  - standard
+# G：提取阈值参与条目输入绑定；不得因其它数据集参数改变重算整库。
+preprocessing:
+  vr_checkpoint: checkpoints/vr/model.pt
+  vr_device: auto
+  minimum_rms_dbfs: -65.0
+  min_observation_quality: 0.2
+  neighbor_max_gap_seconds: 3.0
+auto_labeling:
+  # G.7：整曲唯一线性增益；K加权/4x真峰值只测量，不进入输出信号。
+  loudness_norm_enabled: true
+  target_lufs: -19.0
+  peak_ceiling_dbfs: -1.0
+  max_gain_db: 18.0
+  checkpoint_root: checkpoints/vocal2midi2
+  asr_engine: qwen3
+  device: cpu
+  max_decode_tokens: 512
+  min_asr_probability: 0.05
+  min_tifa_similarity: 0.0
+  minimum_seconds: 0.25
+  target_min_seconds: 12.0
+  maximum_seconds: 36.0
+  long_silence_seconds: 1.2
+  breath_lead_seconds: 0.12
+  asr_chunk_seconds: 12.0
+  asr_memory_chunks: 2
+  min_silence_hop_ms: 10.0
+  max_sil_kept_ms: 120.0
+  silence_threshold_db: -50.0
+  onset_tolerance: 0.035
+  game_boundary_threshold: 0.5
+  game_boundary_radius: 2
+  game_estimator_threshold: 0.2
+  game_steps:
+  - 0.0
+  - 0.25
+  - 0.5
+  - 0.75
+  resume: true
+  worker_timeout_seconds: 1800
+  llama_runtime_dir: artifacts/vocal2midi_runtime/b9453
+  qwen_model_dir: checkpoints/vocal2midi2/Qwen3-ASR-1.7B-dml
+  tifa_model_dir: checkpoints/vocal2midi2/tifa-1.0-onnx
+  game_model_dir: checkpoints/vocal2midi2/GAME-1.0.3-medium-onnx
+  kashi_model_dir: checkpoints/vocal2midi2/kashi-g2p-onnx
+  pinyin_model_dir: checkpoints/vocal2midi2/pinyinASR
+  romaji_model_dir: checkpoints/vocal2midi2/romajiASR
+  rmvpe_model: checkpoints/rmvpe/model.pt
+datasets: []
+# 示例 1（完整标注 full_label，放于 data/full_label/<dataset_name>）：
+# datasets:
+# - name: example_zh
+#   dataset_name: YourCorpusZh
+#   label_mode: full_label
+#   stages: [pretrain, finetune]
+#   quality_tier: standard
+#   speaker: YourSinger
+#   language: zh
+#   transcriptions: raw/transcriptions.csv
+#   audio_dir: raw/wavs
+#   group:
+#     mode: recording
+#     namespace: YourCorpusZh
+#
+# 示例 2（无标签自动标注 auto_vocal2midi2，放于 data/no_label/<dataset_name>，仅参与 pretrain）：
+# - name: example_unlabeled_zh
+#   dataset_name: YourUnlabeledZh
+#   label_mode: auto_vocal2midi2
+#   stages: [pretrain]
+#   quality_tier: standard
+#   speaker: YourSinger
+#   language: zh
+#   group:
+#     mode: recording
+#     namespace: YourUnlabeledZh

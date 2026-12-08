@@ -1,56 +1,5 @@
-# 与基础二值化数据共用同一音素、歌手和原音高标注；检查点独立保存。
-base_config:
-  - configs/base.yaml
+# VAR 正式主力档；完整观测与音符局部颤音从零联合学习。
+base_config: [configs/base.yaml]
 task: variance
-output_dir: checkpoints/test_v2_variance
-model:
-  # 0%为完整训练歌手表的等权平均身份；100%保持目标原始身份，不新增参数。
-  speaker_base_revision: 2
-  # 按独立开发组校定，适用于训练验证、教师及导出的同一判定路径。
-  voicing_threshold: 0.45
-  # 载波与其它17维状态均从零学习；显式版本3解除旧迁移分支的随机冻结，
-  # 并隔离稀疏颤音辅助回到共享编码器的梯度。旧分支1/2仅供原父迁移。
-  dropout: 0.15
-  variance_vibrato_revision: 1
-  variance_vibrato_condition_revision: 1
-  variance_carrier_branch_revision: 3
-loss:
-  objective_version: 4
-  # 同步纳入已接受冠军使用的精度、比例、防塌缩和相位无关载波目标。
-  # 不照搬失败全网续训的duration=.40、balance2或旧父状态锚。
-  variance_spread_revision: 1
-  variance_pitch_revision: 1
-  variance_pitch_beta: 0.2
-  variance_pitch_delta: 0.02
-  variance_duration_ratio: 0.02
-  variance_vibrato_residual: 0.30
-  variance_vibrato_extent: 0.40
-  variance_vibrato_rate: 0.50
-  variance_vibrato_rate_health: 0.001
-  variance_vibrato_target_revision: 2
-  variance_vibrato_parameter_beta: 0.025
-  variance_vibrato_balance_revision: 1
-  variance_state_anchor: 0.0
-  # 只给明暗与气声两个操作轴同音素内的弱方向，不分配绝对值或声区类别。
-  proxy_direction: 0.01
-  # MRI、舌形与 EMA 的录音预测只在同一稳定元音内提供相对证据，逐步引入。
-  articulation_direction: 0.01
-  articulation_start_step: 200
-  articulation_warmup_steps: 1000
-  # 从少量已观察到的真实批次渐入，始终保持原音高/清浊目标。
-  proxy_start_step: 12
-  proxy_warmup_steps: 28
 training:
-  # 平均身份只用于显式推理混合；训练保持原身份曝光，不采样中立或中间身份。
-  speaker_base_probability: 0.0
-  speaker_interpolation_probability: 0.0
-  # 与同初始化清浊验证的 EMA 时间尺度一致，避免清浊门被初始状态长时间主导。
-  ema_decay: 0.97
-  # 同步使用实际训练GPU验证全947句，避免轻量VAR排长CPU验证队列。
-  # 新训使用正常LR日程；旧冠军的300步warmup/2000步冻结日程不继承。
-  async_validation: false
-  cpu_threads: 2
-  variance_state_anchor_path: null
-# 用户明确要求训练到80k；2k完整验证继续，不再在20k自动交接ACO。
-# 检查点沿用 base.yaml 的共同规则：10k 整数倍永久保留、最近 5 次完整保存。
-max_updates: 80000
+  output_dir: artifacts/checkpoints/variance/pretrain

@@ -1,0 +1,928 @@
+AP	AP
+SP	SP
+a	a
+ah	a -h
+ai	ai
+aih	ai -h
+ainn	ainn
+ak	a -k
+am	a -m
+an	a -n
+ang	a -ng
+ann	ann
+ap	a -p
+at	a -t
+au	au
+auh	au -h
+aunn	aunn
+ba	b a
+bah	b a -h
+bai	b ai
+bak	b a -k
+bam	b a -m
+ban	b a -n
+bang	b a -ng
+bat	b a -t
+bau	b au
+bauh	b au -h
+be	b e
+beh	b e -h
+bi	b i
+bian	b ia -n
+biat	b ia -t
+biau	b iau
+bih	b i -h
+bik	b i -k
+bin	b i -n
+bing	b i -ng
+bio	b io
+bit	b i -t
+biu	b iu
+bo	b o
+boh	b o -h
+bok	b o -k
+bong	b o -ng
+boo	b oo
+bu	b u
+bua	b ua
+buah	b ua -h
+buaih	b uai -h
+buan	b ua -n
+buat	b ua -t
+bue	b ue
+bueh	b ue -h
+buh	b u -h
+bui	b ui
+bun	b u -n
+but	b u -t
+e	e
+eh	e -h
+enn	enn
+ga	g a
+gai	g ai
+gak	g a -k
+gam	g a -m
+gan	g a -n
+gang	g a -ng
+gap	g a -p
+gat	g a -t
+gau	g au
+ge	g e
+geh	g e -h
+gi	g i
+gia	g ia
+giah	g ia -h
+giak	g ia -k
+giam	g ia -m
+gian	g ia -n
+giang	g ia -ng
+giap	g ia -p
+giat	g ia -t
+giau	g iau
+gik	g i -k
+gim	g i -m
+gin	g i -n
+ging	g i -ng
+gio	g io
+gioh	g io -h
+giok	g io -k
+giong	g io -ng
+gioo	g ioo
+gip	g i -p
+git	g i -t
+giu	g iu
+go	g o
+gok	g o -k
+gong	g o -ng
+goo	g oo
+gu	g u
+gua	g ua
+guan	g ua -n
+guat	g ua -t
+gue	g ue
+gueh	g ue -h
+guh	g u -h
+gui	g ui
+gun	g u -n
+gut	g u -t
+ha	h a
+hah	h a -h
+hai	h ai
+haih	h ai -h
+hainn	h ainn
+hainnh	h ainn -h
+hak	h a -k
+ham	h a -m
+han	h a -n
+hang	h a -ng
+hann	h ann
+hannh	h ann -h
+hap	h a -p
+hat	h a -t
+hau	h au
+haunnh	h aunn -h
+he	h e
+heh	h e -h
+henn	h enn
+hennh	h enn -h
+hi	h i
+hia	h ia
+hiah	h ia -h
+hiam	h ia -m
+hian	h ia -n
+hiang	h ia -ng
+hiann	h iann
+hiannh	h iann -h
+hiap	h ia -p
+hiat	h ia -t
+hiau	h iau
+hiauh	h iau -h
+hik	h i -k
+him	h i -m
+hin	h i -n
+hing	h i -ng
+hinn	h inn
+hinnh	h inn -h
+hio	h io
+hioh	h io -h
+hiok	h io -k
+hiong	h io -ng
+hip	h i -p
+hit	h i -t
+hiu	h iu
+hiunn	h iunn
+hm	h m_v
+hmh	h m_v -h
+hng	h ng_v
+hngh	h ng_v -h
+ho	h o
+hoh	h o -h
+hok	h o -k
+hom	h o -m
+hong	h o -ng
+honn	h onn
+honnh	h onn -h
+hoo	h oo
+hooh	h oo -h
+hop	h o -p
+hu	h u
+hua	h ua
+huah	h ua -h
+huai	h uai
+huainn	h uainn
+huainnh	h uainn -h
+huan	h ua -n
+huang	h ua -ng
+huann	h uann
+huat	h ua -t
+hue	h ue
+hueh	h ue -h
+huh	h u -h
+hui	h ui
+huih	h ui -h
+huinn	h uinn
+hun	h u -n
+hut	h u -t
+i	i
+ia	ia
+iah	ia -h
+iak	ia -k
+iam	ia -m
+ian	ia -n
+iang	ia -ng
+iann	iann
+iap	ia -p
+iat	ia -t
+iau	iau
+iaunn	iaunn
+ik	i -k
+im	i -m
+in	i -n
+ing	i -ng
+inn	inn
+innh	inn -h
+io	io
+ioh	io -h
+iok	io -k
+iong	io -ng
+ip	i -p
+it	i -t
+iu	iu
+iunn	iunn
+je	j e
+ji	j i
+jia	j ia
+jiah	j ia -h
+jiak	j ia -k
+jiam	j ia -m
+jian	j ia -n
+jiang	j ia -ng
+jiap	j ia -p
+jiat	j ia -t
+jiau	j iau
+jih	j i -h
+jik	j i -k
+jim	j i -m
+jin	j i -n
+jing	j i -ng
+jinn	j inn
+jio	j io
+jiok	j io -k
+jiong	j io -ng
+jioo	j ioo
+jip	j i -p
+jit	j i -t
+jiu	j iu
+ju	j u
+jua	j ua
+juah	j ua -h
+juan	j ua -n
+juat	j ua -t
+jue	j ue
+jui	j ui
+jun	j u -n
+ka	k a
+kah	k a -h
+kai	k ai
+kainn	k ainn
+kak	k a -k
+kam	k a -m
+kan	k a -n
+kang	k a -ng
+kann	k ann
+kap	k a -p
+kat	k a -t
+kau	k au
+kauh	k au -h
+ke	k e
+keh	k e -h
+kenn	k enn
+kha	kh a
+khah	kh a -h
+khai	kh ai
+khainn	kh ainn
+khak	kh a -k
+kham	kh a -m
+khan	kh a -n
+khang	kh a -ng
+khann	kh ann
+khap	kh a -p
+khat	kh a -t
+khau	kh au
+khaunnh	kh aunn -h
+khe	kh e
+kheh	kh e -h
+khenn	kh enn
+khennh	kh enn -h
+khi	kh i
+khia	kh ia
+khiah	kh ia -h
+khiak	kh ia -k
+khiam	kh ia -m
+khian	kh ia -n
+khiang	kh ia -ng
+khiann	kh iann
+khiap	kh ia -p
+khiat	kh ia -t
+khiau	kh iau
+khih	kh i -h
+khik	kh i -k
+khim	kh i -m
+khin	kh i -n
+khing	kh i -ng
+khinn	kh inn
+khio	kh io
+khioh	kh io -h
+khiok	kh io -k
+khiong	kh io -ng
+khip	kh i -p
+khit	kh i -t
+khiu	kh iu
+khiunn	kh iunn
+khng	kh ng_v
+khngh	kh ng_v -h
+kho	kh o
+khok	kh o -k
+khong	kh o -ng
+khonn	kh onn
+khoo	kh oo
+khooh	kh oo -h
+khu	kh u
+khua	kh ua
+khuah	kh ua -h
+khuai	kh uai
+khuainn	kh uainn
+khuan	kh ua -n
+khuann	kh uann
+khuat	kh ua -t
+khue	kh ue
+khueh	kh ue -h
+khuh	kh u -h
+khui	kh ui
+khuinn	kh uinn
+khun	kh u -n
+khut	kh u -t
+ki	k i
+kia	k ia
+kiah	k ia -h
+kiak	k ia -k
+kiam	k ia -m
+kian	k ia -n
+kiang	k ia -ng
+kiann	k iann
+kiap	k ia -p
+kiat	k ia -t
+kiau	k iau
+kih	k i -h
+kik	k i -k
+kim	k i -m
+kin	k i -n
+king	k i -ng
+kinn	k inn
+kio	k io
+kioh	k io -h
+kiok	k io -k
+kiong	k io -ng
+kip	k i -p
+kit	k i -t
+kiu	k iu
+kiunn	k iunn
+kng	k ng_v
+ko	k o
+koh	k o -h
+kok	k o -k
+kong	k o -ng
+konn	k onn
+koo	k oo
+kooh	k oo -h
+kop	k o -p
+ku	k u
+kua	k ua
+kuah	k ua -h
+kuai	k uai
+kuaih	k uai -h
+kuainn	k uainn
+kuainnh	k uainn -h
+kuak	k ua -k
+kuan	k ua -n
+kuann	k uann
+kuat	k ua -t
+kue	k ue
+kueh	k ue -h
+kuh	k u -h
+kui	k ui
+kuih	k ui -h
+kuinn	k uinn
+kun	k u -n
+kut	k u -t
+la	l a
+lah	l a -h
+lai	l ai
+laih	l ai -h
+lak	l a -k
+lam	l a -m
+lan	l a -n
+lang	l a -ng
+lap	l a -p
+lat	l a -t
+lau	l au
+lauh	l au -h
+le	l e
+leh	l e -h
+li	l i
+lia	l ia
+liah	l ia -h
+liam	l ia -m
+lian	l ia -n
+liang	l ia -ng
+liap	l ia -p
+liat	l ia -t
+liau	l iau
+lih	l i -h
+lik	l i -k
+lim	l i -m
+lin	l i -n
+ling	l i -ng
+lio	l io
+lioh	l io -h
+liok	l io -k
+liong	l io -ng
+lip	l i -p
+lit	l i -t
+liu	l iu
+lo	l o
+loh	l o -h
+lok	l o -k
+lom	l o -m
+long	l o -ng
+loo	l oo
+looh	l oo -h
+lop	l o -p
+lu	l u
+lua	l ua
+luah	l ua -h
+luai	l uai
+luaih	l uai -h
+luan	l ua -n
+luat	l ua -t
+lue	l ue
+lueh	l ue -h
+luh	l u -h
+lui	l ui
+lun	l u -n
+lut	l u -t
+m	m_v
+ma	m a
+mah	m a -h
+mai	m ai
+mau	m au
+mauh	m au -h
+me	m e
+meh	m e -h
+mi	m i
+mia	m ia
+miat	m ia -t
+miau	m iau
+mih	m i -h
+mng	m ng_v
+mngh	m ng_v -h
+mo	m o
+moo	m oo
+mooh	m oo -h
+mu	m u
+mua	m ua
+muai	m uai
+mue	m ue
+muh	m u -h
+mui	m ui
+na	n a
+nah	n a -h
+nai	n ai
+nau	n au
+nauh	n au -h
+ne	n e
+neh	n e -h
+ng	ng_v
+nga	ng a
+ngai	ng ai
+ngau	ng au
+ngauh	ng au -h
+nge	ng e
+ngeh	ng e -h
+ngi	ng i
+ngia	ng ia
+ngiau	ng iau
+ngiauh	ng iau -h
+ngiu	ng iu
+ngoo	ng oo
+ngueh	ng ue -h
+ngui	ng ui
+ni	n i
+nia	n ia
+niau	n iau
+nih	n i -h
+nio	n io
+nioo	n ioo
+niu	n iu
+niuh	n iu -h
+nng	n ng_v
+noo	n oo
+nooh	n oo -h
+nu	n u
+nua	n ua
+nui	n ui
+o	o
+oh	o -h
+ok	o -k
+om	o -m
+ong	o -ng
+onn	onn
+oo	oo
+ooh	oo -h
+op	o -p
+pa	p a
+pah	p a -h
+pai	p ai
+painn	p ainn
+pak	p a -k
+pan	p a -n
+pang	p a -ng
+pat	p a -t
+pau	p au
+pe	p e
+peh	p e -h
+penn	p enn
+pha	ph a
+phah	ph a -h
+phai	ph ai
+phainn	ph ainn
+phak	ph a -k
+phan	ph a -n
+phang	ph a -ng
+phann	ph ann
+phat	ph a -t
+phau	ph au
+phauh	ph au -h
+phe	ph e
+pheh	ph e -h
+phenn	ph enn
+phi	ph i
+phia	ph ia
+phiah	ph ia -h
+phiak	ph ia -k
+phian	ph ia -n
+phiang	ph ia -ng
+phiann	ph iann
+phiat	ph ia -t
+phiau	ph iau
+phih	ph i -h
+phik	ph i -k
+phin	ph i -n
+phing	ph i -ng
+phinn	ph inn
+phio	ph io
+phit	ph i -t
+phngh	ph ng_v -h
+pho	ph o
+phoh	ph o -h
+phok	ph o -k
+phong	ph o -ng
+phoo	ph oo
+phu	ph u
+phua	ph ua
+phuah	ph ua -h
+phuan	ph ua -n
+phuann	ph uann
+phuat	ph ua -t
+phue	ph ue
+phueh	ph ue -h
+phuh	ph u -h
+phui	ph ui
+phun	ph u -n
+phut	ph u -t
+pi	p i
+piah	p ia -h
+piak	p ia -k
+pian	p ia -n
+piang	p ia -ng
+piann	p iann
+piat	p ia -t
+piau	p iau
+pih	p i -h
+pik	p i -k
+pin	p i -n
+ping	p i -ng
+pinn	p inn
+pio	p io
+pit	p i -t
+piu	p iu
+png	p ng_v
+po	p o
+poh	p o -h
+pok	p o -k
+pong	p o -ng
+poo	p oo
+pu	p u
+pua	p ua
+puah	p ua -h
+puan	p ua -n
+puann	p uann
+puannh	p uann -h
+puat	p ua -t
+pue	p ue
+pueh	p ue -h
+puh	p u -h
+pui	p ui
+puih	p ui -h
+puinn	p uinn
+pun	p u -n
+put	p u -t
+sa	s a
+sah	s a -h
+sai	s ai
+saih	s ai -h
+sak	s a -k
+sam	s a -m
+san	s a -n
+sang	s a -ng
+sann	s ann
+sannh	s ann -h
+sap	s a -p
+sat	s a -t
+sau	s au
+se	s e
+seh	s e -h
+senn	s enn
+si	s i
+sia	s ia
+siah	s ia -h
+siak	s ia -k
+siam	s ia -m
+sian	s ia -n
+siang	s ia -ng
+siann	s iann
+siannh	s iann -h
+siap	s ia -p
+siat	s ia -t
+siau	s iau
+sih	s i -h
+sik	s i -k
+sim	s i -m
+sin	s i -n
+sing	s i -ng
+sinn	s inn
+sinnh	s inn -h
+sio	s io
+sioh	s io -h
+siok	s io -k
+siong	s io -ng
+sip	s i -p
+sit	s i -t
+siu	s iu
+siunn	s iunn
+sng	s ng_v
+so	s o
+soh	s o -h
+sok	s o -k
+som	s o -m
+song	s o -ng
+soo	s oo
+sooh	s oo -h
+su	s u
+sua	s ua
+suah	s ua -h
+suainn	s uainn
+suan	s ua -n
+suann	s uann
+suat	s ua -t
+sue	s ue
+sueh	s ue -h
+suh	s u -h
+sui	s ui
+suinn	s uinn
+sun	s u -n
+sut	s u -t
+ta	t a
+tah	t a -h
+tai	t ai
+tainn	t ainn
+tak	t a -k
+tam	t a -m
+tan	t a -n
+tang	t a -ng
+tann	t ann
+tap	t a -p
+tat	t a -t
+tau	t au
+tauh	t au -h
+te	t e
+teh	t e -h
+tenn	t enn
+tha	th a
+thah	th a -h
+thai	th ai
+thak	th a -k
+tham	th a -m
+than	th a -n
+thang	th a -ng
+thann	th ann
+thap	th a -p
+that	th a -t
+thau	th au
+the	th e
+theh	th e -h
+thenn	th enn
+thi	th i
+thiah	th ia -h
+thiam	th ia -m
+thian	th ia -n
+thiang	th ia -ng
+thiann	th iann
+thiap	th ia -p
+thiat	th ia -t
+thiau	th iau
+thih	th i -h
+thik	th i -k
+thim	th i -m
+thin	th i -n
+thing	th i -ng
+thinn	th inn
+thio	th io
+thiok	th io -k
+thiong	th io -ng
+thit	th i -t
+thiu	th iu
+thiunn	th iunn
+thng	th ng_v
+tho	th o
+thoh	th o -h
+thok	th o -k
+thong	th o -ng
+thoo	th oo
+thu	th u
+thua	th ua
+thuah	th ua -h
+thuan	th ua -n
+thuann	th uann
+thuat	th ua -t
+thue	th ue
+thueh	th ue -h
+thuh	th u -h
+thui	th ui
+thuinn	th uinn
+thun	th u -n
+thut	th u -t
+ti	t i
+tia	t ia
+tiah	t ia -h
+tiak	t ia -k
+tiam	t ia -m
+tian	t ia -n
+tiang	t ia -ng
+tiann	t iann
+tiap	t ia -p
+tiat	t ia -t
+tiau	t iau
+tih	t i -h
+tik	t i -k
+tim	t i -m
+tin	t i -n
+ting	t i -ng
+tinn	t inn
+tinnh	t inn -h
+tio	t io
+tioh	t io -h
+tiok	t io -k
+tiong	t io -ng
+tip	t i -p
+tit	t i -t
+tiu	t iu
+tiuh	t iu -h
+tiunn	t iunn
+tng	t ng_v
+to	t o
+toh	t o -h
+tok	t o -k
+tom	t o -m
+tong	t o -ng
+too	t oo
+tooh	t oo -h
+tsa	ts a
+tsah	ts a -h
+tsai	ts ai
+tsainn	ts ainn
+tsak	ts a -k
+tsam	ts a -m
+tsan	ts a -n
+tsang	ts a -ng
+tsann	ts ann
+tsap	ts a -p
+tsat	ts a -t
+tsau	ts au
+tse	ts e
+tseh	ts e -h
+tsenn	ts enn
+tsha	tsh a
+tshah	tsh a -h
+tshai	tsh ai
+tshainn	tsh ainn
+tshak	tsh a -k
+tsham	tsh a -m
+tshan	tsh a -n
+tshang	tsh a -ng
+tshann	tsh ann
+tshap	tsh a -p
+tshat	tsh a -t
+tshau	tsh au
+tshauh	tsh au -h
+tshe	tsh e
+tsheh	tsh e -h
+tshenn	tsh enn
+tshi	tsh i
+tshia	tsh ia
+tshiah	tsh ia -h
+tshiak	tsh ia -k
+tshiam	tsh ia -m
+tshian	tsh ia -n
+tshiang	tsh ia -ng
+tshiann	tsh iann
+tshiap	tsh ia -p
+tshiat	tsh ia -t
+tshiau	tsh iau
+tshih	tsh i -h
+tshik	tsh i -k
+tshim	tsh i -m
+tshin	tsh i -n
+tshing	tsh i -ng
+tshinn	tsh inn
+tshio	tsh io
+tshioh	tsh io -h
+tshiok	tsh io -k
+tshiong	tsh io -ng
+tship	tsh i -p
+tshit	tsh i -t
+tshiu	tsh iu
+tshiunn	tsh iunn
+tshng	tsh ng_v
+tshngh	tsh ng_v -h
+tsho	tsh o
+tshoh	tsh o -h
+tshok	tsh o -k
+tshong	tsh o -ng
+tshoo	tsh oo
+tshu	tsh u
+tshua	tsh ua
+tshuah	tsh ua -h
+tshuan	tsh ua -n
+tshuang	tsh ua -ng
+tshuann	tsh uann
+tshuat	tsh ua -t
+tshue	tsh ue
+tshueh	tsh ue -h
+tshuh	tsh u -h
+tshui	tsh ui
+tshuinn	tsh uinn
+tshun	tsh u -n
+tshut	tsh u -t
+tsi	ts i
+tsia	ts ia
+tsiah	ts ia -h
+tsiak	ts ia -k
+tsiam	ts ia -m
+tsian	ts ia -n
+tsiang	ts ia -ng
+tsiann	ts iann
+tsiap	ts ia -p
+tsiat	ts ia -t
+tsiau	ts iau
+tsih	ts i -h
+tsik	ts i -k
+tsim	ts i -m
+tsin	ts i -n
+tsing	ts i -ng
+tsinn	ts inn
+tsio	ts io
+tsioh	ts io -h
+tsiok	ts io -k
+tsiong	ts io -ng
+tsioo	ts ioo
+tsip	ts i -p
+tsit	ts i -t
+tsiu	ts iu
+tsiuh	ts iu -h
+tsiunn	ts iunn
+tsng	ts ng_v
+tso	ts o
+tsoh	ts o -h
+tsok	ts o -k
+tsom	ts o -m
+tsong	ts o -ng
+tsoo	ts oo
+tsu	ts u
+tsua	ts ua
+tsuah	ts ua -h
+tsuai	ts uai
+tsuainn	ts uainn
+tsuan	ts ua -n
+tsuann	ts uann
+tsuat	ts ua -t
+tsue	ts ue
+tsueh	ts ue -h
+tsuh	ts u -h
+tsui	ts ui
+tsuinn	ts uinn
+tsun	ts u -n
+tsut	ts u -t
+tu	t u
+tua	t ua
+tuah	t ua -h
+tuan	t ua -n
+tuann	t uann
+tuat	t ua -t
+tue	t ue
+tueh	t ue -h
+tuh	t u -h
+tui	t ui
+tuinn	t uinn
+tun	t u -n
+tut	t u -t
+u	u
+ua	ua
+uah	ua -h
+uai	uai
+uaih	uai -h
+uainn	uainn
+uainnh	uainn -h
+uak	ua -k
+uan	ua -n
+uang	ua -ng
+uann	uann
+uat	ua -t
+ue	ue
+ueh	ue -h
+uh	u -h
+ui	ui
+uih	ui -h
+uinn	uinn
+un	u -n
+ut	u -t

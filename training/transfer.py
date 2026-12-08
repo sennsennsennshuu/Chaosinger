@@ -1,230 +1,220 @@
-"""v2 微调初始化：按符号迁移 embedding，按 DS 风格前缀忽略/冻结。
+"""原生 v3 两阶段初始化；与完整同阶段断点恢复严格分离。
 
-微调不是断点恢复：只复制显式选择的 model 或 EMA 权重，不读取旧
-optimizer/scheduler/RNG/采样位置。新语料的语义校准证据仍从零开始。
-本模块不创建优化器；必须在建优化器及 EMA 之前调用。
+预训练到精调仅复制选定 raw/EMA 网络张量。完整词表、共享策略、词典内容身份
+和语言表严格一致；仅歌手可按名称扩展。优化器、调度、RNG、采样器不继承。
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from fnmatch import fnmatchcase
+from copy import deepcopy
+import hashlib
+import json
 from pathlib import Path
-from typing import Any
 
 import torch
-from torch import nn
 
-from basics.config import config_from_dict
-from basics.controls import registry_hash
-from utils.checkpoint import CheckpointError, read_checkpoint, stable_hash
-
-
-_EMBEDDINGS = {'phone.weight': 'vocabulary', 'speaker.weight': 'speakers',
-               'language.weight': 'languages'}
+from basics.config import artifact_path, config_from_dict, TrainingConfig, PROJECT_ROOT
+from basics.contract import require_contract
+from basics.phonemes import vocabulary_size, PHONEME_METADATA_FIELDS
+from preprocessing.v3_cache import validate_tables
+from utils.checkpoint import CheckpointError, read_checkpoint, resolve_checkpoint_reference, stable_hash
 
 
-def _patterns(value: Sequence[str], field: str) -> tuple[str, ...]:
-    """列表不可被字符串逐字符代替；错写一项应中止而非悄悄忽略。"""
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise ValueError(f'{field} 必须为参数前缀/通配符字符串列表')
-    result = tuple(value)
-    if (any(not isinstance(item, str) or not item.strip() or item != item.strip() for item in result)
-            or len(set(result)) != len(result)):
-        raise ValueError(f'{field} 含空白、非字符串或重复规则')
-    return result
+def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target_speakers=None):
+    """就地设置阶段并返回同一 Config；CLI 在 run_training 前调用此明确入口。
 
-
-def _matches(name: str, pattern: str) -> bool:
-    # 普通规则沿用 DS startswith；含通配符时采用大小写敏感 glob。
-    return fnmatchcase(name, pattern) if any(char in pattern for char in '*?[') else name.startswith(pattern)
-
-
-def _freeze_plan(model: nn.Module, patterns: Sequence[str], enabled: bool) -> dict[str, Any]:
-    if type(enabled) is not bool:
-        raise ValueError('freezing_enabled 必须为布尔值')
-    rules = _patterns(patterns, 'frozen_params')
-    parameters = dict(model.named_parameters())
-    available = {name for name, parameter in parameters.items() if parameter.requires_grad}
-    frozen: set[str] = set()
-    if enabled:
-        if not rules:
-            raise ValueError('freezing_enabled=true 时 frozen_params 不能为空')
-        for rule in rules:
-            selected = {name for name in parameters if _matches(name, rule)}
-            if not selected:
-                raise ValueError(f'冻结规则未命中参数：{rule}')
-            frozen.update(selected)
-    trainable = sorted(available - frozen)
-    if not trainable:
-        raise ValueError('冻结后没有可训练参数；拒绝冻结全部模型')
-    return {'enabled': enabled, 'frozen_parameters': sorted(frozen),
-            'intrinsically_frozen_parameters': sorted(set(parameters) - available),
-            'trainable_parameters': trainable,
-            'trainable_numel': sum(parameters[name].numel() for name in trainable),
-            'frozen_numel': sum(parameters[name].numel() for name in frozen)}
-
-
-def apply_freezing(model: nn.Module, frozen_params: Sequence[str] = (), *,
-                   enabled: bool = True, dry_run: bool = False) -> dict[str, Any]:
-    """独立冻结 API，供真实模型和恢复预检 probe 在造优化器前同样调用。
-
-    不解冻模型本来被冻结的教师，不重新载入微调父权重。规则未命中或
-    将全部冻结时先失败，保证 requires_grad 不发生半次变更。
+    自定义 output_dir 保持不变，正式默认目录的阶段末级自动切换。此函数不加载
+    模型、不写文件；是否首次初始化由 runner 根据 latest.json 严格决定。
     """
-    if type(dry_run) is not bool:
-        raise ValueError('dry_run 必须为布尔值')
-    plan = _freeze_plan(model, frozen_params, enabled)
-    if not dry_run:
-        parameters = dict(model.named_parameters())
-        for name in plan['frozen_parameters']:
-            parameters[name].requires_grad_(False)
-            parameters[name].grad = None
-    return {**plan, 'dry_run': dry_run}
+    if stage not in ('pretrain', 'finetune') or type(use_ema) is not bool:
+        raise ValueError('阶段仅允许 pretrain/finetune，use_ema 必须为 bool')
+    t = config.training
+    old_stage = t.dataset_stage
+    if init_checkpoint is not None:
+        artifact_path(init_checkpoint)
+    if isinstance(target_speakers, (str, bytes)):
+        raise ValueError('target_speakers 必须为歌手列表，不能传单个字符串')
+    speakers = list(t.target_speakers if target_speakers is None else target_speakers)
+    if (any(not isinstance(name, str) or not name.strip() or name != name.strip() for name in speakers)
+            or len(set(speakers)) != len(speakers)):
+        raise ValueError('target_speakers 必须为无重复的完整歌手名列表')
+    if stage == 'pretrain' and (init_checkpoint is not None or speakers):
+        raise ValueError('预训练不接受跨阶段初始化或精调歌手筛选')
+    t.dataset_stage = stage
+    t.learning_rate = t.pretrain_learning_rate if stage == 'pretrain' else t.finetune_learning_rate
+    t.warmup_steps = t.pretrain_warmup_steps if stage == 'pretrain' else t.finetune_warmup_steps
+    t.init_checkpoint = init_checkpoint if init_checkpoint is not None else (t.init_checkpoint if stage == old_stage else None)
+    t.init_use_ema = use_ema
+    t.target_speakers = sorted(speakers)
+    official = f'artifacts/checkpoints/{config.task}'
+    if t.output_dir in (official, official + '/pretrain', official + '/finetune'):
+        t.output_dir = official + '/' + stage
+    return config
 
 
-def _tables(value: Mapping[str, Mapping[str, int]], name: str) -> dict[str, dict[str, int]]:
-    """身份按完整字符串精确匹配；永不按行号或数据集名猜测别名。"""
-    if not isinstance(value, Mapping) or set(value) != {'vocabulary', 'speakers', 'languages'}:
-        raise ValueError(f'{name} 必须包含 vocabulary/speakers/languages 三张表')
-    result = {}
-    for key, table in value.items():
-        if (not isinstance(table, Mapping) or len(table) < (2 if key == 'vocabulary' else 1)
-                or any(not isinstance(symbol, str) or not symbol or type(index) is not int
-                       for symbol, index in table.items())
-                or sorted(table.values()) != list(range(len(table)))):
-            raise ValueError(f'{name}.{key} 必须为非空、连续、无重号的符号→整数表')
-        result[key] = dict(table)
-    if result['vocabulary'].get('<pad>') != 0:
-        raise ValueError(f'{name}.vocabulary 必须保留 <pad>=0')
-    return result
+def _config_hash(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False,
+                                    allow_nan=False).encode('utf-8')).hexdigest()
 
 
-def _check_target(model: nn.Module, tables: dict[str, dict[str, int]]) -> None:
-    parameters = dict(model.named_parameters())
-    for key, table in _EMBEDDINGS.items():
-        parameter = parameters.get(key)
-        if parameter is None or parameter.ndim != 2 or parameter.shape[0] != len(tables[table]):
-            raise ValueError(f'目标模型 {key} 与当前 {table} 大小不一致')
+def resolve_resume_provenance(config, resume=None, *, explicit_fields=()):
+    """Dataset 构造前补齐省略的恢复来源，返回 (resume路径, 已验签payload)。
 
-
-def initialize_transfer(model: nn.Module, checkpoint: str | Path | None = None, *,
-                        tables: Mapping[str, Mapping[str, int]] | None = None,
-                        ignored_params: Sequence[str] = (), strict_shapes: bool = True,
-                        frozen_params: Sequence[str] = (), freezing_enabled: bool = False,
-                        use_ema: bool = False, dry_run: bool = False) -> dict[str, Any]:
-    """从项目内 v2 .pt/latest.json 迁移权重，预检完整成功之后才修改目标。
-
-    tables 是本次 prepared 的真实三张表；仅 checkpoint 非空时必需。
-    strict_shapes=false 与 DS 一样跳过尺寸不符的层，但 embedding 在
-    特征维度相同的前提下始终按符号迁移，新增行保留新模型初始化。
-    checkpoint=None 时只应用冻结，可直接用于关闭微调的首次训练。
-    返回普通 JSON 可序列化审计字典；dry_run 不改权重/梯度/RNG/文件。
+    只有四个来源字段允许从 checkpoint 补默认。用户显式指定的字段、非默认
+    配置值及其它任何配置均不能被覆盖；最后 runner 仍比对完整 to_dict/hash。
+    payload 直接交给 runner.restore，避免大模型重复反序列化。
     """
-    if any(type(value) is not bool for value in (strict_shapes, use_ema, dry_run)):
-        raise ValueError('strict_shapes/use_ema/dry_run 必须为布尔值')
-    rules = _patterns(ignored_params, 'finetune_ignored_params')
-    freeze = _freeze_plan(model, frozen_params, freezing_enabled)
-    if checkpoint is None:
-        if rules or use_ema:
-            raise ValueError('忽略参数或选择 EMA 需要提供微调 checkpoint')
-        return {'initialized': False, 'source': None, 'dry_run': dry_run,
-                'freezing': apply_freezing(model, frozen_params, enabled=freezing_enabled, dry_run=dry_run)}
+    allowed = {'dataset_stage', 'init_checkpoint', 'init_use_ema', 'target_speakers'}
+    if isinstance(explicit_fields, (str, bytes)):
+        raise ValueError('resume_explicit_fields 必须为字段名集合')
+    explicit = set(explicit_fields)
+    if not explicit <= allowed:
+        raise ValueError('未知恢复显式字段：' + ','.join(sorted(explicit - allowed)))
+    if resume is None:
+        latest = artifact_path(config.training.output_dir) / 'latest.json'
+        if not latest.is_file():
+            return None, None
+        resume = latest.relative_to(PROJECT_ROOT).as_posix()
+    payload = read_checkpoint(resume)
+    values = payload.get('config')
+    if (payload.get('training_state_version') != 3 or not isinstance(values, dict)
+            or values.get('schema_version') != 3 or payload.get('config_hash') != _config_hash(values)):
+        raise CheckpointError('恢复来源缺少完整 schema3 config/hash/训练状态')
+    require_contract(payload.get('state_contract'))
+    if payload.get('task') != config.task or values.get('task') != config.task:
+        raise CheckpointError('恢复来源的 VAR/ACO 任务不符')
+    saved = values.get('training')
+    if not isinstance(saved, dict) or not allowed <= saved.keys():
+        raise CheckpointError('恢复来源缺少阶段/初始化/曝光信息')
+    if (saved['dataset_stage'] not in ('pretrain', 'finetune') or type(saved['init_use_ema']) is not bool
+            or not isinstance(saved['target_speakers'], list)
+            or any(not isinstance(name, str) or not name.strip() for name in saved['target_speakers'])
+            or len(set(saved['target_speakers'])) != len(saved['target_speakers'])):
+        raise CheckpointError('恢复来源的阶段/EMA/歌手字段类型非法')
+    if saved['init_checkpoint'] is not None:
+        artifact_path(saved['init_checkpoint'])
+    defaults, current = TrainingConfig(), config.training
+    decisions = {}
+    for name in sorted(allowed):
+        value, wanted = getattr(current, name), saved[name]
+        if value != wanted:
+            if name in explicit or value != getattr(defaults, name):
+                raise CheckpointError('用户显式或非默认恢复参数不同：' + name)
+        decisions[name] = deepcopy(wanted if name not in explicit else value)
+    if decisions['dataset_stage'] not in ('pretrain', 'finetune'):
+        raise CheckpointError('恢复阶段非法')
+    if current.dataset_stage != decisions['dataset_stage']:
+        previous_lr, previous_warmup = current.learning_rate, current.warmup_steps
+        stage_lr = current.pretrain_learning_rate if current.dataset_stage == 'pretrain' else current.finetune_learning_rate
+        stage_warmup = current.pretrain_warmup_steps if current.dataset_stage == 'pretrain' else current.finetune_warmup_steps
+        configure_stage(config, decisions['dataset_stage'], init_checkpoint=decisions['init_checkpoint'],
+            use_ema=decisions['init_use_ema'], target_speakers=decisions['target_speakers'])
+        # 用户自定义的有效 LR/warmup 不因自动推断阶段而被悄悄改回默认。
+        if previous_lr != stage_lr:current.learning_rate = previous_lr
+        if previous_warmup != stage_warmup:current.warmup_steps = previous_warmup
+    for name, value in decisions.items():
+        setattr(current, name, value)
+    return str(resume), payload
+
+
+def initialize_transfer(model, checkpoint, *, tables, use_ema=True, dry_run=False, engineering=False):
+    """严格 pretrain→finetune；先完整预检再写入，不支持旧忽略规则或尺寸跳过。"""
+    if type(use_ema) is not bool or type(dry_run) is not bool:
+        raise ValueError('use_ema/dry_run 必须为 bool')
     if any(parameter.grad is not None for parameter in model.parameters()):
-        raise ValueError('微调必须在首个反向传播/优化器更新之前初始化')
-    target_tables = _tables(tables, 'target_tables')
-    _check_target(model, target_tables)
-    # 复用正式安全读取器：weights_only=True、CPU 映射、SHA/registry/表摘要。
-    payload = read_checkpoint(checkpoint)
-    source_config = config_from_dict(payload['config'])
-    target_config = getattr(model, 'config', None)
-    if target_config is None or not hasattr(target_config, 'to_dict'):
-        raise ValueError('微调模型必须携带当前 v2 Config')
-    if (source_config.model.registration_control_revision != target_config.model.registration_control_revision
-            or payload['registry_hash'] != registry_hash(target_config.model.registration_control_revision)):
-        raise CheckpointError('微调源声乐控制 registry 不兼容，不能只按维度载入')
-    if (source_config.audio != target_config.audio or
-            source_config.model.mel_mean != target_config.model.mel_mean or
-            source_config.model.mel_std != target_config.model.mel_std):
-        raise CheckpointError('微调源的采样率/Mel 时基/归一化与当前模型不一致')
-    source_tables = _tables({name: payload[name] for name in target_tables}, 'source_tables')
-    source = payload['ema'] if use_ema else payload['model']
-    if source is None:
-        raise CheckpointError('微调明确请求 EMA，但 checkpoint 没有 EMA 权重')
+        raise ValueError('跨阶段初始化必须发生在任何反向之前')
+    target_config = model.config
+    if target_config.training.dataset_stage != 'finetune':
+        raise CheckpointError('权重热启动只用于 finetune 阶段')
+    artifact_path(checkpoint)
+    source_path, source_sha = resolve_checkpoint_reference(checkpoint)
+    payload = read_checkpoint(source_path.relative_to(PROJECT_ROOT))
+    require_contract(payload.get('state_contract'))
+    values = payload.get('config')
+    if (not isinstance(values, dict) or values.get('schema_version') != 3
+            or payload.get('config_hash') != _config_hash(values)):
+        raise CheckpointError('预训练根配置/hash 缺失或被修改')
+    if not engineering:
+        config_from_dict(values)
+    if (values.get('task') != target_config.task or payload.get('task') != target_config.task
+            or values.get('training', {}).get('dataset_stage') != 'pretrain'):
+        raise CheckpointError('必须从同任务的 pretrain 初始化 finetune，阶段不能混用 VAR/ACO')
+    if values.get('model') != target_config.to_dict()['model'] or values.get('audio') != target_config.audio:
+        raise CheckpointError('跨阶段必须保持相同完整模型结构及音频归一化合同')
+    # 磁盘检查点和调用方完整表都必须显式保存策略元数据，不能让校验器的默认值
+    # 替代丢失的训练来源声明，否则旧表会被无声解释成另一套全局/合并策略。
+    for description, raw_tables in (('源检查点', payload.get('tables')), ('目标', tables)):
+        if not isinstance(raw_tables, dict) or not set(PHONEME_METADATA_FIELDS) <= raw_tables.keys():
+            raise CheckpointError(description + '缺少完整词表元数据')
+    source_tables = validate_tables(payload.get('tables'))
+    target_tables = validate_tables(tables)
+    # SPEC C 冻结合同：合并词表允许多键共享ID，但跨阶段不得改键、扩词、
+    # 重排行号或重解释共享策略。只有歌手表可按名字扩展；OOV必须先明确拒绝。
+    for name in ('vocabulary', 'languages', 'global_phonemes', 'merged_phoneme_groups', 'dictionary_sha256'):
+        if source_tables[name] != target_tables[name]:
+            raise CheckpointError('跨阶段不允许更换/扩展/重排 ' + name)
+    old_speakers, new_speakers = source_tables['speakers'], target_tables['speakers']
+    if not set(old_speakers).issubset(new_speakers):
+        raise CheckpointError('目标歌手表必须保留全部预训练歌手，只允许扩展/按名字重排')
+    source = payload.get('ema') if use_ema else payload['model']
     target = model.state_dict()
-    all_names = set(source) | set(target)
-    ignored: set[str] = set()
-    for rule in rules:
-        selected = {name for name in all_names if _matches(name, rule)}
-        if not selected:
-            raise ValueError(f'忽略规则未命中任何源/目标参数：{rule}')
-        ignored.update(selected)
-    parameters = dict(model.named_parameters())
-    missing = sorted(set(target) - set(source) - ignored)
-    unexpected = sorted(set(source) - set(target) - ignored)
-    if missing or unexpected:
-        raise CheckpointError(f'微调权重键不匹配；缺少={missing}，多余={unexpected}；请显式 ignored_params')
-    prepared: dict[str, torch.Tensor] = {}
-    skipped: dict[str, dict[str, list[int]]] = {}
-    mappings: dict[str, Any] = {}
+    if not isinstance(source, dict) or set(source) != set(target):
+        raise CheckpointError('选择的预训练 model/EMA 参数键不完整')
+    copied = sorted(old_speakers, key=new_speakers.__getitem__)
+    added = sorted(set(new_speakers) - set(old_speakers), key=new_speakers.__getitem__)
+    prepared = {}
+    seed = target_config.training.seed + 131071
     for name, current in target.items():
-        if name in ignored:
-            continue
         original = source[name]
-        if original.dtype != current.dtype or original.layout != current.layout or original.layout != torch.strided:
-            raise CheckpointError(f'微调 {name} 的 dtype/layout 不一致，拒绝静默转换')
-        if name in _EMBEDDINGS:
-            key = _EMBEDDINGS[name]
-            old_table, new_table = source_tables[key], target_tables[key]
-            if original.ndim != 2 or original.shape[0] != len(old_table):
-                raise CheckpointError(f'微调源 {name} 行数与 {key} 身份表不一致')
-            shape_matches = original.shape[1:] == current.shape[1:]
-        else:
-            shape_matches = original.shape == current.shape
-        if not shape_matches:
-            if strict_shapes:
-                raise CheckpointError(f'微调 {name} 尺寸不一致：{tuple(original.shape)} → {tuple(current.shape)}')
-            skipped[name] = {'source': list(original.shape), 'target': list(current.shape)}
-            continue
-        if name in _EMBEDDINGS:
-            # 即使表长完全相同，也不能直接复制整矩阵；两表可能重排了行。
-            shared = sorted(set(old_table) & set(new_table), key=new_table.__getitem__)
-            value = current.detach().clone()
-            if shared:
-                destination = torch.tensor([new_table[symbol] for symbol in shared], device=value.device)
-                selection = torch.tensor([old_table[symbol] for symbol in shared], device=original.device)
-                value.index_copy_(0, destination, original.index_select(0, selection).to(value.device))
+        if (not isinstance(original, torch.Tensor) or original.dtype != current.dtype
+                or original.layout != torch.strided or not torch.isfinite(original).all()):
+            raise CheckpointError('初始化张量类型/数值非法：' + name)
+        if name.endswith('_chaosinger_contract_revision') and original.item() != 3:
+            raise CheckpointError('初始化权重不是 revision3')
+        if name == 'phone.weight':
+            # 唯一ID数量才是embedding行数；完整映射已逐项比对，不做任何音素迁移。
+            if (original.ndim != 2 or current.ndim != 2
+                    or original.shape[0] != vocabulary_size(source_tables['vocabulary'])
+                    or current.shape[0] != vocabulary_size(target_tables['vocabulary'])
+                    or original.shape != current.shape):
+                raise CheckpointError('音素 embedding 行数与冻结共享 vocabulary 不一致')
+            prepared[name] = original
+        elif name == 'speaker.weight':
+            if (original.ndim != 2 or current.ndim != 2 or original.shape[0] != len(old_speakers)
+                    or current.shape[0] != len(new_speakers) or original.shape[1:] != current.shape[1:]):
+                raise CheckpointError('歌手 embedding 大小与完整身份表不一致')
+            value = current.detach().cpu().clone()
+            for symbol in copied:
+                value[new_speakers[symbol]].copy_(original[old_speakers[symbol]])
+            # 新歌手以已学歌手均值加小扰动初始化；局部固定 RNG 不污染训练随机流。
+            generator = torch.Generator().manual_seed(seed)
+            center = original.float().mean(0)
+            scale = original.float().square().mean().sqrt().clamp_min(1e-3) * .01
+            for symbol in added:
+                noise = torch.randn(center.shape, generator=generator)
+                value[new_speakers[symbol]].copy_((center + scale * noise).to(value.dtype))
             prepared[name] = value
-            mappings[key] = {'copied_symbols': shared,
-                             'new_symbols': sorted(set(new_table) - set(old_table)),
-                             'dropped_symbols': sorted(set(old_table) - set(new_table)),
-                             'rows': [[old_table[symbol], new_table[symbol]] for symbol in shared]}
         else:
-            prepared[name] = original.detach().to(current.device).clone()
-    if not any(name in parameters for name in prepared):
-        raise ValueError('忽略/尺寸过滤后没有任何网络权重可迁移')
-    report = {'initialized': not dry_run, 'source': str(checkpoint), 'source_step': payload['step'],
-              'weights': 'ema' if use_ema else 'model', 'dry_run': dry_run,
-              'loaded_parameters': sorted(prepared), 'ignored_parameters': sorted(ignored),
-              'shape_skipped': skipped, 'identity_mapping': mappings,
-              'source_table_hashes': {name: stable_hash(table) for name, table in source_tables.items()},
-              'target_table_hashes': {name: stable_hash(table) for name, table in target_tables.items()},
-              'restored_training_state': False, 'initial_step': 0,
-              'freezing': {**freeze, 'dry_run': dry_run}}
-    if dry_run:
-        return report
-    # 备份只包含实际改写的张量；万一设备复制/自定义加载钩子报错仍能恢复。
-    backup = {name: target[name].detach().clone() for name in prepared}
-    before_flags = {name: parameter.requires_grad for name, parameter in parameters.items()}
-    try:
-        with torch.no_grad():
-            for name, value in prepared.items():
-                target[name].copy_(value)
-        apply_freezing(model, frozen_params, enabled=freezing_enabled)
-    except BaseException:
-        with torch.no_grad():
-            for name, value in backup.items():
-                target[name].copy_(value)
-        for name, parameter in parameters.items():
-            parameter.requires_grad_(before_flags[name])
-        raise
+            if original.shape != current.shape:
+                raise CheckpointError('跨阶段参数尺寸不同，禁止缩小/低秩/跳过：' + name)
+            prepared[name] = original
+    if not {'speaker.weight', 'phone.weight'} <= prepared.keys():
+        raise CheckpointError('目标模型缺少明确的 speaker.weight/phone.weight')
+    report = {'schema_version': 3, 'kind': 'pretrain_to_finetune', 'source': str(checkpoint),
+        'source_sha256': source_sha, 'resolved_source': source_path.relative_to(PROJECT_ROOT).as_posix(), 'source_step': payload['step'], 'weights': 'ema' if use_ema else 'model',
+        'source_config_hash': payload['config_hash'], 'target_stage': 'finetune',
+        'copied_speakers': copied, 'added_speakers': added,
+        'vocabulary_unchanged': True, 'phoneme_metadata_unchanged': True,
+        'source_vocab_size': vocabulary_size(source_tables['vocabulary']),
+        'target_vocab_size': vocabulary_size(target_tables['vocabulary']),
+        'speaker_rows': {name: {'source': old_speakers[name], 'target': new_speakers[name]} for name in copied},
+        'new_speaker_initializer': {'kind': 'pretrained_mean_plus_small_noise', 'seed': seed, 'relative_rms': .01},
+        'source_tables_hash': stable_hash(source_tables), 'target_tables_hash': stable_hash(target_tables),
+        'reset': ['optimizer', 'learning_rate', 'step', 'rng', 'sampler', 'ema_updates'],
+        'initial_step': 0, 'dry_run': dry_run}
+    if not dry_run:
+        # 全部字段已预检，使用模型自己的严格 revision3 加载钩子。
+        model.load_state_dict(prepared, strict=True)
     return report
+
+
+__all__ = ['configure_stage', 'resolve_resume_provenance', 'initialize_transfer']

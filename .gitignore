@@ -1,24 +1,13 @@
-# 根目录默认不发布；只公开下面明确列出的源码、配置与示例。
-# 本地语料、声库、模型、权重、环境、试听和历史回执始终留在本机。
+# 根目录默认不发布；只公开源码、配置、词典、文档与小型样例。
+# 本地语料、声库、模型、权重、环境、运行时、试听和门禁产物始终留在本机。
 /*
 !/.gitignore
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/use.md
 !/requirements.txt
 
-# 保留三处空目录；只允许空占位文件，目录内资产继续排除。
-!/artifacts/
-/artifacts/**
-!/artifacts/.gitkeep
-!/checkpoints/
-/checkpoints/**
-!/checkpoints/.gitkeep
-!/data/
-/data/**
-!/data/.gitkeep
-
-# Python 源码树仅公开 .py，不递归纳入夹带的模型、缓存或产物。
 !/basics/
 /basics/**
 !/basics/**/
@@ -43,59 +32,46 @@
 /scripts/**
 !/scripts/**/
 !/scripts/**/*.py
-!/scripts/setup_env.ps1
 !/training/
 /training/**
 !/training/**/
 !/training/**/*.py
-# 一次性研究采用交易依赖非公开研究驱动，不属于通用训练/部署入口。
-/training/singing_texture_adoption.py
 !/utils/
 /utils/**
 !/utils/**/
 !/utils/**/*.py
 
-# 私人数据来源与历史研究配方不发布；默认配置由使用者从示例建立。
 !/configs/
-/configs/**
 !/configs/base.yaml
 !/configs/variance.yaml
 !/configs/acoustic.yaml
 !/configs/dataset.yaml
-
 !/dictionaries/
-/dictionaries/**
 !/dictionaries/*.txt
-!/samples/
-/samples/**
-!/samples/example_score.json
-!/samples/datasets_custom.yaml
 !/docs/
-/docs/**
-!/docs/reference.md
-
-# 公开通用检查及其夹具；真实外部模型检查在使用者自备匹配资产后启用。
-# 不发布历史测试现场与研究目录。
+!/docs/*.md
 !/test/
-/test/**
 !/test/__init__.py
-!/test/test_github_release.py
-!/test/test_checkpoint_retention.py
-!/test/test_speaker_population_export.py
-!/test/test_speaker_base_training.py
-!/test/test_training_upgrade.py
-!/test/test_indexed_training.py
-!/test/test_native_system.py
-!/test/test_registration_v2_fixtures.py
-!/test/test_registration_v2_suite.py
-!/test/test_registration_independent_v2.py
-!/test/test_registration_v2_rejection.py
-!/test/test_registration_v2_export.py
+!/test/test_*.py
+!/samples/
+!/samples/*.json
 
-# 本机编译的运行库和整个 Python 环境不发布；安装前按 README 自行准备。
-# 运行库归档也可能内含示例模型，不因扩展名是 wheel 而放行。
+!/artifacts/
+/artifacts/**
+!/artifacts/.gitkeep
+!/checkpoints/
+/checkpoints/**
+!/checkpoints/.gitkeep
+!/data/
+/data/**
+!/data/.gitkeep
+!/data/full_label/
+/data/full_label/**
+!/data/full_label/.gitkeep
+!/data/no_label/
+/data/no_label/**
+!/data/no_label/.gitkeep
 
-# 即使放入公开源码子目录，下列文件仍然不发布。
 **/__pycache__/
 *.py[cod]
 *.pt
@@ -125,4 +101,3 @@
 *.pem
 .env
 .env.*
-**/.DS_Store
