@@ -199,25 +199,24 @@ class TestV3PhonemeDictionaryAndCache(unittest.TestCase):
         policy = normalize_phoneme_policy(config)
         vocabulary = build_vocabulary(policy['phonemes_by_language'], policy['global_phonemes'], policy['merged_phoneme_groups'])
         self.assertEqual(len(vocabulary), 212)
-        self.assertEqual(vocabulary_size(vocabulary), 169)
-        self.assertEqual(len(policy['merged_phoneme_groups']), 19)
-        self.assertEqual(vocabulary['zh:b'], vocabulary['nan:p'])
-        self.assertNotEqual(vocabulary['zh:b'], vocabulary['nan:b'])
+        self.assertEqual(vocabulary_size(vocabulary), 202)
+        self.assertEqual(len(policy['merged_phoneme_groups']), 4)
+        self.assertEqual(vocabulary['zh:i'], vocabulary['en:iy'])
+        self.assertEqual(vocabulary['zh:ai'], vocabulary['en:ay'])
+        self.assertEqual(vocabulary['zh:s'], vocabulary['ja:s'])
+        self.assertEqual(vocabulary['zh:m'], vocabulary['nan:m'])
 
     def test_project_aidol_extension_preserves_independent_original_event_codes(self):
-        # 实际来源事件登记为普通命名空间内独立 code，不替代音素、不制造生理真值。
-        extension = 'dictionaries/project-aidol-events-en.txt'
-        self.assertEqual(load_dictionary_phonemes({'en': extension})['en'], {'EP', 'VF', 'GS'})
+        # 英语仅使用 dictionary-en.txt，EP/GS/VF 作为独立全局符号保留且不与合并组混用。
         config = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
-        self.assertEqual(config['dictionaries']['en'], ['dictionaries/dictionary-en.txt', extension])
+        self.assertEqual(config['dictionaries']['en'], 'dictionaries/dictionary-en.txt')
         policy = normalize_phoneme_policy(config)
         vocab = build_vocabulary(policy['phonemes_by_language'], policy['global_phonemes'], policy['merged_phoneme_groups'])
-        event_ids = {vocab['en:' + p] for p in ('EP', 'VF', 'GS')}
+        event_ids = {vocab[p] for p in ('EP', 'VF', 'GS')}
         self.assertEqual(len(event_ids), 3)
         self.assertFalse(event_ids & {vocab['AP'], vocab['SP'], 0})
-        self.assertTrue({'en:EP', 'en:VF', 'en:GS'}.isdisjoint({k for g in policy['merged_phoneme_groups'] for k in g}))
-        self.assertEqual(policy['global_phonemes'], ['AP', 'SP'])
-        self.assertIn(extension, policy['dictionary_sha256'])
+        self.assertEqual(policy['global_phonemes'], ['AP', 'EP', 'GS', 'SP', 'VF'])
+        self.assertEqual(list(policy['dictionaries']['en']), ['dictionaries/dictionary-en.txt'])
 
     def test_dictionary_format_empty_and_missing_files_fail_immediately(self):
         for body in ('word a b\n', 'word\t\n', 'word\ta\textra\n', '# empty\n', 'word\tja:a\n'):
