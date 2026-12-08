@@ -27,10 +27,10 @@ python3.12 -B -m scripts.setup_env --python python3.12
 
 ### 2.2 准备无标签轨 `llama.cpp (b9453)` 原生运行库
 
-无标签纯音频自动标注中的 `Qwen3-ASR-1.7B-dml` GGUF 解码依赖固定版本 `b9453` 原生共享库。首次使用自动标注前显式执行一次构建/拉取（Linux 低内存或无卡环境保持 `--build-jobs 1` 防止编译被杀）：
+无标签纯音频自动标注中的 `Qwen3-ASR-1.7B-dml` GGUF 解码依赖固定版本 `checkpoints/vocal2midi2/llama_runtime` 原生共享库。首次使用自动标注前显式执行一次构建/拉取（Linux 低内存或无卡环境保持 `--build-jobs 1` 防止编译被杀）：
 
 ```powershell
-./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir artifacts/vocal2midi_runtime/b9453 --build-jobs 1
+./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir checkpoints/vocal2midi2/llama_runtime --build-jobs 1
 ```
 
 ### 2.3 环境只读体检与本地七项总门禁封口
@@ -55,10 +55,10 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 
 - **双轨物理路径**：
   - 完整标注轨：`data/full_label/<dataset_name>`（配置项 `label_mode: full_label`）。
-  - 纯音频无标签轨：`data/no_label/<dataset_name>`（配置项 `label_mode: auto_vocal2midi2`，切片前先对整首原曲按 ITU-R BS.1770 有声段 Gated LUFS 执行纯线性标量增益对齐，默认 `loudness_norm_enabled: true`、`target_lufs: -19.0`、`peak_ceiling_dbfs: -1.0` 真峰值静态上限、`max_gain_db: 18.0`，严禁单切片级标准化或压缩限幅，100% 保持微观/宏观波形与句间动态；随后调用本地 `Slicer -> Qwen3-ASR/pinyinASR/romajiASR/kashi-g2p -> TiFA -> GAME`，按呼吸前导与长段静音灵活生成 **`12-36 s` 乐句切片**，目标合并下限 `target_min_seconds: 12.0`、灵活上限 `maximum_seconds: 36.0`、长静音隔断 `long_silence_seconds: 1.2`、呼吸前导保护 `breath_lead_seconds: 0.12`、自然短句下限 `0.25 s`，支持全局与单数据集条目级 `auto_labeling` 细粒度参数覆盖，输出缓存至 `artifacts/`，不污染原始音频目录）。
+  - 纯音频无标签轨：`data/no_label/<dataset_name>`（配置项 `label_mode: no_label`，切片前先对整首原曲按 ITU-R BS.1770 有声段 Gated LUFS 执行纯线性标量增益对齐，默认 `loudness_norm_enabled: true`、`target_lufs: -19.0`、`peak_ceiling_dbfs: -1.0` 真峰值静态上限、`max_gain_db: 18.0`，严禁单切片级标准化或压缩限幅，100% 保持微观/宏观波形与句间动态；随后调用本地 `Slicer -> Qwen3-ASR/pinyinASR/romajiASR/kashi-g2p -> TiFA -> GAME`，按呼吸前导与长段静音灵活生成 **`12-36 s` 乐句切片**，目标合并下限 `target_min_seconds: 12.0`、灵活上限 `maximum_seconds: 36.0`、长静音隔断 `long_silence_seconds: 1.2`、呼吸前导保护 `breath_lead_seconds: 0.12`、自然短句下限 `0.25 s`，支持全局与单数据集条目级 `auto_labeling` 细粒度参数覆盖，输出二值化特征至 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅放置训练完成的声库与权重）。
 - **音高、VR 高频谐噪分离与生理构音观测策略**：两轨的连续线性 `F0` 与基础 `voiced` 一律由 `RMVPE` 提取；32 维状态中的 8 维高频标签 `hf_harmonic_db_0..3` 与 `hf_aperiodic_db_0..3`（`6-20 kHz` 四子带，以及 150 ms 起音中的高频谐噪差）统一由 `checkpoints/vr`（`CascadedNet`）分离出的 `harmonic` 与 `aperiodic` 两轨直接按同频段 STFT 计算（接口、32 维契约哈希与导出格式保持不变）；保留 `analyzer.onnx` 负责其独有的 `egg_contact_quotient` 与 4 轴口腔相对动作投影（含双唇净开度加权及圆唇闭合扣减）及 `{-1, 0, +1}` 极性标签，`pitch.onnx` 负责周期清晰度辅助门控。原始 WAV 默认要求单声道；多声道录音仅在来源显式配置 `channel_policy: mean` 时于读入阶段等权转单声道再重采样，不改写原文件。
 - **全局音素与跨语种合并音素组**：
-  - `dictionaries` 按语种（`zh`、`ja`、`en`、`nan`）绑定单个词典或同语种扩展词典列表（例如 `dictionaries/project-aidol-events-en.txt` 独立保留 `EP/VF/GS` 原始事件符号）。
+  - `dictionaries` 按语种（`zh`、`ja`、`en`、`nan`）绑定单个词典或同语种扩展词典列表（英语仅使用 `dictionaries/dictionary-en.txt`，`EP/GS/VF` 作为全局符号写入 `global_phonemes: [AP, SP, EP, GS, VF]`；跨语种合并音素精简为 4 组）。
   - `global_phonemes`（默认 `[AP, SP]`）在词表中不带语种前缀，全语种共享同一全局 Token ID。
   - `merged_phoneme_groups`（兼容 `lang/phone` 与 `lang:phone`）通过并查集传递闭包将跨语种等价音素映射到**同一个共享正整数 ID**，同时保留句级 `language_id` 区分语种韵律。`<pad>` 独占 `0`，模型 Embedding 行数严格按去重后的 `vocab_size = len(set(vocabulary.values()))` 构造。
 
@@ -71,7 +71,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 ./env/Scripts/python.exe -B -m scripts.binarize --scan-only
 
 # 批量登记无标签轨待注册目录（不带 --apply 为只读预览；加 --apply 正式落盘）
-./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode auto_vocal2midi2 --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --quality-tier standard --apply
+./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode no_label --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --apply
 
 # 使用 dataset.yaml 内置模板登记指定完整标注目录，并允许参与预训练与精调
 ./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode full_label --dataset-name opencpop --metadata-template opencpop --stage pretrain --stage finetune --quality-tier high --apply
@@ -80,7 +80,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 | `scripts.register_datasets` 参数 | 说明 |
 | --- | --- |
 | `--config` | 数据注册配置文件相对路径，默认 `configs/dataset.yaml`。 |
-| `--label-mode` | 必填，`full_label` 或 `auto_vocal2midi2`。 |
+| `--label-mode` | 必填，`full_label` 或 `no_label`。 |
 | `--dataset-name` | 可重复，仅登记指定子目录；省略时批量处理该轨全部待登记目录。 |
 | `--speaker` / `--speaker-template` | 二选一：固定训练身份名，或含 `{dataset_name}` 的显式身份模板。 |
 | `--language` | 显式语种（`zh`、`ja`、`en`），也可由 `--metadata-template` 提供。 |
@@ -98,16 +98,16 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 ./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --limit 2 --output artifacts/read_only_original_audio_gate
 
 # 正式预训练全量二值化缓存
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --cpu-threads 4
 
 # 增量增删改与局部重算（无需全量重跑未改动的数据集）
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --incremental --cpu-threads 4
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --update-dataset <dataset_name> --cpu-threads 4
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --recompute-analysis-only --cpu-threads 4
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --remove-dataset <dataset_name> --compact
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --incremental --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --update-dataset <dataset_name> --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --recompute-analysis-only --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --remove-dataset <dataset_name> --compact
 
 # 正式精调二值化缓存（必须通过 --tables-dir 继承预训练完整词表与同歌曲 train/valid 划分）
-./env/Scripts/python.exe -B -m scripts.binarize --stage finetune --tables-dir artifacts/data/pretrain --output artifacts/data/finetune --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage finetune --tables-dir data/binary/pretrain --output data/binary/finetune --cpu-threads 4
 ```
 
 精调缓存强制继承预训练的 `vocabulary`、`languages`、`global_phonemes`、`merged_phoneme_groups` 与同曲目 `split_policy`，任何音素或语种 OOV 均直接拒绝；仅允许在 `speakers` 表末尾按名称追加新歌手，既有歌手行号保持不变。
@@ -133,20 +133,20 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 
 ```powershell
 # 1. 预训练 Variance 预检与正式启动（默认输出至 artifacts/checkpoints/variance/pretrain）
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json
 
 # 2. 选定已通过验证的预训练 VAR 检查点，预检并启动预训练 Acoustic（默认输出至 artifacts/checkpoints/acoustic/pretrain）
 $pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --variance-checkpoint $pretrainVar --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --variance-checkpoint $pretrainVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
 ```
 
 也可使用任务与阶段显式分离的包装入口 `scripts.train_pipeline`（参数语义完全等价）：
 
 ```powershell
-./env/Scripts/python.exe -B -m scripts.train_pipeline --task variance --stage pretrain --manifest artifacts/data/pretrain/manifest.json
-./env/Scripts/python.exe -B -m scripts.train_pipeline --task acoustic --stage pretrain --manifest artifacts/data/pretrain/manifest.json --variance-checkpoint $pretrainVar
+./env/Scripts/python.exe -B -m scripts.train_pipeline --task variance --stage pretrain --manifest data/binary/pretrain/manifest.json
+./env/Scripts/python.exe -B -m scripts.train_pipeline --task acoustic --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
 ```
 
 ### 4.3 第二阶段：精调（Finetune）
@@ -155,11 +155,11 @@ $pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
 
 ```powershell
 # 1. 从预训练 VAR 底模 EMA 热启动精调 Variance
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
 
 # 2. 绑定精调后验收通过的 VAR 检查点，从预训练 ACO 底模 EMA 热启动精调 Acoustic（可选限定目标歌手）
 $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar --target-speaker opencpop
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar --target-speaker opencpop
 ```
 
 ### 4.4 同阶段严格续训（Resume）
@@ -168,10 +168,10 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ```powershell
 # 预训练同阶段严格续训
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --resume artifacts/checkpoints/variance/pretrain/latest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --resume artifacts/checkpoints/variance/pretrain/latest.json
 
 # 精调同阶段严格续训（自动从已保存断点恢复初始父来源与 target_speakers，勿再传 --init-checkpoint）
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --variance-checkpoint $finetuneVar --resume artifacts/checkpoints/acoustic/finetune/latest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --variance-checkpoint $finetuneVar --resume artifacts/checkpoints/acoustic/finetune/latest.json
 ```
 
 | `scripts.train` 参数 | 说明 |

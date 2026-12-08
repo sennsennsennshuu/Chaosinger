@@ -244,6 +244,15 @@ class RealModels:
     """每个 worker 惰性复用真实模型；只接受显式本地路径与 CPU/DML 选择。"""
     def __init__(self, options):
         self.options = effective_auto_labeling(options)
+        if self.options.get("device") in ("gpu", "cuda"):
+            import onnxruntime as ort
+            providers = ort.get_available_providers()
+            if "DmlExecutionProvider" in providers:
+                self.options["device"] = "dml"
+            elif "CUDAExecutionProvider" in providers:
+                self.options["device"] = "cuda"
+        if self.options.get("asr_engine") == "qwen3" and not self.options.get("llama_runtime_dir"):
+            self.options["llama_runtime_dir"] = (Path(self.options["checkpoint_root"]) / "llama_runtime").as_posix()
         self.asr_model = self.tifa_model = self.g2p = self.game_model = None
         self.kashi = None
 

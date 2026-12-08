@@ -41,7 +41,7 @@ def normalize_options(auto_labeling, local_auto_labeling=None):
             raise ValueError(f"模型目录越出显式 checkpoint_root: {key}")
         o[key] = p.as_posix()
     if o["asr_engine"] == "qwen3" and not o.get("llama_runtime_dir"):
-        raise ValueError("qwen3必须显式给llama_runtime_dir；先运行python -B -m preprocessing.vocal2midi_setup --runtime-dir artifacts/<runtime>")
+        o["llama_runtime_dir"] = (root / "llama_runtime").as_posix()
     if o.get("llama_runtime_dir"):
         o["llama_runtime_dir"] = relative_path(o["llama_runtime_dir"]).as_posix()
     policy = normalize_phoneme_policy(o)
@@ -68,6 +68,10 @@ def model_preflight(auto_labeling, *, language="zh"):
         raise ValueError("必须显式声明zh/ja/en/yue语言")
     if o["device"] == "dml" and "DmlExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError("显式请求DML但当前ORT没有DML provider，不静默改用CPU")
+    if o["device"] in ("gpu", "cuda"):
+        providers = ort.get_available_providers()
+        if not any(p in providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider")):
+            raise RuntimeError("显式请求GPU但当前ORT没有CUDA/DML provider，不静默改用CPU")
     bundles = ["tifa_model_dir", "game_model_dir"]
     if language == "ja":
         bundles.append("kashi_model_dir")

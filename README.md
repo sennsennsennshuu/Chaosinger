@@ -173,7 +173,7 @@ python -B -m scripts.setup_env --python <python解释器路径>
 python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 
 # 使用无标签自动标注轨前，显式编译/准备固定版本 llama.cpp (b9453) 原生共享库
-./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir artifacts/vocal2midi_runtime/b9453 --build-jobs 1
+./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir checkpoints/vocal2midi2/llama_runtime --build-jobs 1
 ```
 
 注：若在 Windows + CPython 3.15 下使用本机自建环境，需预先准备对应 ABI 的本地 wheel（如 `onnxruntime` 与 `h5py`），再调用 `scripts/setup_env.ps1`。
@@ -191,7 +191,7 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 数据来源统一在 `configs/dataset.yaml` 中显式声明，分为两条物理轨道：
 
 1. **完整标注轨（`data/full_label/<dataset_name>`，`label_mode: full_label`）**：包含原始音频目录与 `transcriptions.csv`（含 `name`、`ph_seq`、`ph_dur`、`ph_num`、`note_seq`、`note_dur` 等标准列，音素无需手工加语种前缀）。
-2. **无标签纯音频轨（`data/no_label/<dataset_name>`，`label_mode: auto_vocal2midi2`）**：仅需放入干声音频，预处理在切片前先对每首完整原曲按有声段积分响度（Gated LUFS，默认 `-19.0 LUFS`，配合 `-1.0 dBTP` 真峰值静态上限，零压缩限幅、零单切片拉升，完整保持微观波形正负不对称与宏观包络）做纯线性增益对齐，再调用 `Vocal2Midi 2.0` 流水线按呼吸前导与长段静音执行 **`12-36 s` 灵活乐句切片**（自然短句下限 `0.25 s`），完成歌词识别、词音素边界对齐与离散音符提取，最后由 `RMVPE` 提取连续线性 `F0`、由 `checkpoints/vr` 分离计算高频谐波/气声 STFT 标签。
+2. **无标签纯音频轨（`data/no_label/<dataset_name>`，`label_mode: no_label`）**：仅需放入干声音频，预处理在切片前先对每首完整原曲按有声段积分响度（Gated LUFS，默认 `-19.0 LUFS`，配合 `-1.0 dBTP` 真峰值静态上限，零压缩限幅、零单切片拉升，完整保持微观波形正负不对称与宏观包络）做纯线性增益对齐，再调用 `Vocal2Midi 2.0` 流水线按呼吸前导与长段静音执行 **`12-36 s` 灵活乐句切片**（自然短句下限 `0.25 s`），完成歌词识别、词音素边界对齐与离散音符提取，最后由 `RMVPE` 提取连续线性 `F0`、由 `checkpoints/vr` 分离计算高频谐波/气声 STFT 标签。
 3. **参数多样性与二值化增量增删改**：支持全局及单数据集级 `auto_labeling` 细粒度参数覆盖，自动记录同曲/同原录音紧邻前句 `prev_uid`；二值化缓存支持按数据集或 `uid` **增量新增（`--incremental`）、局部修改重算（`--update-dataset` / `--recompute-analysis-only`）、增量删除（`--remove-dataset` / `--prune-removed`）与离线紧缩（`--compact`）**，无需每次全量重新预处理。
 
 ```powershell
@@ -199,18 +199,18 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 ./env/Scripts/python.exe -B -m scripts.binarize --scan-only
 
 # 2. 批量注册无标签轨数据集（不带 --apply 可先预览候选配置）
-./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode auto_vocal2midi2 --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --quality-tier standard --apply
+./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode no_label --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --apply
 
-# 3. 构建预训练特征缓存（写入 artifacts/data/pretrain，支持中断续跑）
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --cpu-threads 4
+# 3. 构建预训练特征缓存（写入 data/binary/pretrain，支持中断续跑）
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --cpu-threads 4
 
 # 3b. 对已有二值化缓存做增量新增、单数据集参数重算、删除或碎片紧缩（免全量重跑）
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --incremental --cpu-threads 4
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --update-dataset <dataset_name> --cpu-threads 4
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output artifacts/data/pretrain --remove-dataset <dataset_name> --compact
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --incremental --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --update-dataset <dataset_name> --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --remove-dataset <dataset_name> --compact
 
 # 4. 构建精调特征缓存（必须通过 --tables-dir 继承预训练完整词表与同曲目划分）
-./env/Scripts/python.exe -B -m scripts.binarize --stage finetune --tables-dir artifacts/data/pretrain --output artifacts/data/finetune --cpu-threads 4
+./env/Scripts/python.exe -B -m scripts.binarize --stage finetune --tables-dir data/binary/pretrain --output data/binary/finetune --cpu-threads 4
 ```
 
 ## 两阶段训练、恢复与可视化
@@ -224,12 +224,12 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 
 ```powershell
 # 预训练 Variance（先 --dry-run 核验样本数与参数规模，再正式启动）
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json
 
 # 绑定已验收 VAR 检查点，启动预训练 Acoustic
 $pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest artifacts/data/pretrain/manifest.json --variance-checkpoint $pretrainVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
 ```
 
 ### 2. 第二阶段：优质子集精调（Finetune）与同阶段续训（Resume）
@@ -238,10 +238,10 @@ $pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
 
 ```powershell
 # 从预训练底模 EMA 热启动精调 Variance 与 Acoustic
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
 
 $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest artifacts/data/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar
 
 # 启动增强版 TensorBoard（自动按勾选 run 隐藏空卡片、按步数稳定排序并折叠 preview/sample 组）
 ./env/Scripts/python.exe -B -m scripts.tensorboard --logdir artifacts/checkpoints --port 6006

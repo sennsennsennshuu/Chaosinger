@@ -183,7 +183,8 @@ def _collect_catalogue(sources, output_dir, *, auto_labeler=None, tables=None, p
             record['auto_labeling_options'] = deepcopy(source.get('auto_labeling',{}))
             # channel_policy 来自显式注册，适配器不会替调用者猜测声道语义。
             # 自动轨仍由原 worker 按同一源策略产生 mono 切片，此处不改其模型合同。
-            record['channel_policy'] = _normalize_channel_policy(source.get('channel_policy', 'reject'))
+            record['channel_policy'] = _normalize_channel_policy(
+                source.get('channel_policy', (source.get('preprocessing') or {}).get('channel_policy', 'reject')))
             if origins is not None:
                 name = record['metadata']['source_name']
                 if name not in origins:
@@ -421,7 +422,8 @@ def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir=
         if original['singer'] not in tables['speakers'] or original['language'] not in tables['languages']:
             raise ValueError('显式歌手/语言不在完整 tables 中，拒绝重新编号')
         info = sf.info(input_path(original['audio']))
-        channel_policy = _normalize_channel_policy(original.get('channel_policy', 'reject'))
+        channel_policy = _normalize_channel_policy(
+            original.get('channel_policy', (original.get('preprocessing') or {}).get('channel_policy', 'reject')))
         channel_conversion = _channel_conversion_contract(channel_policy, info.channels)
         num_samples = (info.frames * sr + info.samplerate - 1) // info.samplerate
         align = alignment_from_events(original['metadata']['phone_events'], original['metadata']['note_events'],
@@ -456,7 +458,8 @@ def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir=
         'dataset_names': sorted({r['dataset_name'] for r in records}),
         'parent_tables': parent_source, 'table_extension': extension,
         'phoneme_policy': deepcopy(policy),
-        'channel_policies': {source['name']: _normalize_channel_policy(source.get('channel_policy', 'reject'))
+        'channel_policies': {source['name']: _normalize_channel_policy(
+            source.get('channel_policy', (source.get('preprocessing') or {}).get('channel_policy', 'reject')))
                              for source in sources},
         'split_policy': {'seed': seed, 'validation_fraction': validation_fraction,
                          'group_assignments': assignments}, 'auto_reports': auto_reports}
@@ -519,8 +522,14 @@ def main(argv=None):
         args.incremental or args.prune_removed or args.update_datasets or args.recompute_analysis_only)
     if args.stage == 'finetune' and not args.tables_dir and not pure_maintenance:
         parser.error('finetune 必须指定预训练完整 --tables-dir，禁止按子集重建 ID 表')
-    # CLI 默认缓存按阶段隔离；Python prepare_registered 的历史默认参数保持兼容。
-    output_dir = args.output if args.output is not None else f'artifacts/data/{args.stage}'
+    # CLI 默认缓存优先读取 dataset.yaml 中的 binary_data_dir，省略时按阶段输出。
+    if args.output is not None:
+        output_dir = args.output
+    else:
+        import yaml
+        doc = yaml.safe_load(input_path(args.config).read_text(encoding='utf-8-sig')) or {}
+        base_bin = doc.get('binary_data_dir') if isinstance(doc, dict) else None
+        output_dir = f'{str(base_bin).rstrip("/")}/{args.stage}' if isinstance(base_bin, str) and base_bin.strip() else f'artifacts/data/{args.stage}'
     from preprocessing.settings import DEFAULTS
     overrides={key:getattr(args,key) for key in DEFAULTS if getattr(args,key) is not None}
     auto_names=('minimum_seconds','target_min_seconds','maximum_seconds','long_silence_seconds','breath_lead_seconds',

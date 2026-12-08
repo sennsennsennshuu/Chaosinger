@@ -22,7 +22,7 @@ from preprocessing.loudness import LOUDNESS_DEFAULTS, loudness_options
 
 _COMMON_FIELDS = {'name', 'source', 'speaker', 'language', 'test_prefixes', 'group',
                   'rest_tokens', 'style', 'include_regex', 'exclude_regex',
-                  'channel_policy', 'auto_labeling'}
+                  'channel_policy', 'auto_labeling', 'spk_id'}
 _SIMPLE_FIELDS = _COMMON_FIELDS | {'raw_data_dir', 'transcriptions', 'audio_dir'}
 
 
@@ -101,7 +101,7 @@ def _auto_labeling_layer(value, field):
         if type(item) is not int or item < lower:
             raise ValueError(f"{field}.{key} 必须为大于等于 {lower} 的整数")
     for key, choices in {
-        "asr_engine": ("qwen3", "pinyinASR", "romajiASR"), "device": ("cpu", "dml"),
+        "asr_engine": ("qwen3", "pinyinASR", "romajiASR"), "device": ("cpu", "dml", "gpu", "cuda"),
         "stop_after": ("slicer", "asr", "tifa", "game", "word_note_alignment", "all"),
     }.items():
         if key in result and (not isinstance(result[key], str) or result[key] not in choices):
@@ -357,8 +357,11 @@ def _group(value: Any) -> dict[str, Any]:
 def _normalize(entry: dict[str, Any]) -> dict[str, Any]:
     unknown = set(entry) - _SIMPLE_FIELDS
     if unknown:
-        note = '；spk_id 从显式身份表自动生成，无需填写' if 'spk_id' in unknown else ''
-        raise ValueError(f'数据来源存在未知字段：{sorted(unknown)}{note}')
+        raise ValueError(f'数据来源存在未知字段：{sorted(unknown)}')
+    if 'spk_id' in entry:
+        sid = entry['spk_id']
+        if type(sid) is not int or sid < 0:
+            raise ValueError('spk_id 必须为非负整数')
     root_field = 'raw_data_dir'
     if not {root_field, 'speaker', 'language'} <= entry.keys():
         raise ValueError('数据来源需要 raw_data_dir/speaker/language')

@@ -18,6 +18,7 @@ from preprocessing.v3_contract import PROJECT_ROOT, input_path, canonical_json, 
 
 STAGES = ('pretrain', 'finetune')
 LABEL_MODES = ('full_label', 'auto_vocal2midi2')
+LABEL_MODE_ALIASES = {'no_label': 'auto_vocal2midi2'}
 QUALITY_TIERS = ('high', 'standard', 'low')
 DEFAULT_ROOTS = {'full_label': 'data/full_label', 'auto_vocal2midi2': 'data/no_label'}
 # 默认轨道必须参与注册报告和哈希；精调即使使用 test_only 夹具也只能读取完整标签。
@@ -41,15 +42,22 @@ def validate_stage(stage):
     return stage
 
 
+def _norm_label_mode(value):
+    if isinstance(value, str) and value in LABEL_MODE_ALIASES:
+        return LABEL_MODE_ALIASES[value]
+    return value
+
+
 def registration_defaults(label_mode):
     """按标签轨道返回独立默认值，调用方修改 stages 不会污染其它注册条目。"""
+    label_mode = _norm_label_mode(label_mode)
     if label_mode not in LABEL_MODES:
         raise ValueError('label_mode 不属于 v3 显式枚举')
     return {'stages': ['pretrain', 'finetune'] if label_mode == 'full_label' else ['pretrain'],
             'quality_tier': 'standard'}
 
 
-def _registration_entry(raw, templates):
+def _registration_entry(raw, templates, data_roots=None):
     """合并显式模板后才补轨道默认；原始 YAML 和模板对象始终保持原样。"""
     if not isinstance(raw, dict):
         raise ValueError('datasets 每项必须是映射')
@@ -57,6 +65,29 @@ def _registration_entry(raw, templates):
     if template is not None and (not isinstance(template, str) or template not in templates):
         raise ValueError(f'找不到显式 metadata_template: {template}')
     merged = {**deepcopy(templates.get(template, {})), **deepcopy(raw)}
+    if 'label_mode' in merged:
+        merged['label_mode'] = _norm_label_mode(merged['label_mode'])
+    # DiffSinger 精简写法：仅给 raw_data_dir 时自动推导 dataset_name、transcriptions 与 audio_dir。
+    if 'dataset_name' not in merged and isinstance(merged.get('raw_data_dir'), str) and merged.get('label_mode') in LABEL_MODES:
+        roots = data_roots or DEFAULT_ROOTS
+        root_prefix = Path(roots[merged['label_mode']])
+        raw_path = Path(merged['raw_data_dir'])
+        try:
+            rel = raw_path.relative_to(root_prefix)
+        except ValueError as error:
+            raise ValueError(f'raw_data_dir 必须位于 {root_prefix.as_posix()} 下：{merged["raw_data_dir"]}') from error
+        parts = rel.parts
+        if not parts:
+            raise ValueError(f'raw_data_dir 缺少数据集目录名：{merged["raw_data_dir"]}')
+        merged['dataset_name'] = parts[0]
+        sub = Path(*parts[1:]) if len(parts) > 1 else None
+        if sub is not None and merged['label_mode'] == 'full_label':
+            merged.setdefault('transcriptions', (sub / 'transcriptions.csv').as_posix())
+            merged.setdefault('audio_dir', (sub / 'wavs').as_posix())
+        if 'name' not in merged:
+            slug_parts = [p for p in parts if p != 'raw'] or [parts[0]]
+            merged['name'] = '_'.join(slug_parts)
+        merged['raw_data_dir'] = (root_prefix / parts[0]).as_posix()
     defaults = registration_defaults(merged.get('label_mode'))
     for key, value in defaults.items():
         merged.setdefault(key, value)
@@ -96,10 +127,11 @@ def _read_config(path):
         raise ValueError('双轨数据注册仅接受 schema_version=3')
     allowed = {'schema_version', 'data_roots', 'quality_tiers', 'stage_label_modes', 'auto_labeling', 'datasets',
                'registration_templates', 'song_aliases', 'test_only', 'analysis', 'preprocessing',
-               'dictionaries', 'global_phonemes', 'merged_phoneme_groups'}
+               'dictionaries', 'global_phonemes', 'merged_phoneme_groups', 'binary_data_dir'}
     if set(document) - allowed or not isinstance(document.get('datasets'), list):
         raise ValueError('双轨注册包含未知顶层字段或缺少 datasets 列表')
-    roots = document.get('data_roots', DEFAULT_ROOTS)
+    raw_roots = document.get('data_roots', DEFAULT_ROOTS)
+    roots = {_norm_label_mode(k): v for k, v in raw_roots.items()} if isinstance(raw_roots, dict) else raw_roots
     if not isinstance(roots, dict) or set(roots) != set(LABEL_MODES):
         raise ValueError('data_roots 必须显式绑定 full_label 和 auto_vocal2midi2')
     test_only = document.get('test_only') is True
@@ -114,7 +146,9 @@ def _read_config(path):
             raise ValueError('正式 data_roots 只能是 data/full_label 和 data/no_label')
         if root.is_symlink() or root.is_junction():
             raise ValueError('数据根不能使用目录链接别名')
-    modes = document.get('stage_label_modes', deepcopy(DEFAULT_STAGE_LABEL_MODES))
+    raw_modes = document.get('stage_label_modes', deepcopy(DEFAULT_STAGE_LABEL_MODES))
+    modes = ({st: [_norm_label_mode(m) for m in vals] if isinstance(vals, list) else vals
+              for st, vals in raw_modes.items()} if isinstance(raw_modes, dict) else raw_modes)
     if not isinstance(modes, dict) or set(modes) != set(STAGES):
         raise ValueError('stage_label_modes 必须同时声明 pretrain 和 finetune')
     for stage, values in modes.items():
@@ -138,12 +172,12 @@ def _read_config(path):
         raise ValueError('registration_templates 必须是显式名称到规则的映射')
     # 加载配置时即验证全部声明，包括目录尚为空或尚未挂载的来源；不能等到阶段筛选才拒绝。
     for raw in document['datasets']:
-        _registration_entry(raw, templates)
+        _registration_entry(raw, templates, roots)
     from preprocessing.settings import preprocessing_options
     preprocessing_options(document.get('analysis', {}), document.get('preprocessing', {}))
     effective_auto_labeling(document.get('auto_labeling', {}))
     for raw in document['datasets']:
-        merged = _registration_entry(raw, templates)
+        merged = _registration_entry(raw, templates, roots)
         preprocessing_options(document.get('analysis', {}), document.get('preprocessing', {}),
             merged.get('analysis', {}), merged.get('preprocessing', {}))
         effective_auto_labeling(document.get('auto_labeling', {}), merged.get('auto_labeling', {}))
@@ -185,7 +219,7 @@ def scan_registry(config_path='configs/dataset.yaml'):
     discovered_keys = {(r['label_mode'], r['dataset_name']): r for r in discovered}
     entries, names, registered_keys, absent = [], set(), set(), []
     for raw in [*document['datasets'], *sidecar_entries]:
-        merged = _registration_entry(raw, document.get('registration_templates', {}))
+        merged = _registration_entry(raw, document.get('registration_templates', {}), document['data_roots'])
         identity = validate_sample_identity(merged)
         key = (identity['label_mode'], identity['dataset_name'])
         root_value = (Path(document['data_roots'][key[0]]) / key[1]).as_posix()

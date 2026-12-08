@@ -373,10 +373,13 @@ class TestV3PreprocessingRegistry(unittest.TestCase):
         document = yaml.safe_load((PROJECT_ROOT / 'configs/dataset.yaml').read_text(encoding='utf-8'))
         options = normalize_options(document['auto_labeling'])
         for key, value in DEFAULTS.items():
-            self.assertEqual(options[key], value)
+            if key == 'device':
+                self.assertEqual(options[key], 'gpu')
+            else:
+                self.assertEqual(options[key], value)
         for key in (*BUNDLES, 'llama_runtime_dir', 'rmvpe_model'):
             self.assertFalse(Path(options[key]).is_absolute())
-        self.assertEqual(options['llama_runtime_dir'], 'artifacts/vocal2midi_runtime/b9453')
+        self.assertEqual(options['llama_runtime_dir'], 'checkpoints/vocal2midi2/llama_runtime')
 
     def test_frozen_reader_detects_dual_data_change(self):
         cache = V3FeatureCache(self.rel(self.root / 'cache'), dataset_stage='pretrain', tables=TABLES, binding={'test_only': True})

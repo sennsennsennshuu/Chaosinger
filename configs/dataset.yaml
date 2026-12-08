@@ -1,4 +1,5 @@
 schema_version: 3
+binary_data_dir: data/binary
 
 dictionaries:
   zh: dictionaries/opencpop-extension.txt
@@ -14,17 +15,33 @@ merged_phoneme_groups:
 
 data_roots:
   full_label: data/full_label
-  auto_vocal2midi2: data/no_label
+  no_label: data/no_label
 stage_label_modes:
-  pretrain: [full_label, auto_vocal2midi2]
+  pretrain: [full_label, no_label]
   finetune: [full_label]
-quality_tiers:
-  pretrain: [high, standard]
-  finetune: [high, standard]
+
+datasets: []
+# 示例 1（完整标注 full_label）：
+# datasets:
+#   - label_mode: full_label
+#     raw_data_dir: data/full_label/YourCorpus/raw
+#     speaker: YourSinger
+#     spk_id: 0
+#     language: zh
+#     test_prefixes:
+#       - 'song_01'
+#
+# 示例 2（无标签自动标注 no_label，仅参与 pretrain）：
+#   - label_mode: no_label
+#     raw_data_dir: data/no_label/YourUnlabeled
+#     speaker: YourSinger
+#     spk_id: 0
+#     language: zh
 
 preprocessing:
   vr_checkpoint: checkpoints/vr/model.pt
   vr_device: auto
+  channel_policy: mean
   minimum_rms_dbfs: -65.0
   min_observation_quality: 0.2
   neighbor_max_gap_seconds: 3.0
@@ -34,9 +51,8 @@ auto_labeling:
   target_lufs: -19.0
   peak_ceiling_dbfs: -1.0
   max_gain_db: 18.0
-  checkpoint_root: checkpoints/vocal2midi2
   asr_engine: qwen3
-  device: cpu
+  device: gpu
   max_decode_tokens: 512
   min_asr_probability: 0.05
   min_tifa_similarity: 0.0
@@ -57,7 +73,6 @@ auto_labeling:
   game_steps: [0.0, 0.25, 0.5, 0.75]
   resume: true
   worker_timeout_seconds: 1800
-  llama_runtime_dir: artifacts/vocal2midi_runtime/b9453
   qwen_model_dir: checkpoints/vocal2midi2/Qwen3-ASR-1.7B-dml
   tifa_model_dir: checkpoints/vocal2midi2/tifa-1.0-onnx
   game_model_dir: checkpoints/vocal2midi2/GAME-1.0.3-medium-onnx
@@ -65,24 +80,3 @@ auto_labeling:
   pinyin_model_dir: checkpoints/vocal2midi2/pinyinASR
   romaji_model_dir: checkpoints/vocal2midi2/romajiASR
   rmvpe_model: checkpoints/rmvpe/model.pt
-
-datasets: []
-# 示例 1（完整标注 full_label，放于 data/full_label/<dataset_name>）：
-# datasets:
-#   - name: example_zh
-#     dataset_name: YourCorpusZh
-#     label_mode: full_label
-#     speaker: YourSinger
-#     language: zh
-#     transcriptions: raw/transcriptions.csv
-#     audio_dir: raw/wavs
-#     group: {mode: recording, namespace: YourCorpusZh}
-#     test_prefixes: ['song_01']
-#
-# 示例 2（无标签自动标注 auto_vocal2midi2，放于 data/no_label/<dataset_name>，仅参与 pretrain）：
-#   - name: example_unlabeled_zh
-#     dataset_name: YourUnlabeledZh
-#     label_mode: auto_vocal2midi2
-#     speaker: YourSinger
-#     language: zh
-#     group: {mode: recording, namespace: YourUnlabeledZh}

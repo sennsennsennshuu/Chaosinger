@@ -19,7 +19,7 @@ from uuid import uuid4
 
 # 上传器和独立解包入口共用此用户确认的固定根，禁止调用参数切到旧项目。
 REMOTE_ROOT = '/root/autodl-tmp/Chaosinger-v3'
-PROTECTED_PATHS = ('data/full_label', 'checkpoints', 'env', 'artifacts/vocal2midi_runtime/b9453')
+PROTECTED_PATHS = ('data/full_label', 'checkpoints', 'env')
 UPLOAD_NAME = re.compile(r'artifacts/sync/(?P<source>[0-9a-f]{16})\.(?P<nonce>[0-9a-f]{32})\.tar\.gz')
 # 只列真实旧版门禁的固定路径；不含384d专用回执、任何日志、baseline或图包内manifest。
 LEGACY_FLASH_RECEIPTS = (
