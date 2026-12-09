@@ -136,7 +136,7 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 
 ### 3. 全局音素与跨语种合并音素组
 
-`configs/dataset.yaml` 顶层显式声明各语种词典（`zh`、`ja`、`en`、`nan`，其中英语仅使用 `dictionaries/dictionary-en.txt`）、`global_phonemes`（`[AP, SP, EP, GS, VF]`，不加语种前缀，全语种共享同一全局 ID）与 4 组 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
+`configs/dataset.yaml` 顶层显式声明各语种词典（`zh`、`ja`、`en`、`ko`、`nan`，其中英语使用 `dictionaries/dictionary-en.txt`，韩语使用 `dictionaries/dictionary-ko.txt`）、`global_phonemes`（`[AP, SP, EP, GS, VF]`，不加语种前缀，全语种共享同一全局 ID）与 4 组 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`ph_seq` 支持在同一条标注中显式混写 `lang/phone`（如 `en/iy`）跨语种前缀，未加前缀的裸音素默认归属当前句 `language`；全局音素禁止加前缀。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
 
 ## 歌手身份与身份强度
 
@@ -190,8 +190,8 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 
 数据来源统一在 `configs/dataset.yaml` 中显式声明，分为两条物理轨道：
 
-1. **完整标注轨（`data/full_label/<dataset_name>`，`label_mode: full_label`）**：包含原始音频目录与 `transcriptions.csv`（含 `name`、`ph_seq`、`ph_dur`、`ph_num`、`note_seq`、`note_dur` 等标准列，音素无需手工加语种前缀）。
-2. **无标签纯音频轨（`data/no_label/<dataset_name>`，`label_mode: no_label`）**：仅需放入干声音频，预处理在切片前先对每首完整原曲按有声段积分响度（Gated LUFS，默认 `-19.0 LUFS`，配合 `-1.0 dBTP` 真峰值静态上限，零压缩限幅、零单切片拉升，完整保持微观波形正负不对称与宏观包络）做纯线性增益对齐，再调用 `Vocal2Midi 2.0` 流水线按呼吸前导与长段静音执行 **`12-36 s` 灵活乐句切片**（自然短句下限 `0.25 s`），完成歌词识别、词音素边界对齐与离散音符提取，最后由 `RMVPE` 提取连续线性 `F0`、由 `checkpoints/vr` 分离计算高频谐波/气声 STFT 标签。
+1. **完整标注轨（`data/full_label/<dataset_name>`，`label_mode: full_label`）**：包含原始音频目录与 `transcriptions.csv`（含 `name`、`ph_seq`、`ph_dur`、`ph_num`、`note_seq`、`note_dur` 等标准列，常规音素无需手工加语种前缀，句内混唱外语时可直接写 `lang/phone`）。
+2. **无标签纯音频轨（`data/no_label/<dataset_name>`，`label_mode: no_label`，仅参与 `pretrain`）**：若目录下已自带与 `full_label` 同构的 `raw/transcriptions.csv` + `raw/wavs/`，预处理会自动跳过自动标注并直接复用该标注；若仅放入干声音频，则在切片前先对每首完整原曲按有声段积分响度（Gated LUFS，默认 `-19.0 LUFS`，配合 `-1.0 dBTP` 真峰值静态上限，零压缩限幅、零单切片拉升，完整保持微观波形正负不对称与宏观包络）做纯线性增益对齐，再调用 `Vocal2Midi 2.0` 流水线按呼吸前导与长段静音执行 **`12-36 s` 灵活乐句切片**（自然短句下限 `0.25 s`），完成歌词识别、词音素边界对齐与离散音符提取，最后由 `RMVPE` 提取连续线性 `F0`、由 `checkpoints/vr` 分离计算高频谐波/气声 STFT 标签。
 3. **参数多样性与二值化增量增删改**：支持全局及单数据集级 `auto_labeling` 细粒度参数覆盖，自动记录同曲/同原录音紧邻前句 `prev_uid`；二值化缓存支持按数据集或 `uid` **增量新增（`--incremental`）、局部修改重算（`--update-dataset` / `--recompute-analysis-only`）、增量删除（`--remove-dataset` / `--prune-removed`）与离线紧缩（`--compact`）**，无需每次全量重新预处理。
 
 ```powershell
