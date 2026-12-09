@@ -4,8 +4,8 @@
 
 ## 1. 版本契约、模型规格与目录边界
 
-1. **版本与状态硬隔离**：配置、特征缓存、检查点与乐谱统一声明 `schema_version: 3`，模型内置持久化标量 `_chaosinger_contract_revision = 3`，ONNX 部署接口标识为 `chaosinger.v3.onnx.v1`。状态空间采用 `basics/contract.py` 定义的唯一 **32 维物理状态**（移除旧版四声区 `registration` 与 10 条无标签主观控制轴，严禁读取 `analyzer.onnx` 中未训练的空输出头），任何 `v2` 旧权重、19 维旧缓存与历史迁移参数均被严格拒绝。
-2. **唯一正式模型规格**：`hidden_size: 768`、`num_heads: 12`、`ffn_multiplier: 4`、`encoder_layers: 8`、`state_layers: 4`、`phonator_layers: 12`、`flow_layers: 8`，全部层独立权重。按 500 唯一音素 ID、20 歌手、3 语言基准计数，`Variance` 为 `588,776,525` 参数，`Acoustic` 为 `605,877,784` 参数，合计 `1,194,654,309` 参数（约 `1.195B`）。取消 512d、XL 分档及本机 8GB 训练折衷档，正式训练面向云端 RTX 5090 32GB 或多卡 DDP。
+1. **版本与状态硬隔离**：配置、特征缓存、检查点与乐谱统一声明 `schema_version: 3`，模型内置持久化标量 `_chaosinger_contract_revision = 3`，ONNX 部署接口标识为 `chaosinger.v3.onnx.v1`。状态空间采用 `basics/contract.py` 定义的唯一 **32 维物理状态**（不包含四声区 `registration` 与无标签主观控制轴，严禁读取 `analyzer.onnx` 中未训练的空输出头），任何 `v2` 权重、19 维状态缓存与历史迁移参数均被严格拒绝。
+2. **唯一正式模型规格**：`hidden_size: 768`、`num_heads: 12`、`ffn_multiplier: 4`、`encoder_layers: 8`、`state_layers: 4`、`phonator_layers: 12`、`flow_layers: 8`，全部层独立权重。按 500 唯一音素 ID、20 歌手、3 语言基准计数，`Variance` 为 `588,776,525` 参数，`Acoustic` 为 `605,877,784` 参数，合计 `1,194,654,309` 参数（约 `1.195B`）。全流程统一使用该单一规格，正式训练面向云端 RTX 5090 32GB 或多卡 DDP。
 3. **只读输入与 `artifacts/` 产物隔离**：`../v2` 保持只读归档零改动；本项目 `data/full_label`、`data/no_label` 与 `checkpoints/`（含冻结 PC-NSF 声码器、RMVPE、`checkpoints/vr` 谐波/非周期分离模型、两张分析 ONNX 与 `vocal2midi2` 自动标注模型）仅作为只读输入；二值化特征缓存写入 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅用于存放训练完成的检查点、导出声库与权重。
 
 ## 2. 环境准备、原生运行库与本地总门禁
@@ -116,7 +116,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 
 ### 4.1 训练范式与默认调度契约
 
-1. **阶段与任务正交**：每个阶段（`pretrain` 或 `finetune`）均严格遵循 **先训练并验收 `Variance`，再用 `--variance-checkpoint` 绑定该阶段已验收 VAR 检查点在线训练 `Acoustic`**。`v3` 的 `Acoustic` 采用 `acoustic_condition_mode: online` 在线计算教师条件，**无需**像旧版一样离线回写 `features.data`。
+1. **阶段与任务正交**：每个阶段（`pretrain` 或 `finetune`）均严格遵循 **先训练并验收 `Variance`，再用 `--variance-checkpoint` 绑定该阶段已验收 VAR 检查点在线训练 `Acoustic`**。`v3` 的 `Acoustic` 采用 `acoustic_condition_mode: online` 在线计算教师条件，**无需**离线回写 `features.data`。
 2. **波形耦合与开口解耦**：`Acoustic` 固定采用 `waveform_gradient_mode: coupled`，粗 `Mel`、真实 `8` 步 Heun `Reflow` 终点与 12 维 `source_filter_revision: 3` 微观激励头（谐波残差上限 `0.25` 加有声周期锁相气声调制门，清音帧 `alpha = 0`）共同接收冻结 `PC-NSF` 声码器的反传梯度；每步抽样 `0.5-1.0 s` 中心窗施加五尺度 STFT（`256..4096`）、`2-10 kHz` F0 梳状谐波谷底抑制、高频周期包络与 `4x` 亚帧双极性宏观包络损失，并以 `25%` 概率执行上限 `3 dB` 的固定构音增益成对干预防止把音量误学成张嘴。
 3. **跨句只读短前文滑窗、`0-4 s + SP` 数据增强与 ACO 状态微高斯抖动**：
    - **相邻句 `2-4 s` 只读短前文与训练 `0-4 s + SP` 增强**：相邻乐句前拼入上一句末尾 `2-4 s` 作为只读上下文（参与自注意力编码，通过 `loss_frame_mask` / `loss_token_mask` 严格排除在一切 loss 与声码器短窗之外），低成本获取跨句呼吸与强弱情绪承接。训练期默认以 `25%` 概率取 `0 s` 前文（保底无前文推理），其余优先取相邻前句 `2-4 s` 或**同一歌手同一音色**（同 `speaker_id` 且同 `dataset_name`）样本末尾 `0.5-4 s`，并在前窗与本句间自动插入 `0.15-0.30 s` 的静音 `"SP"`（前窗与 `"SP"` 均只读不计损）。
