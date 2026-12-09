@@ -56,7 +56,9 @@ class TestV3PhonemeCore(unittest.TestCase):
 
     def test_non_global_resolver_rejects_qualified_or_padding_input(self):
         self.assertEqual(resolve_phoneme_key('en', 'aa'), 'en:aa')
-        for phone in ('ja:a', 'ja/a', '<pad>', '<PAD>', ' a', 'a b', ''):
+        self.assertEqual(resolve_phoneme_key('zh', 'en/iy'), 'en:iy')
+        self.assertEqual(resolve_phoneme_key('zh', 'ja:a'), 'ja:a')
+        for phone in ('ja/SP', 'en:AP', 'ja/a/b', 'ja/', '/a', '<pad>', '<PAD>', ' a', 'a b', ''):
             with self.subTest(phone=phone), self.assertRaises(ValueError):
                 resolve_phoneme_key('zh', phone)
         for language in ('', 'zh/ja', 'zh:ja', '<pad>'):
@@ -191,15 +193,15 @@ class TestV3PhonemeDictionaryAndCache(unittest.TestCase):
 
     def test_real_dictionary_columns_and_core_shared_policy(self):
         inventories = load_dictionary_phonemes()
-        self.assertEqual({k: len(v) for k, v in inventories.items()}, {'zh': 62, 'ja': 38, 'en': 51, 'nan': 57})
+        self.assertEqual({k: len(v) for k, v in inventories.items()}, {'zh': 62, 'ja': 38, 'en': 51, 'ko': 38, 'nan': 57})
         self.assertNotIn('ka', inventories['ja'])
         self.assertIn('k', inventories['ja'])
         self.assertIn('N', inventories['ja'])
         config = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
         policy = normalize_phoneme_policy(config)
         vocabulary = build_vocabulary(policy['phonemes_by_language'], policy['global_phonemes'], policy['merged_phoneme_groups'])
-        self.assertEqual(len(vocabulary), 212)
-        self.assertEqual(vocabulary_size(vocabulary), 202)
+        self.assertEqual(len(vocabulary), 250)
+        self.assertEqual(vocabulary_size(vocabulary), 240)
         self.assertEqual(len(policy['merged_phoneme_groups']), 4)
         self.assertEqual(vocabulary['zh:i'], vocabulary['en:iy'])
         self.assertEqual(vocabulary['zh:ai'], vocabulary['en:ay'])

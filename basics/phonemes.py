@@ -16,6 +16,7 @@ DEFAULT_DICTIONARIES = {
     'zh': 'dictionaries/opencpop-extension.txt',
     'ja': 'dictionaries/dictionary-ja.txt',
     'en': 'dictionaries/dictionary-en.txt',
+    'ko': 'dictionaries/dictionary-ko.txt',
     'nan': 'dictionaries/dictionary-zh-nan-tw.txt',
 }
 TABLE_NAMES = ('vocabulary', 'speakers', 'languages')
@@ -42,10 +43,16 @@ def normalize_global_phonemes(global_phonemes=DEFAULT_GLOBAL_PHONEMES):
 
 
 def resolve_phoneme_key(language: str, phone: str, global_phonemes=DEFAULT_GLOBAL_PHONEMES) -> str:
-    """原始裸音素转唯一键；全局符号不带语言，其余严格返回 lang:phone。"""
+    """音素转唯一键；支持句内 lang/phone（或 lang:phone）混语种前缀，全局符号禁止带前缀。"""
     _symbol(language, language=True)
-    _symbol(phone)
     globals_ = normalize_global_phonemes(global_phonemes)
+    if isinstance(phone, str) and ('/' in phone or ':' in phone):
+        key = normalize_phoneme_key(phone)
+        _, bare = key.split(':')
+        if bare in globals_:
+            raise ValueError('全局音素禁止带语种前缀: ' + repr(phone))
+        return key
+    _symbol(phone)
     return phone if phone in globals_ else f'{language}:{phone}'
 
 

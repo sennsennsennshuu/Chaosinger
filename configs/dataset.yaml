@@ -5,6 +5,7 @@ dictionaries:
   zh: dictionaries/opencpop-extension.txt
   ja: dictionaries/dictionary-ja.txt
   en: dictionaries/dictionary-en.txt
+  ko: dictionaries/dictionary-ko.txt
   nan: dictionaries/dictionary-zh-nan-tw.txt
 global_phonemes: [AP, SP, EP, GS, VF]
 merged_phoneme_groups:

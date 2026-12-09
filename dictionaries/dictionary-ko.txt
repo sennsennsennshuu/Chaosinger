@@ -1,0 +1,2615 @@
+a	a
+aK	a K
+aL	a L
+aM	a M
+aN	a N
+aNG	a NG
+aP	a P
+aT	a T
+b	b
+ba	b a
+baK	b a K
+baL	b a L
+baM	b a M
+baN	b a N
+baNG	b a NG
+baP	b a P
+baT	b a T
+be	b e
+beK	b e K
+beL	b e L
+beM	b e M
+beN	b e N
+beNG	b e NG
+beo	b eo
+beoK	b eo K
+beoL	b eo L
+beoM	b eo M
+beoN	b eo N
+beoNG	b eo NG
+beoP	b eo P
+beoT	b eo T
+beP	b e P
+beT	b e T
+beu	b eu
+beui	b eu i
+beuiK	b eu i K
+beuiL	b eu i L
+beuiM	b eu i M
+beuiN	b eu i N
+beuiNG	b eu i NG
+beuiP	b eu i P
+beuiT	b eu i T
+beuK	b eu K
+beuL	b eu L
+beuM	b eu M
+beuN	b eu N
+beuNG	b eu NG
+beuP	b eu P
+beuT	b eu T
+bi	b i
+biK	b i K
+biL	b i L
+biM	b i M
+biN	b i N
+biNG	b i NG
+biP	b i P
+biT	b i T
+bo	b o
+boK	b o K
+boL	b o L
+boM	b o M
+boN	b o N
+boNG	b o NG
+boP	b o P
+boT	b o T
+bu	b u
+buK	b u K
+buL	b u L
+buM	b u M
+buN	b u N
+buNG	b u NG
+buP	b u P
+buT	b u T
+bwa	b w a
+bwaK	b w a K
+bwaL	b w a L
+bwaM	b w a M
+bwaN	b w a N
+bwaNG	b w a NG
+bwaP	b w a P
+bwaT	b w a T
+bwe	b w e
+bweK	b w e K
+bweL	b w e L
+bweM	b w e M
+bweN	b w e N
+bweNG	b w e NG
+bweo	b w eo
+bweoK	b w eo K
+bweoL	b w eo L
+bweoM	b w eo M
+bweoN	b w eo N
+bweoNG	b w eo NG
+bweoP	b w eo P
+bweoT	b w eo T
+bweP	b w e P
+bweT	b w e T
+bwi	b w i
+bwiK	b w i K
+bwiL	b w i L
+bwiM	b w i M
+bwiN	b w i N
+bwiNG	b w i NG
+bwiP	b w i P
+bwiT	b w i T
+bya	b y a
+byaK	b y a K
+byaL	b y a L
+byaM	b y a M
+byaN	b y a N
+byaNG	b y a NG
+byaP	b y a P
+byaT	b y a T
+bye	b y e
+byeK	b y e K
+byeL	b y e L
+byeM	b y e M
+byeN	b y e N
+byeNG	b y e NG
+byeo	b y eo
+byeoK	b y eo K
+byeoL	b y eo L
+byeoM	b y eo M
+byeoN	b y eo N
+byeoNG	b y eo NG
+byeoP	b y eo P
+byeoT	b y eo T
+byeP	b y e P
+byeT	b y e T
+byo	b y o
+byoK	b y o K
+byoL	b y o L
+byoM	b y o M
+byoN	b y o N
+byoNG	b y o NG
+byoP	b y o P
+byoT	b y o T
+byu	b y u
+byuK	b y u K
+byuL	b y u L
+byuM	b y u M
+byuN	b y u N
+byuNG	b y u NG
+byuP	b y u P
+byuT	b y u T
+ch	ch
+cha	ch a
+chaK	ch a K
+chaL	ch a L
+chaM	ch a M
+chaN	ch a N
+chaNG	ch a NG
+chaP	ch a P
+chaT	ch a T
+che	ch e
+cheK	ch e K
+cheL	ch e L
+cheM	ch e M
+cheN	ch e N
+cheNG	ch e NG
+cheo	ch eo
+cheoK	ch eo K
+cheoL	ch eo L
+cheoM	ch eo M
+cheoN	ch eo N
+cheoNG	ch eo NG
+cheoP	ch eo P
+cheoT	ch eo T
+cheP	ch e P
+cheT	ch e T
+cheu	ch eu
+cheui	ch eu i
+cheuiK	ch eu i K
+cheuiL	ch eu i L
+cheuiM	ch eu i M
+cheuiN	ch eu i N
+cheuiNG	ch eu i NG
+cheuiP	ch eu i P
+cheuiT	ch eu i T
+cheuK	ch eu K
+cheuL	ch eu L
+cheuM	ch eu M
+cheuN	ch eu N
+cheuNG	ch eu NG
+cheuP	ch eu P
+cheuT	ch eu T
+chi	ch i
+chiK	ch i K
+chiL	ch i L
+chiM	ch i M
+chiN	ch i N
+chiNG	ch i NG
+chiP	ch i P
+chiT	ch i T
+cho	ch o
+choK	ch o K
+choL	ch o L
+choM	ch o M
+choN	ch o N
+choNG	ch o NG
+choP	ch o P
+choT	ch o T
+chu	ch u
+chuK	ch u K
+chuL	ch u L
+chuM	ch u M
+chuN	ch u N
+chuNG	ch u NG
+chuP	ch u P
+chuT	ch u T
+chwa	ch w a
+chwaK	ch w a K
+chwaL	ch w a L
+chwaM	ch w a M
+chwaN	ch w a N
+chwaNG	ch w a NG
+chwaP	ch w a P
+chwaT	ch w a T
+chwe	ch w e
+chweK	ch w e K
+chweL	ch w e L
+chweM	ch w e M
+chweN	ch w e N
+chweNG	ch w e NG
+chweo	ch w eo
+chweoK	ch w eo K
+chweoL	ch w eo L
+chweoM	ch w eo M
+chweoN	ch w eo N
+chweoNG	ch w eo NG
+chweoP	ch w eo P
+chweoT	ch w eo T
+chweP	ch w e P
+chweT	ch w e T
+chwi	ch w i
+chwiK	ch w i K
+chwiL	ch w i L
+chwiM	ch w i M
+chwiN	ch w i N
+chwiNG	ch w i NG
+chwiP	ch w i P
+chwiT	ch w i T
+chya	ch y a
+chyaK	ch y a K
+chyaL	ch y a L
+chyaM	ch y a M
+chyaN	ch y a N
+chyaNG	ch y a NG
+chyaP	ch y a P
+chyaT	ch y a T
+chye	ch y e
+chyeK	ch y e K
+chyeL	ch y e L
+chyeM	ch y e M
+chyeN	ch y e N
+chyeNG	ch y e NG
+chyeo	ch y eo
+chyeoK	ch y eo K
+chyeoL	ch y eo L
+chyeoM	ch y eo M
+chyeoN	ch y eo N
+chyeoNG	ch y eo NG
+chyeoP	ch y eo P
+chyeoT	ch y eo T
+chyeP	ch y e P
+chyeT	ch y e T
+chyo	ch y o
+chyoK	ch y o K
+chyoL	ch y o L
+chyoM	ch y o M
+chyoN	ch y o N
+chyoNG	ch y o NG
+chyoP	ch y o P
+chyoT	ch y o T
+chyu	ch y u
+chyuK	ch y u K
+chyuL	ch y u L
+chyuM	ch y u M
+chyuN	ch y u N
+chyuNG	ch y u NG
+chyuP	ch y u P
+chyuT	ch y u T
+d	d
+da	d a
+daK	d a K
+daL	d a L
+daM	d a M
+daN	d a N
+daNG	d a NG
+daP	d a P
+daT	d a T
+de	d e
+deK	d e K
+deL	d e L
+deM	d e M
+deN	d e N
+deNG	d e NG
+deo	d eo
+deoK	d eo K
+deoL	d eo L
+deoM	d eo M
+deoN	d eo N
+deoNG	d eo NG
+deoP	d eo P
+deoT	d eo T
+deP	d e P
+deT	d e T
+deu	d eu
+deui	d eu i
+deuiK	d eu i K
+deuiL	d eu i L
+deuiM	d eu i M
+deuiN	d eu i N
+deuiNG	d eu i NG
+deuiP	d eu i P
+deuiT	d eu i T
+deuK	d eu K
+deuL	d eu L
+deuM	d eu M
+deuN	d eu N
+deuNG	d eu NG
+deuP	d eu P
+deuT	d eu T
+di	d i
+diK	d i K
+diL	d i L
+diM	d i M
+diN	d i N
+diNG	d i NG
+diP	d i P
+diT	d i T
+do	d o
+doK	d o K
+doL	d o L
+doM	d o M
+doN	d o N
+doNG	d o NG
+doP	d o P
+doT	d o T
+du	d u
+duK	d u K
+duL	d u L
+duM	d u M
+duN	d u N
+duNG	d u NG
+duP	d u P
+duT	d u T
+dwa	d w a
+dwaK	d w a K
+dwaL	d w a L
+dwaM	d w a M
+dwaN	d w a N
+dwaNG	d w a NG
+dwaP	d w a P
+dwaT	d w a T
+dwe	d w e
+dweK	d w e K
+dweL	d w e L
+dweM	d w e M
+dweN	d w e N
+dweNG	d w e NG
+dweo	d w eo
+dweoK	d w eo K
+dweoL	d w eo L
+dweoM	d w eo M
+dweoN	d w eo N
+dweoNG	d w eo NG
+dweoP	d w eo P
+dweoT	d w eo T
+dweP	d w e P
+dweT	d w e T
+dwi	d w i
+dwiK	d w i K
+dwiL	d w i L
+dwiM	d w i M
+dwiN	d w i N
+dwiNG	d w i NG
+dwiP	d w i P
+dwiT	d w i T
+dya	d y a
+dyaK	d y a K
+dyaL	d y a L
+dyaM	d y a M
+dyaN	d y a N
+dyaNG	d y a NG
+dyaP	d y a P
+dyaT	d y a T
+dye	d y e
+dyeK	d y e K
+dyeL	d y e L
+dyeM	d y e M
+dyeN	d y e N
+dyeNG	d y e NG
+dyeo	d y eo
+dyeoK	d y eo K
+dyeoL	d y eo L
+dyeoM	d y eo M
+dyeoN	d y eo N
+dyeoNG	d y eo NG
+dyeoP	d y eo P
+dyeoT	d y eo T
+dyeP	d y e P
+dyeT	d y e T
+dyo	d y o
+dyoK	d y o K
+dyoL	d y o L
+dyoM	d y o M
+dyoN	d y o N
+dyoNG	d y o NG
+dyoP	d y o P
+dyoT	d y o T
+dyu	d y u
+dyuK	d y u K
+dyuL	d y u L
+dyuM	d y u M
+dyuN	d y u N
+dyuNG	d y u NG
+dyuP	d y u P
+dyuT	d y u T
+e	e
+eK	e K
+eL	e L
+eM	e M
+eN	e N
+eNG	e NG
+eo	eo
+eoK	eo K
+eoL	eo L
+eoM	eo M
+eoN	eo N
+eoNG	eo NG
+eoP	eo P
+eoT	eo T
+eP	e P
+eT	e T
+eu	eu
+eui	eu i
+euiK	eu i K
+euiL	eu i L
+euiM	eu i M
+euiN	eu i N
+euiNG	eu i NG
+euiP	eu i P
+euiT	eu i T
+euK	eu K
+euL	eu L
+euM	eu M
+euN	eu N
+euNG	eu NG
+euP	eu P
+euT	eu T
+f	f
+g	g
+ga	g a
+gaK	g a K
+gaL	g a L
+gaM	g a M
+gaN	g a N
+gaNG	g a NG
+gaP	g a P
+gaT	g a T
+ge	g e
+geK	g e K
+geL	g e L
+geM	g e M
+geN	g e N
+geNG	g e NG
+geo	g eo
+geoK	g eo K
+geoL	g eo L
+geoM	g eo M
+geoN	g eo N
+geoNG	g eo NG
+geoP	g eo P
+geoT	g eo T
+geP	g e P
+geT	g e T
+geu	g eu
+geui	g eu i
+geuiK	g eu i K
+geuiL	g eu i L
+geuiM	g eu i M
+geuiN	g eu i N
+geuiNG	g eu i NG
+geuiP	g eu i P
+geuiT	g eu i T
+geuK	g eu K
+geuL	g eu L
+geuM	g eu M
+geuN	g eu N
+geuNG	g eu NG
+geuP	g eu P
+geuT	g eu T
+gi	g i
+giK	g i K
+giL	g i L
+giM	g i M
+giN	g i N
+giNG	g i NG
+giP	g i P
+giT	g i T
+go	g o
+goK	g o K
+goL	g o L
+goM	g o M
+goN	g o N
+goNG	g o NG
+goP	g o P
+goT	g o T
+gu	g u
+guK	g u K
+guL	g u L
+guM	g u M
+guN	g u N
+guNG	g u NG
+guP	g u P
+guT	g u T
+gwa	g w a
+gwaK	g w a K
+gwaL	g w a L
+gwaM	g w a M
+gwaN	g w a N
+gwaNG	g w a NG
+gwaP	g w a P
+gwaT	g w a T
+gwe	g w e
+gweK	g w e K
+gweL	g w e L
+gweM	g w e M
+gweN	g w e N
+gweNG	g w e NG
+gweo	g w eo
+gweoK	g w eo K
+gweoL	g w eo L
+gweoM	g w eo M
+gweoN	g w eo N
+gweoNG	g w eo NG
+gweoP	g w eo P
+gweoT	g w eo T
+gweP	g w e P
+gweT	g w e T
+gwi	g w i
+gwiK	g w i K
+gwiL	g w i L
+gwiM	g w i M
+gwiN	g w i N
+gwiNG	g w i NG
+gwiP	g w i P
+gwiT	g w i T
+gya	g y a
+gyaK	g y a K
+gyaL	g y a L
+gyaM	g y a M
+gyaN	g y a N
+gyaNG	g y a NG
+gyaP	g y a P
+gyaT	g y a T
+gye	g y e
+gyeK	g y e K
+gyeL	g y e L
+gyeM	g y e M
+gyeN	g y e N
+gyeNG	g y e NG
+gyeo	g y eo
+gyeoK	g y eo K
+gyeoL	g y eo L
+gyeoM	g y eo M
+gyeoN	g y eo N
+gyeoNG	g y eo NG
+gyeoP	g y eo P
+gyeoT	g y eo T
+gyeP	g y e P
+gyeT	g y e T
+gyo	g y o
+gyoK	g y o K
+gyoL	g y o L
+gyoM	g y o M
+gyoN	g y o N
+gyoNG	g y o NG
+gyoP	g y o P
+gyoT	g y o T
+gyu	g y u
+gyuK	g y u K
+gyuL	g y u L
+gyuM	g y u M
+gyuN	g y u N
+gyuNG	g y u NG
+gyuP	g y u P
+gyuT	g y u T
+h	h
+ha	h a
+haK	h a K
+haL	h a L
+haM	h a M
+haN	h a N
+haNG	h a NG
+haP	h a P
+haT	h a T
+he	h e
+heK	h e K
+heL	h e L
+heM	h e M
+heN	h e N
+heNG	h e NG
+heo	h eo
+heoK	h eo K
+heoL	h eo L
+heoM	h eo M
+heoN	h eo N
+heoNG	h eo NG
+heoP	h eo P
+heoT	h eo T
+heP	h e P
+heT	h e T
+heu	h eu
+heui	h eu i
+heuiK	h eu i K
+heuiL	h eu i L
+heuiM	h eu i M
+heuiN	h eu i N
+heuiNG	h eu i NG
+heuiP	h eu i P
+heuiT	h eu i T
+heuK	h eu K
+heuL	h eu L
+heuM	h eu M
+heuN	h eu N
+heuNG	h eu NG
+heuP	h eu P
+heuT	h eu T
+hi	h i
+hiK	h i K
+hiL	h i L
+hiM	h i M
+hiN	h i N
+hiNG	h i NG
+hiP	h i P
+hiT	h i T
+ho	h o
+hoK	h o K
+hoL	h o L
+hoM	h o M
+hoN	h o N
+hoNG	h o NG
+hoP	h o P
+hoT	h o T
+hu	h u
+huK	h u K
+huL	h u L
+huM	h u M
+huN	h u N
+huNG	h u NG
+huP	h u P
+huT	h u T
+hwa	h w a
+hwaK	h w a K
+hwaL	h w a L
+hwaM	h w a M
+hwaN	h w a N
+hwaNG	h w a NG
+hwaP	h w a P
+hwaT	h w a T
+hwe	h w e
+hweK	h w e K
+hweL	h w e L
+hweM	h w e M
+hweN	h w e N
+hweNG	h w e NG
+hweo	h w eo
+hweoK	h w eo K
+hweoL	h w eo L
+hweoM	h w eo M
+hweoN	h w eo N
+hweoNG	h w eo NG
+hweoP	h w eo P
+hweoT	h w eo T
+hweP	h w e P
+hweT	h w e T
+hwi	h w i
+hwiK	h w i K
+hwiL	h w i L
+hwiM	h w i M
+hwiN	h w i N
+hwiNG	h w i NG
+hwiP	h w i P
+hwiT	h w i T
+hya	h y a
+hyaK	h y a K
+hyaL	h y a L
+hyaM	h y a M
+hyaN	h y a N
+hyaNG	h y a NG
+hyaP	h y a P
+hyaT	h y a T
+hye	h y e
+hyeK	h y e K
+hyeL	h y e L
+hyeM	h y e M
+hyeN	h y e N
+hyeNG	h y e NG
+hyeo	h y eo
+hyeoK	h y eo K
+hyeoL	h y eo L
+hyeoM	h y eo M
+hyeoN	h y eo N
+hyeoNG	h y eo NG
+hyeoP	h y eo P
+hyeoT	h y eo T
+hyeP	h y e P
+hyeT	h y e T
+hyo	h y o
+hyoK	h y o K
+hyoL	h y o L
+hyoM	h y o M
+hyoN	h y o N
+hyoNG	h y o NG
+hyoP	h y o P
+hyoT	h y o T
+hyu	h y u
+hyuK	h y u K
+hyuL	h y u L
+hyuM	h y u M
+hyuN	h y u N
+hyuNG	h y u NG
+hyuP	h y u P
+hyuT	h y u T
+i	i
+iK	i K
+iL	i L
+iM	i M
+iN	i N
+iNG	i NG
+iP	i P
+iT	i T
+j	j
+ja	j a
+jaK	j a K
+jaL	j a L
+jaM	j a M
+jaN	j a N
+jaNG	j a NG
+jaP	j a P
+jaT	j a T
+je	j e
+jeK	j e K
+jeL	j e L
+jeM	j e M
+jeN	j e N
+jeNG	j e NG
+jeo	j eo
+jeoK	j eo K
+jeoL	j eo L
+jeoM	j eo M
+jeoN	j eo N
+jeoNG	j eo NG
+jeoP	j eo P
+jeoT	j eo T
+jeP	j e P
+jeT	j e T
+jeu	j eu
+jeui	j eu i
+jeuiK	j eu i K
+jeuiL	j eu i L
+jeuiM	j eu i M
+jeuiN	j eu i N
+jeuiNG	j eu i NG
+jeuiP	j eu i P
+jeuiT	j eu i T
+jeuK	j eu K
+jeuL	j eu L
+jeuM	j eu M
+jeuN	j eu N
+jeuNG	j eu NG
+jeuP	j eu P
+jeuT	j eu T
+ji	j i
+jiK	j i K
+jiL	j i L
+jiM	j i M
+jiN	j i N
+jiNG	j i NG
+jiP	j i P
+jiT	j i T
+jj	jj
+jja	jj a
+jjaK	jj a K
+jjaL	jj a L
+jjaM	jj a M
+jjaN	jj a N
+jjaNG	jj a NG
+jjaP	jj a P
+jjaT	jj a T
+jje	jj e
+jjeK	jj e K
+jjeL	jj e L
+jjeM	jj e M
+jjeN	jj e N
+jjeNG	jj e NG
+jjeo	jj eo
+jjeoK	jj eo K
+jjeoL	jj eo L
+jjeoM	jj eo M
+jjeoN	jj eo N
+jjeoNG	jj eo NG
+jjeoP	jj eo P
+jjeoT	jj eo T
+jjeP	jj e P
+jjeT	jj e T
+jjeu	jj eu
+jjeui	jj eu i
+jjeuiK	jj eu i K
+jjeuiL	jj eu i L
+jjeuiM	jj eu i M
+jjeuiN	jj eu i N
+jjeuiNG	jj eu i NG
+jjeuiP	jj eu i P
+jjeuiT	jj eu i T
+jjeuK	jj eu K
+jjeuL	jj eu L
+jjeuM	jj eu M
+jjeuN	jj eu N
+jjeuNG	jj eu NG
+jjeuP	jj eu P
+jjeuT	jj eu T
+jji	jj i
+jjiK	jj i K
+jjiL	jj i L
+jjiM	jj i M
+jjiN	jj i N
+jjiNG	jj i NG
+jjiP	jj i P
+jjiT	jj i T
+jjo	jj o
+jjoK	jj o K
+jjoL	jj o L
+jjoM	jj o M
+jjoN	jj o N
+jjoNG	jj o NG
+jjoP	jj o P
+jjoT	jj o T
+jju	jj u
+jjuK	jj u K
+jjuL	jj u L
+jjuM	jj u M
+jjuN	jj u N
+jjuNG	jj u NG
+jjuP	jj u P
+jjuT	jj u T
+jjwa	jj w a
+jjwaK	jj w a K
+jjwaL	jj w a L
+jjwaM	jj w a M
+jjwaN	jj w a N
+jjwaNG	jj w a NG
+jjwaP	jj w a P
+jjwaT	jj w a T
+jjwe	jj w e
+jjweK	jj w e K
+jjweL	jj w e L
+jjweM	jj w e M
+jjweN	jj w e N
+jjweNG	jj w e NG
+jjweo	jj w eo
+jjweoK	jj w eo K
+jjweoL	jj w eo L
+jjweoM	jj w eo M
+jjweoN	jj w eo N
+jjweoNG	jj w eo NG
+jjweoP	jj w eo P
+jjweoT	jj w eo T
+jjweP	jj w e P
+jjweT	jj w e T
+jjwi	jj w i
+jjwiK	jj w i K
+jjwiL	jj w i L
+jjwiM	jj w i M
+jjwiN	jj w i N
+jjwiNG	jj w i NG
+jjwiP	jj w i P
+jjwiT	jj w i T
+jjya	jj y a
+jjyaK	jj y a K
+jjyaL	jj y a L
+jjyaM	jj y a M
+jjyaN	jj y a N
+jjyaNG	jj y a NG
+jjyaP	jj y a P
+jjyaT	jj y a T
+jjye	jj y e
+jjyeK	jj y e K
+jjyeL	jj y e L
+jjyeM	jj y e M
+jjyeN	jj y e N
+jjyeNG	jj y e NG
+jjyeo	jj y eo
+jjyeoK	jj y eo K
+jjyeoL	jj y eo L
+jjyeoM	jj y eo M
+jjyeoN	jj y eo N
+jjyeoNG	jj y eo NG
+jjyeoP	jj y eo P
+jjyeoT	jj y eo T
+jjyeP	jj y e P
+jjyeT	jj y e T
+jjyo	jj y o
+jjyoK	jj y o K
+jjyoL	jj y o L
+jjyoM	jj y o M
+jjyoN	jj y o N
+jjyoNG	jj y o NG
+jjyoP	jj y o P
+jjyoT	jj y o T
+jjyu	jj y u
+jjyuK	jj y u K
+jjyuL	jj y u L
+jjyuM	jj y u M
+jjyuN	jj y u N
+jjyuNG	jj y u NG
+jjyuP	jj y u P
+jjyuT	jj y u T
+jo	j o
+joK	j o K
+joL	j o L
+joM	j o M
+joN	j o N
+joNG	j o NG
+joP	j o P
+joT	j o T
+ju	j u
+juK	j u K
+juL	j u L
+juM	j u M
+juN	j u N
+juNG	j u NG
+juP	j u P
+juT	j u T
+jwa	j w a
+jwaK	j w a K
+jwaL	j w a L
+jwaM	j w a M
+jwaN	j w a N
+jwaNG	j w a NG
+jwaP	j w a P
+jwaT	j w a T
+jwe	j w e
+jweK	j w e K
+jweL	j w e L
+jweM	j w e M
+jweN	j w e N
+jweNG	j w e NG
+jweo	j w eo
+jweoK	j w eo K
+jweoL	j w eo L
+jweoM	j w eo M
+jweoN	j w eo N
+jweoNG	j w eo NG
+jweoP	j w eo P
+jweoT	j w eo T
+jweP	j w e P
+jweT	j w e T
+jwi	j w i
+jwiK	j w i K
+jwiL	j w i L
+jwiM	j w i M
+jwiN	j w i N
+jwiNG	j w i NG
+jwiP	j w i P
+jwiT	j w i T
+jya	j y a
+jyaK	j y a K
+jyaL	j y a L
+jyaM	j y a M
+jyaN	j y a N
+jyaNG	j y a NG
+jyaP	j y a P
+jyaT	j y a T
+jye	j y e
+jyeK	j y e K
+jyeL	j y e L
+jyeM	j y e M
+jyeN	j y e N
+jyeNG	j y e NG
+jyeo	j y eo
+jyeoK	j y eo K
+jyeoL	j y eo L
+jyeoM	j y eo M
+jyeoN	j y eo N
+jyeoNG	j y eo NG
+jyeoP	j y eo P
+jyeoT	j y eo T
+jyeP	j y e P
+jyeT	j y e T
+jyo	j y o
+jyoK	j y o K
+jyoL	j y o L
+jyoM	j y o M
+jyoN	j y o N
+jyoNG	j y o NG
+jyoP	j y o P
+jyoT	j y o T
+jyu	j y u
+jyuK	j y u K
+jyuL	j y u L
+jyuM	j y u M
+jyuN	j y u N
+jyuNG	j y u NG
+jyuP	j y u P
+jyuT	j y u T
+K	K
+k	k
+ka	k a
+kaK	k a K
+kaL	k a L
+kaM	k a M
+kaN	k a N
+kaNG	k a NG
+kaP	k a P
+kaT	k a T
+ke	k e
+keK	k e K
+keL	k e L
+keM	k e M
+keN	k e N
+keNG	k e NG
+keo	k eo
+keoK	k eo K
+keoL	k eo L
+keoM	k eo M
+keoN	k eo N
+keoNG	k eo NG
+keoP	k eo P
+keoT	k eo T
+keP	k e P
+keT	k e T
+keu	k eu
+keui	k eu i
+keuiK	k eu i K
+keuiL	k eu i L
+keuiM	k eu i M
+keuiN	k eu i N
+keuiNG	k eu i NG
+keuiP	k eu i P
+keuiT	k eu i T
+keuK	k eu K
+keuL	k eu L
+keuM	k eu M
+keuN	k eu N
+keuNG	k eu NG
+keuP	k eu P
+keuT	k eu T
+ki	k i
+kiK	k i K
+kiL	k i L
+kiM	k i M
+kiN	k i N
+kiNG	k i NG
+kiP	k i P
+kiT	k i T
+kk	kk
+kka	kk a
+kkaK	kk a K
+kkaL	kk a L
+kkaM	kk a M
+kkaN	kk a N
+kkaNG	kk a NG
+kkaP	kk a P
+kkaT	kk a T
+kke	kk e
+kkeK	kk e K
+kkeL	kk e L
+kkeM	kk e M
+kkeN	kk e N
+kkeNG	kk e NG
+kkeo	kk eo
+kkeoK	kk eo K
+kkeoL	kk eo L
+kkeoM	kk eo M
+kkeoN	kk eo N
+kkeoNG	kk eo NG
+kkeoP	kk eo P
+kkeoT	kk eo T
+kkeP	kk e P
+kkeT	kk e T
+kkeu	kk eu
+kkeui	kk eu i
+kkeuiK	kk eu i K
+kkeuiL	kk eu i L
+kkeuiM	kk eu i M
+kkeuiN	kk eu i N
+kkeuiNG	kk eu i NG
+kkeuiP	kk eu i P
+kkeuiT	kk eu i T
+kkeuK	kk eu K
+kkeuL	kk eu L
+kkeuM	kk eu M
+kkeuN	kk eu N
+kkeuNG	kk eu NG
+kkeuP	kk eu P
+kkeuT	kk eu T
+kki	kk i
+kkiK	kk i K
+kkiL	kk i L
+kkiM	kk i M
+kkiN	kk i N
+kkiNG	kk i NG
+kkiP	kk i P
+kkiT	kk i T
+kko	kk o
+kkoK	kk o K
+kkoL	kk o L
+kkoM	kk o M
+kkoN	kk o N
+kkoNG	kk o NG
+kkoP	kk o P
+kkoT	kk o T
+kku	kk u
+kkuK	kk u K
+kkuL	kk u L
+kkuM	kk u M
+kkuN	kk u N
+kkuNG	kk u NG
+kkuP	kk u P
+kkuT	kk u T
+kkwa	kk w a
+kkwaK	kk w a K
+kkwaL	kk w a L
+kkwaM	kk w a M
+kkwaN	kk w a N
+kkwaNG	kk w a NG
+kkwaP	kk w a P
+kkwaT	kk w a T
+kkwe	kk w e
+kkweK	kk w e K
+kkweL	kk w e L
+kkweM	kk w e M
+kkweN	kk w e N
+kkweNG	kk w e NG
+kkweo	kk w eo
+kkweoK	kk w eo K
+kkweoL	kk w eo L
+kkweoM	kk w eo M
+kkweoN	kk w eo N
+kkweoNG	kk w eo NG
+kkweoP	kk w eo P
+kkweoT	kk w eo T
+kkweP	kk w e P
+kkweT	kk w e T
+kkwi	kk w i
+kkwiK	kk w i K
+kkwiL	kk w i L
+kkwiM	kk w i M
+kkwiN	kk w i N
+kkwiNG	kk w i NG
+kkwiP	kk w i P
+kkwiT	kk w i T
+kkya	kk y a
+kkyaK	kk y a K
+kkyaL	kk y a L
+kkyaM	kk y a M
+kkyaN	kk y a N
+kkyaNG	kk y a NG
+kkyaP	kk y a P
+kkyaT	kk y a T
+kkye	kk y e
+kkyeK	kk y e K
+kkyeL	kk y e L
+kkyeM	kk y e M
+kkyeN	kk y e N
+kkyeNG	kk y e NG
+kkyeo	kk y eo
+kkyeoK	kk y eo K
+kkyeoL	kk y eo L
+kkyeoM	kk y eo M
+kkyeoN	kk y eo N
+kkyeoNG	kk y eo NG
+kkyeoP	kk y eo P
+kkyeoT	kk y eo T
+kkyeP	kk y e P
+kkyeT	kk y e T
+kkyo	kk y o
+kkyoK	kk y o K
+kkyoL	kk y o L
+kkyoM	kk y o M
+kkyoN	kk y o N
+kkyoNG	kk y o NG
+kkyoP	kk y o P
+kkyoT	kk y o T
+kkyu	kk y u
+kkyuK	kk y u K
+kkyuL	kk y u L
+kkyuM	kk y u M
+kkyuN	kk y u N
+kkyuNG	kk y u NG
+kkyuP	kk y u P
+kkyuT	kk y u T
+ko	k o
+koK	k o K
+koL	k o L
+koM	k o M
+koN	k o N
+koNG	k o NG
+koP	k o P
+koT	k o T
+ku	k u
+kuK	k u K
+kuL	k u L
+kuM	k u M
+kuN	k u N
+kuNG	k u NG
+kuP	k u P
+kuT	k u T
+kwa	k w a
+kwaK	k w a K
+kwaL	k w a L
+kwaM	k w a M
+kwaN	k w a N
+kwaNG	k w a NG
+kwaP	k w a P
+kwaT	k w a T
+kwe	k w e
+kweK	k w e K
+kweL	k w e L
+kweM	k w e M
+kweN	k w e N
+kweNG	k w e NG
+kweo	k w eo
+kweoK	k w eo K
+kweoL	k w eo L
+kweoM	k w eo M
+kweoN	k w eo N
+kweoNG	k w eo NG
+kweoP	k w eo P
+kweoT	k w eo T
+kweP	k w e P
+kweT	k w e T
+kwi	k w i
+kwiK	k w i K
+kwiL	k w i L
+kwiM	k w i M
+kwiN	k w i N
+kwiNG	k w i NG
+kwiP	k w i P
+kwiT	k w i T
+kya	k y a
+kyaK	k y a K
+kyaL	k y a L
+kyaM	k y a M
+kyaN	k y a N
+kyaNG	k y a NG
+kyaP	k y a P
+kyaT	k y a T
+kye	k y e
+kyeK	k y e K
+kyeL	k y e L
+kyeM	k y e M
+kyeN	k y e N
+kyeNG	k y e NG
+kyeo	k y eo
+kyeoK	k y eo K
+kyeoL	k y eo L
+kyeoM	k y eo M
+kyeoN	k y eo N
+kyeoNG	k y eo NG
+kyeoP	k y eo P
+kyeoT	k y eo T
+kyeP	k y e P
+kyeT	k y e T
+kyo	k y o
+kyoK	k y o K
+kyoL	k y o L
+kyoM	k y o M
+kyoN	k y o N
+kyoNG	k y o NG
+kyoP	k y o P
+kyoT	k y o T
+kyu	k y u
+kyuK	k y u K
+kyuL	k y u L
+kyuM	k y u M
+kyuN	k y u N
+kyuNG	k y u NG
+kyuP	k y u P
+kyuT	k y u T
+L	L
+M	M
+m	m
+ma	m a
+maK	m a K
+maL	m a L
+maM	m a M
+maN	m a N
+maNG	m a NG
+maP	m a P
+maT	m a T
+me	m e
+meK	m e K
+meL	m e L
+meM	m e M
+meN	m e N
+meNG	m e NG
+meo	m eo
+meoK	m eo K
+meoL	m eo L
+meoM	m eo M
+meoN	m eo N
+meoNG	m eo NG
+meoP	m eo P
+meoT	m eo T
+meP	m e P
+meT	m e T
+meu	m eu
+meui	m eu i
+meuiK	m eu i K
+meuiL	m eu i L
+meuiM	m eu i M
+meuiN	m eu i N
+meuiNG	m eu i NG
+meuiP	m eu i P
+meuiT	m eu i T
+meuK	m eu K
+meuL	m eu L
+meuM	m eu M
+meuN	m eu N
+meuNG	m eu NG
+meuP	m eu P
+meuT	m eu T
+mi	m i
+miK	m i K
+miL	m i L
+miM	m i M
+miN	m i N
+miNG	m i NG
+miP	m i P
+miT	m i T
+mo	m o
+moK	m o K
+moL	m o L
+moM	m o M
+moN	m o N
+moNG	m o NG
+moP	m o P
+moT	m o T
+mu	m u
+muK	m u K
+muL	m u L
+muM	m u M
+muN	m u N
+muNG	m u NG
+muP	m u P
+muT	m u T
+mwa	m w a
+mwaK	m w a K
+mwaL	m w a L
+mwaM	m w a M
+mwaN	m w a N
+mwaNG	m w a NG
+mwaP	m w a P
+mwaT	m w a T
+mwe	m w e
+mweK	m w e K
+mweL	m w e L
+mweM	m w e M
+mweN	m w e N
+mweNG	m w e NG
+mweo	m w eo
+mweoK	m w eo K
+mweoL	m w eo L
+mweoM	m w eo M
+mweoN	m w eo N
+mweoNG	m w eo NG
+mweoP	m w eo P
+mweoT	m w eo T
+mweP	m w e P
+mweT	m w e T
+mwi	m w i
+mwiK	m w i K
+mwiL	m w i L
+mwiM	m w i M
+mwiN	m w i N
+mwiNG	m w i NG
+mwiP	m w i P
+mwiT	m w i T
+mya	m y a
+myaK	m y a K
+myaL	m y a L
+myaM	m y a M
+myaN	m y a N
+myaNG	m y a NG
+myaP	m y a P
+myaT	m y a T
+mye	m y e
+myeK	m y e K
+myeL	m y e L
+myeM	m y e M
+myeN	m y e N
+myeNG	m y e NG
+myeo	m y eo
+myeoK	m y eo K
+myeoL	m y eo L
+myeoM	m y eo M
+myeoN	m y eo N
+myeoNG	m y eo NG
+myeoP	m y eo P
+myeoT	m y eo T
+myeP	m y e P
+myeT	m y e T
+myo	m y o
+myoK	m y o K
+myoL	m y o L
+myoM	m y o M
+myoN	m y o N
+myoNG	m y o NG
+myoP	m y o P
+myoT	m y o T
+myu	m y u
+myuK	m y u K
+myuL	m y u L
+myuM	m y u M
+myuN	m y u N
+myuNG	m y u NG
+myuP	m y u P
+myuT	m y u T
+N	N
+n	n
+na	n a
+naK	n a K
+naL	n a L
+naM	n a M
+naN	n a N
+naNG	n a NG
+naP	n a P
+naT	n a T
+ne	n e
+neK	n e K
+neL	n e L
+neM	n e M
+neN	n e N
+neNG	n e NG
+neo	n eo
+neoK	n eo K
+neoL	n eo L
+neoM	n eo M
+neoN	n eo N
+neoNG	n eo NG
+neoP	n eo P
+neoT	n eo T
+neP	n e P
+neT	n e T
+neu	n eu
+neui	n eu i
+neuiK	n eu i K
+neuiL	n eu i L
+neuiM	n eu i M
+neuiN	n eu i N
+neuiNG	n eu i NG
+neuiP	n eu i P
+neuiT	n eu i T
+neuK	n eu K
+neuL	n eu L
+neuM	n eu M
+neuN	n eu N
+neuNG	n eu NG
+neuP	n eu P
+neuT	n eu T
+NG	NG
+ni	n i
+niK	n i K
+niL	n i L
+niM	n i M
+niN	n i N
+niNG	n i NG
+niP	n i P
+niT	n i T
+no	n o
+noK	n o K
+noL	n o L
+noM	n o M
+noN	n o N
+noNG	n o NG
+noP	n o P
+noT	n o T
+nu	n u
+nuK	n u K
+nuL	n u L
+nuM	n u M
+nuN	n u N
+nuNG	n u NG
+nuP	n u P
+nuT	n u T
+nwa	n w a
+nwaK	n w a K
+nwaL	n w a L
+nwaM	n w a M
+nwaN	n w a N
+nwaNG	n w a NG
+nwaP	n w a P
+nwaT	n w a T
+nwe	n w e
+nweK	n w e K
+nweL	n w e L
+nweM	n w e M
+nweN	n w e N
+nweNG	n w e NG
+nweo	n w eo
+nweoK	n w eo K
+nweoL	n w eo L
+nweoM	n w eo M
+nweoN	n w eo N
+nweoNG	n w eo NG
+nweoP	n w eo P
+nweoT	n w eo T
+nweP	n w e P
+nweT	n w e T
+nwi	n w i
+nwiK	n w i K
+nwiL	n w i L
+nwiM	n w i M
+nwiN	n w i N
+nwiNG	n w i NG
+nwiP	n w i P
+nwiT	n w i T
+nya	n y a
+nyaK	n y a K
+nyaL	n y a L
+nyaM	n y a M
+nyaN	n y a N
+nyaNG	n y a NG
+nyaP	n y a P
+nyaT	n y a T
+nye	n y e
+nyeK	n y e K
+nyeL	n y e L
+nyeM	n y e M
+nyeN	n y e N
+nyeNG	n y e NG
+nyeo	n y eo
+nyeoK	n y eo K
+nyeoL	n y eo L
+nyeoM	n y eo M
+nyeoN	n y eo N
+nyeoNG	n y eo NG
+nyeoP	n y eo P
+nyeoT	n y eo T
+nyeP	n y e P
+nyeT	n y e T
+nyo	n y o
+nyoK	n y o K
+nyoL	n y o L
+nyoM	n y o M
+nyoN	n y o N
+nyoNG	n y o NG
+nyoP	n y o P
+nyoT	n y o T
+nyu	n y u
+nyuK	n y u K
+nyuL	n y u L
+nyuM	n y u M
+nyuN	n y u N
+nyuNG	n y u NG
+nyuP	n y u P
+nyuT	n y u T
+o	o
+oK	o K
+oL	o L
+oM	o M
+oN	o N
+oNG	o NG
+oP	o P
+oT	o T
+P	P
+p	p
+pa	p a
+paK	p a K
+paL	p a L
+paM	p a M
+paN	p a N
+paNG	p a NG
+paP	p a P
+paT	p a T
+pe	p e
+peK	p e K
+peL	p e L
+peM	p e M
+peN	p e N
+peNG	p e NG
+peo	p eo
+peoK	p eo K
+peoL	p eo L
+peoM	p eo M
+peoN	p eo N
+peoNG	p eo NG
+peoP	p eo P
+peoT	p eo T
+peP	p e P
+peT	p e T
+peu	p eu
+peui	p eu i
+peuiK	p eu i K
+peuiL	p eu i L
+peuiM	p eu i M
+peuiN	p eu i N
+peuiNG	p eu i NG
+peuiP	p eu i P
+peuiT	p eu i T
+peuK	p eu K
+peuL	p eu L
+peuM	p eu M
+peuN	p eu N
+peuNG	p eu NG
+peuP	p eu P
+peuT	p eu T
+pi	p i
+piK	p i K
+piL	p i L
+piM	p i M
+piN	p i N
+piNG	p i NG
+piP	p i P
+piT	p i T
+po	p o
+poK	p o K
+poL	p o L
+poM	p o M
+poN	p o N
+poNG	p o NG
+poP	p o P
+poT	p o T
+pp	pp
+ppa	pp a
+ppaK	pp a K
+ppaL	pp a L
+ppaM	pp a M
+ppaN	pp a N
+ppaNG	pp a NG
+ppaP	pp a P
+ppaT	pp a T
+ppe	pp e
+ppeK	pp e K
+ppeL	pp e L
+ppeM	pp e M
+ppeN	pp e N
+ppeNG	pp e NG
+ppeo	pp eo
+ppeoK	pp eo K
+ppeoL	pp eo L
+ppeoM	pp eo M
+ppeoN	pp eo N
+ppeoNG	pp eo NG
+ppeoP	pp eo P
+ppeoT	pp eo T
+ppeP	pp e P
+ppeT	pp e T
+ppeu	pp eu
+ppeui	pp eu i
+ppeuiK	pp eu i K
+ppeuiL	pp eu i L
+ppeuiM	pp eu i M
+ppeuiN	pp eu i N
+ppeuiNG	pp eu i NG
+ppeuiP	pp eu i P
+ppeuiT	pp eu i T
+ppeuK	pp eu K
+ppeuL	pp eu L
+ppeuM	pp eu M
+ppeuN	pp eu N
+ppeuNG	pp eu NG
+ppeuP	pp eu P
+ppeuT	pp eu T
+ppi	pp i
+ppiK	pp i K
+ppiL	pp i L
+ppiM	pp i M
+ppiN	pp i N
+ppiNG	pp i NG
+ppiP	pp i P
+ppiT	pp i T
+ppo	pp o
+ppoK	pp o K
+ppoL	pp o L
+ppoM	pp o M
+ppoN	pp o N
+ppoNG	pp o NG
+ppoP	pp o P
+ppoT	pp o T
+ppu	pp u
+ppuK	pp u K
+ppuL	pp u L
+ppuM	pp u M
+ppuN	pp u N
+ppuNG	pp u NG
+ppuP	pp u P
+ppuT	pp u T
+ppwa	pp w a
+ppwaK	pp w a K
+ppwaL	pp w a L
+ppwaM	pp w a M
+ppwaN	pp w a N
+ppwaNG	pp w a NG
+ppwaP	pp w a P
+ppwaT	pp w a T
+ppwe	pp w e
+ppweK	pp w e K
+ppweL	pp w e L
+ppweM	pp w e M
+ppweN	pp w e N
+ppweNG	pp w e NG
+ppweo	pp w eo
+ppweoK	pp w eo K
+ppweoL	pp w eo L
+ppweoM	pp w eo M
+ppweoN	pp w eo N
+ppweoNG	pp w eo NG
+ppweoP	pp w eo P
+ppweoT	pp w eo T
+ppweP	pp w e P
+ppweT	pp w e T
+ppwi	pp w i
+ppwiK	pp w i K
+ppwiL	pp w i L
+ppwiM	pp w i M
+ppwiN	pp w i N
+ppwiNG	pp w i NG
+ppwiP	pp w i P
+ppwiT	pp w i T
+ppya	pp y a
+ppyaK	pp y a K
+ppyaL	pp y a L
+ppyaM	pp y a M
+ppyaN	pp y a N
+ppyaNG	pp y a NG
+ppyaP	pp y a P
+ppyaT	pp y a T
+ppye	pp y e
+ppyeK	pp y e K
+ppyeL	pp y e L
+ppyeM	pp y e M
+ppyeN	pp y e N
+ppyeNG	pp y e NG
+ppyeo	pp y eo
+ppyeoK	pp y eo K
+ppyeoL	pp y eo L
+ppyeoM	pp y eo M
+ppyeoN	pp y eo N
+ppyeoNG	pp y eo NG
+ppyeoP	pp y eo P
+ppyeoT	pp y eo T
+ppyeP	pp y e P
+ppyeT	pp y e T
+ppyo	pp y o
+ppyoK	pp y o K
+ppyoL	pp y o L
+ppyoM	pp y o M
+ppyoN	pp y o N
+ppyoNG	pp y o NG
+ppyoP	pp y o P
+ppyoT	pp y o T
+ppyu	pp y u
+ppyuK	pp y u K
+ppyuL	pp y u L
+ppyuM	pp y u M
+ppyuN	pp y u N
+ppyuNG	pp y u NG
+ppyuP	pp y u P
+ppyuT	pp y u T
+pu	p u
+puK	p u K
+puL	p u L
+puM	p u M
+puN	p u N
+puNG	p u NG
+puP	p u P
+puT	p u T
+pwa	p w a
+pwaK	p w a K
+pwaL	p w a L
+pwaM	p w a M
+pwaN	p w a N
+pwaNG	p w a NG
+pwaP	p w a P
+pwaT	p w a T
+pwe	p w e
+pweK	p w e K
+pweL	p w e L
+pweM	p w e M
+pweN	p w e N
+pweNG	p w e NG
+pweo	p w eo
+pweoK	p w eo K
+pweoL	p w eo L
+pweoM	p w eo M
+pweoN	p w eo N
+pweoNG	p w eo NG
+pweoP	p w eo P
+pweoT	p w eo T
+pweP	p w e P
+pweT	p w e T
+pwi	p w i
+pwiK	p w i K
+pwiL	p w i L
+pwiM	p w i M
+pwiN	p w i N
+pwiNG	p w i NG
+pwiP	p w i P
+pwiT	p w i T
+pya	p y a
+pyaK	p y a K
+pyaL	p y a L
+pyaM	p y a M
+pyaN	p y a N
+pyaNG	p y a NG
+pyaP	p y a P
+pyaT	p y a T
+pye	p y e
+pyeK	p y e K
+pyeL	p y e L
+pyeM	p y e M
+pyeN	p y e N
+pyeNG	p y e NG
+pyeo	p y eo
+pyeoK	p y eo K
+pyeoL	p y eo L
+pyeoM	p y eo M
+pyeoN	p y eo N
+pyeoNG	p y eo NG
+pyeoP	p y eo P
+pyeoT	p y eo T
+pyeP	p y e P
+pyeT	p y e T
+pyo	p y o
+pyoK	p y o K
+pyoL	p y o L
+pyoM	p y o M
+pyoN	p y o N
+pyoNG	p y o NG
+pyoP	p y o P
+pyoT	p y o T
+pyu	p y u
+pyuK	p y u K
+pyuL	p y u L
+pyuM	p y u M
+pyuN	p y u N
+pyuNG	p y u NG
+pyuP	p y u P
+pyuT	p y u T
+r	r
+ra	r a
+raK	r a K
+raL	r a L
+raM	r a M
+raN	r a N
+raNG	r a NG
+raP	r a P
+raT	r a T
+re	r e
+reK	r e K
+reL	r e L
+reM	r e M
+reN	r e N
+reNG	r e NG
+reo	r eo
+reoK	r eo K
+reoL	r eo L
+reoM	r eo M
+reoN	r eo N
+reoNG	r eo NG
+reoP	r eo P
+reoT	r eo T
+reP	r e P
+reT	r e T
+reu	r eu
+reui	r eu i
+reuiK	r eu i K
+reuiL	r eu i L
+reuiM	r eu i M
+reuiN	r eu i N
+reuiNG	r eu i NG
+reuiP	r eu i P
+reuiT	r eu i T
+reuK	r eu K
+reuL	r eu L
+reuM	r eu M
+reuN	r eu N
+reuNG	r eu NG
+reuP	r eu P
+reuT	r eu T
+ri	r i
+riK	r i K
+riL	r i L
+riM	r i M
+riN	r i N
+riNG	r i NG
+riP	r i P
+riT	r i T
+ro	r o
+roK	r o K
+roL	r o L
+roM	r o M
+roN	r o N
+roNG	r o NG
+roP	r o P
+roT	r o T
+RR	RR
+ru	r u
+ruK	r u K
+ruL	r u L
+ruM	r u M
+ruN	r u N
+ruNG	r u NG
+ruP	r u P
+ruT	r u T
+rwa	r w a
+rwaK	r w a K
+rwaL	r w a L
+rwaM	r w a M
+rwaN	r w a N
+rwaNG	r w a NG
+rwaP	r w a P
+rwaT	r w a T
+rwe	r w e
+rweK	r w e K
+rweL	r w e L
+rweM	r w e M
+rweN	r w e N
+rweNG	r w e NG
+rweo	r w eo
+rweoK	r w eo K
+rweoL	r w eo L
+rweoM	r w eo M
+rweoN	r w eo N
+rweoNG	r w eo NG
+rweoP	r w eo P
+rweoT	r w eo T
+rweP	r w e P
+rweT	r w e T
+rwi	r w i
+rwiK	r w i K
+rwiL	r w i L
+rwiM	r w i M
+rwiN	r w i N
+rwiNG	r w i NG
+rwiP	r w i P
+rwiT	r w i T
+rya	r y a
+ryaK	r y a K
+ryaL	r y a L
+ryaM	r y a M
+ryaN	r y a N
+ryaNG	r y a NG
+ryaP	r y a P
+ryaT	r y a T
+rye	r y e
+ryeK	r y e K
+ryeL	r y e L
+ryeM	r y e M
+ryeN	r y e N
+ryeNG	r y e NG
+ryeo	r y eo
+ryeoK	r y eo K
+ryeoL	r y eo L
+ryeoM	r y eo M
+ryeoN	r y eo N
+ryeoNG	r y eo NG
+ryeoP	r y eo P
+ryeoT	r y eo T
+ryeP	r y e P
+ryeT	r y e T
+ryo	r y o
+ryoK	r y o K
+ryoL	r y o L
+ryoM	r y o M
+ryoN	r y o N
+ryoNG	r y o NG
+ryoP	r y o P
+ryoT	r y o T
+ryu	r y u
+ryuK	r y u K
+ryuL	r y u L
+ryuM	r y u M
+ryuN	r y u N
+ryuNG	r y u NG
+ryuP	r y u P
+ryuT	r y u T
+s	s
+sa	s a
+saK	s a K
+saL	s a L
+saM	s a M
+saN	s a N
+saNG	s a NG
+saP	s a P
+saT	s a T
+se	s e
+seK	s e K
+seL	s e L
+seM	s e M
+seN	s e N
+seNG	s e NG
+seo	s eo
+seoK	s eo K
+seoL	s eo L
+seoM	s eo M
+seoN	s eo N
+seoNG	s eo NG
+seoP	s eo P
+seoT	s eo T
+seP	s e P
+seT	s e T
+seu	s eu
+seui	s eu i
+seuiK	s eu i K
+seuiL	s eu i L
+seuiM	s eu i M
+seuiN	s eu i N
+seuiNG	s eu i NG
+seuiP	s eu i P
+seuiT	s eu i T
+seuK	s eu K
+seuL	s eu L
+seuM	s eu M
+seuN	s eu N
+seuNG	s eu NG
+seuP	s eu P
+seuT	s eu T
+si	s i
+siK	s i K
+siL	s i L
+siM	s i M
+siN	s i N
+siNG	s i NG
+siP	s i P
+siT	s i T
+so	s o
+soK	s o K
+soL	s o L
+soM	s o M
+soN	s o N
+soNG	s o NG
+soP	s o P
+soT	s o T
+ss	ss
+ssa	ss a
+ssaK	ss a K
+ssaL	ss a L
+ssaM	ss a M
+ssaN	ss a N
+ssaNG	ss a NG
+ssaP	ss a P
+ssaT	ss a T
+sse	ss e
+sseK	ss e K
+sseL	ss e L
+sseM	ss e M
+sseN	ss e N
+sseNG	ss e NG
+sseo	ss eo
+sseoK	ss eo K
+sseoL	ss eo L
+sseoM	ss eo M
+sseoN	ss eo N
+sseoNG	ss eo NG
+sseoP	ss eo P
+sseoT	ss eo T
+sseP	ss e P
+sseT	ss e T
+sseu	ss eu
+sseui	ss eu i
+sseuiK	ss eu i K
+sseuiL	ss eu i L
+sseuiM	ss eu i M
+sseuiN	ss eu i N
+sseuiNG	ss eu i NG
+sseuiP	ss eu i P
+sseuiT	ss eu i T
+sseuK	ss eu K
+sseuL	ss eu L
+sseuM	ss eu M
+sseuN	ss eu N
+sseuNG	ss eu NG
+sseuP	ss eu P
+sseuT	ss eu T
+ssi	ss i
+ssiK	ss i K
+ssiL	ss i L
+ssiM	ss i M
+ssiN	ss i N
+ssiNG	ss i NG
+ssiP	ss i P
+ssiT	ss i T
+sso	ss o
+ssoK	ss o K
+ssoL	ss o L
+ssoM	ss o M
+ssoN	ss o N
+ssoNG	ss o NG
+ssoP	ss o P
+ssoT	ss o T
+ssu	ss u
+ssuK	ss u K
+ssuL	ss u L
+ssuM	ss u M
+ssuN	ss u N
+ssuNG	ss u NG
+ssuP	ss u P
+ssuT	ss u T
+sswa	ss w a
+sswaK	ss w a K
+sswaL	ss w a L
+sswaM	ss w a M
+sswaN	ss w a N
+sswaNG	ss w a NG
+sswaP	ss w a P
+sswaT	ss w a T
+sswe	ss w e
+ssweK	ss w e K
+ssweL	ss w e L
+ssweM	ss w e M
+ssweN	ss w e N
+ssweNG	ss w e NG
+ssweo	ss w eo
+ssweoK	ss w eo K
+ssweoL	ss w eo L
+ssweoM	ss w eo M
+ssweoN	ss w eo N
+ssweoNG	ss w eo NG
+ssweoP	ss w eo P
+ssweoT	ss w eo T
+ssweP	ss w e P
+ssweT	ss w e T
+sswi	ss w i
+sswiK	ss w i K
+sswiL	ss w i L
+sswiM	ss w i M
+sswiN	ss w i N
+sswiNG	ss w i NG
+sswiP	ss w i P
+sswiT	ss w i T
+ssya	ss y a
+ssyaK	ss y a K
+ssyaL	ss y a L
+ssyaM	ss y a M
+ssyaN	ss y a N
+ssyaNG	ss y a NG
+ssyaP	ss y a P
+ssyaT	ss y a T
+ssye	ss y e
+ssyeK	ss y e K
+ssyeL	ss y e L
+ssyeM	ss y e M
+ssyeN	ss y e N
+ssyeNG	ss y e NG
+ssyeo	ss y eo
+ssyeoK	ss y eo K
+ssyeoL	ss y eo L
+ssyeoM	ss y eo M
+ssyeoN	ss y eo N
+ssyeoNG	ss y eo NG
+ssyeoP	ss y eo P
+ssyeoT	ss y eo T
+ssyeP	ss y e P
+ssyeT	ss y e T
+ssyo	ss y o
+ssyoK	ss y o K
+ssyoL	ss y o L
+ssyoM	ss y o M
+ssyoN	ss y o N
+ssyoNG	ss y o NG
+ssyoP	ss y o P
+ssyoT	ss y o T
+ssyu	ss y u
+ssyuK	ss y u K
+ssyuL	ss y u L
+ssyuM	ss y u M
+ssyuN	ss y u N
+ssyuNG	ss y u NG
+ssyuP	ss y u P
+ssyuT	ss y u T
+su	s u
+suK	s u K
+suL	s u L
+suM	s u M
+suN	s u N
+suNG	s u NG
+suP	s u P
+suT	s u T
+swa	s w a
+swaK	s w a K
+swaL	s w a L
+swaM	s w a M
+swaN	s w a N
+swaNG	s w a NG
+swaP	s w a P
+swaT	s w a T
+swe	s w e
+sweK	s w e K
+sweL	s w e L
+sweM	s w e M
+sweN	s w e N
+sweNG	s w e NG
+sweo	s w eo
+sweoK	s w eo K
+sweoL	s w eo L
+sweoM	s w eo M
+sweoN	s w eo N
+sweoNG	s w eo NG
+sweoP	s w eo P
+sweoT	s w eo T
+sweP	s w e P
+sweT	s w e T
+swi	s w i
+swiK	s w i K
+swiL	s w i L
+swiM	s w i M
+swiN	s w i N
+swiNG	s w i NG
+swiP	s w i P
+swiT	s w i T
+sya	s y a
+syaK	s y a K
+syaL	s y a L
+syaM	s y a M
+syaN	s y a N
+syaNG	s y a NG
+syaP	s y a P
+syaT	s y a T
+sye	s y e
+syeK	s y e K
+syeL	s y e L
+syeM	s y e M
+syeN	s y e N
+syeNG	s y e NG
+syeo	s y eo
+syeoK	s y eo K
+syeoL	s y eo L
+syeoM	s y eo M
+syeoN	s y eo N
+syeoNG	s y eo NG
+syeoP	s y eo P
+syeoT	s y eo T
+syeP	s y e P
+syeT	s y e T
+syo	s y o
+syoK	s y o K
+syoL	s y o L
+syoM	s y o M
+syoN	s y o N
+syoNG	s y o NG
+syoP	s y o P
+syoT	s y o T
+syu	s y u
+syuK	s y u K
+syuL	s y u L
+syuM	s y u M
+syuN	s y u N
+syuNG	s y u NG
+syuP	s y u P
+syuT	s y u T
+T	T
+t	t
+ta	t a
+taK	t a K
+taL	t a L
+taM	t a M
+taN	t a N
+taNG	t a NG
+taP	t a P
+taT	t a T
+te	t e
+teK	t e K
+teL	t e L
+teM	t e M
+teN	t e N
+teNG	t e NG
+teo	t eo
+teoK	t eo K
+teoL	t eo L
+teoM	t eo M
+teoN	t eo N
+teoNG	t eo NG
+teoP	t eo P
+teoT	t eo T
+teP	t e P
+teT	t e T
+teu	t eu
+teui	t eu i
+teuiK	t eu i K
+teuiL	t eu i L
+teuiM	t eu i M
+teuiN	t eu i N
+teuiNG	t eu i NG
+teuiP	t eu i P
+teuiT	t eu i T
+teuK	t eu K
+teuL	t eu L
+teuM	t eu M
+teuN	t eu N
+teuNG	t eu NG
+teuP	t eu P
+teuT	t eu T
+ti	t i
+tiK	t i K
+tiL	t i L
+tiM	t i M
+tiN	t i N
+tiNG	t i NG
+tiP	t i P
+tiT	t i T
+to	t o
+toK	t o K
+toL	t o L
+toM	t o M
+toN	t o N
+toNG	t o NG
+toP	t o P
+toT	t o T
+tt	tt
+tta	tt a
+ttaK	tt a K
+ttaL	tt a L
+ttaM	tt a M
+ttaN	tt a N
+ttaNG	tt a NG
+ttaP	tt a P
+ttaT	tt a T
+tte	tt e
+tteK	tt e K
+tteL	tt e L
+tteM	tt e M
+tteN	tt e N
+tteNG	tt e NG
+tteo	tt eo
+tteoK	tt eo K
+tteoL	tt eo L
+tteoM	tt eo M
+tteoN	tt eo N
+tteoNG	tt eo NG
+tteoP	tt eo P
+tteoT	tt eo T
+tteP	tt e P
+tteT	tt e T
+tteu	tt eu
+tteui	tt eu i
+tteuiK	tt eu i K
+tteuiL	tt eu i L
+tteuiM	tt eu i M
+tteuiN	tt eu i N
+tteuiNG	tt eu i NG
+tteuiP	tt eu i P
+tteuiT	tt eu i T
+tteuK	tt eu K
+tteuL	tt eu L
+tteuM	tt eu M
+tteuN	tt eu N
+tteuNG	tt eu NG
+tteuP	tt eu P
+tteuT	tt eu T
+tti	tt i
+ttiK	tt i K
+ttiL	tt i L
+ttiM	tt i M
+ttiN	tt i N
+ttiNG	tt i NG
+ttiP	tt i P
+ttiT	tt i T
+tto	tt o
+ttoK	tt o K
+ttoL	tt o L
+ttoM	tt o M
+ttoN	tt o N
+ttoNG	tt o NG
+ttoP	tt o P
+ttoT	tt o T
+ttu	tt u
+ttuK	tt u K
+ttuL	tt u L
+ttuM	tt u M
+ttuN	tt u N
+ttuNG	tt u NG
+ttuP	tt u P
+ttuT	tt u T
+ttwa	tt w a
+ttwaK	tt w a K
+ttwaL	tt w a L
+ttwaM	tt w a M
+ttwaN	tt w a N
+ttwaNG	tt w a NG
+ttwaP	tt w a P
+ttwaT	tt w a T
+ttwe	tt w e
+ttweK	tt w e K
+ttweL	tt w e L
+ttweM	tt w e M
+ttweN	tt w e N
+ttweNG	tt w e NG
+ttweo	tt w eo
+ttweoK	tt w eo K
+ttweoL	tt w eo L
+ttweoM	tt w eo M
+ttweoN	tt w eo N
+ttweoNG	tt w eo NG
+ttweoP	tt w eo P
+ttweoT	tt w eo T
+ttweP	tt w e P
+ttweT	tt w e T
+ttwi	tt w i
+ttwiK	tt w i K
+ttwiL	tt w i L
+ttwiM	tt w i M
+ttwiN	tt w i N
+ttwiNG	tt w i NG
+ttwiP	tt w i P
+ttwiT	tt w i T
+ttya	tt y a
+ttyaK	tt y a K
+ttyaL	tt y a L
+ttyaM	tt y a M
+ttyaN	tt y a N
+ttyaNG	tt y a NG
+ttyaP	tt y a P
+ttyaT	tt y a T
+ttye	tt y e
+ttyeK	tt y e K
+ttyeL	tt y e L
+ttyeM	tt y e M
+ttyeN	tt y e N
+ttyeNG	tt y e NG
+ttyeo	tt y eo
+ttyeoK	tt y eo K
+ttyeoL	tt y eo L
+ttyeoM	tt y eo M
+ttyeoN	tt y eo N
+ttyeoNG	tt y eo NG
+ttyeoP	tt y eo P
+ttyeoT	tt y eo T
+ttyeP	tt y e P
+ttyeT	tt y e T
+ttyo	tt y o
+ttyoK	tt y o K
+ttyoL	tt y o L
+ttyoM	tt y o M
+ttyoN	tt y o N
+ttyoNG	tt y o NG
+ttyoP	tt y o P
+ttyoT	tt y o T
+ttyu	tt y u
+ttyuK	tt y u K
+ttyuL	tt y u L
+ttyuM	tt y u M
+ttyuN	tt y u N
+ttyuNG	tt y u NG
+ttyuP	tt y u P
+ttyuT	tt y u T
+tu	t u
+tuK	t u K
+tuL	t u L
+tuM	t u M
+tuN	t u N
+tuNG	t u NG
+tuP	t u P
+tuT	t u T
+twa	t w a
+twaK	t w a K
+twaL	t w a L
+twaM	t w a M
+twaN	t w a N
+twaNG	t w a NG
+twaP	t w a P
+twaT	t w a T
+twe	t w e
+tweK	t w e K
+tweL	t w e L
+tweM	t w e M
+tweN	t w e N
+tweNG	t w e NG
+tweo	t w eo
+tweoK	t w eo K
+tweoL	t w eo L
+tweoM	t w eo M
+tweoN	t w eo N
+tweoNG	t w eo NG
+tweoP	t w eo P
+tweoT	t w eo T
+tweP	t w e P
+tweT	t w e T
+twi	t w i
+twiK	t w i K
+twiL	t w i L
+twiM	t w i M
+twiN	t w i N
+twiNG	t w i NG
+twiP	t w i P
+twiT	t w i T
+tya	t y a
+tyaK	t y a K
+tyaL	t y a L
+tyaM	t y a M
+tyaN	t y a N
+tyaNG	t y a NG
+tyaP	t y a P
+tyaT	t y a T
+tye	t y e
+tyeK	t y e K
+tyeL	t y e L
+tyeM	t y e M
+tyeN	t y e N
+tyeNG	t y e NG
+tyeo	t y eo
+tyeoK	t y eo K
+tyeoL	t y eo L
+tyeoM	t y eo M
+tyeoN	t y eo N
+tyeoNG	t y eo NG
+tyeoP	t y eo P
+tyeoT	t y eo T
+tyeP	t y e P
+tyeT	t y e T
+tyo	t y o
+tyoK	t y o K
+tyoL	t y o L
+tyoM	t y o M
+tyoN	t y o N
+tyoNG	t y o NG
+tyoP	t y o P
+tyoT	t y o T
+tyu	t y u
+tyuK	t y u K
+tyuL	t y u L
+tyuM	t y u M
+tyuN	t y u N
+tyuNG	t y u NG
+tyuP	t y u P
+tyuT	t y u T
+u	u
+uK	u K
+uL	u L
+uM	u M
+uN	u N
+uNG	u NG
+uP	u P
+uT	u T
+v	v
+w	w
+wa	w a
+waK	w a K
+waL	w a L
+waM	w a M
+waN	w a N
+waNG	w a NG
+waP	w a P
+waT	w a T
+we	w e
+weK	w e K
+weL	w e L
+weM	w e M
+weN	w e N
+weNG	w e NG
+weo	w eo
+weoK	w eo K
+weoL	w eo L
+weoM	w eo M
+weoN	w eo N
+weoNG	w eo NG
+weoP	w eo P
+weoT	w eo T
+weP	w e P
+weT	w e T
+wi	w i
+wiK	w i K
+wiL	w i L
+wiM	w i M
+wiN	w i N
+wiNG	w i NG
+wiP	w i P
+wiT	w i T
+y	y
+ya	y a
+yaK	y a K
+yaL	y a L
+yaM	y a M
+yaN	y a N
+yaNG	y a NG
+yaP	y a P
+yaT	y a T
+ye	y e
+yeK	y e K
+yeL	y e L
+yeM	y e M
+yeN	y e N
+yeNG	y e NG
+yeo	y eo
+yeoK	y eo K
+yeoL	y eo L
+yeoM	y eo M
+yeoN	y eo N
+yeoNG	y eo NG
+yeoP	y eo P
+yeoT	y eo T
+yeP	y e P
+yeT	y e T
+yo	y o
+yoK	y o K
+yoL	y o L
+yoM	y o M
+yoN	y o N
+yoNG	y o NG
+yoP	y o P
+yoT	y o T
+yu	y u
+yuK	y u K
+yuL	y u L
+yuM	y u M
+yuN	y u N
+yuNG	y u NG
+yuP	y u P
+yuT	y u T
+z	z
