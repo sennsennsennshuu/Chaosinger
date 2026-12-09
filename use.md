@@ -6,7 +6,7 @@
 
 1. **版本与状态硬隔离**：配置、特征缓存、检查点与乐谱统一声明 `schema_version: 3`，模型内置持久化标量 `_chaosinger_contract_revision = 3`，ONNX 部署接口标识为 `chaosinger.v3.onnx.v1`。状态空间采用 `basics/contract.py` 定义的唯一 **32 维物理状态**（移除旧版四声区 `registration` 与 10 条无标签主观控制轴，严禁读取 `analyzer.onnx` 中未训练的空输出头），任何 `v2` 旧权重、19 维旧缓存与历史迁移参数均被严格拒绝。
 2. **唯一正式模型规格**：`hidden_size: 768`、`num_heads: 12`、`ffn_multiplier: 4`、`encoder_layers: 8`、`state_layers: 4`、`phonator_layers: 12`、`flow_layers: 8`，全部层独立权重。按 500 唯一音素 ID、20 歌手、3 语言基准计数，`Variance` 为 `588,776,525` 参数，`Acoustic` 为 `605,877,784` 参数，合计 `1,194,654,309` 参数（约 `1.195B`）。取消 512d、XL 分档及本机 8GB 训练折衷档，正式训练面向云端 RTX 5090 32GB 或多卡 DDP。
-3. **只读输入与 `artifacts/` 产物隔离**：`../v2` 保持只读归档零改动；本项目 `data/full_label`、`data/no_label` 与 `checkpoints/`（含冻结 PC-NSF 声码器、RMVPE、`checkpoints/vr` 谐波/非周期分离模型、两张分析 ONNX 与 `vocal2midi2` 自动标注模型）仅作为只读输入；所有生成的特征缓存、自动标注切片、训练检查点、门禁报告与导出声库包**只允许写入 `artifacts/`**。
+3. **只读输入与 `artifacts/` 产物隔离**：`../v2` 保持只读归档零改动；本项目 `data/full_label`、`data/no_label` 与 `checkpoints/`（含冻结 PC-NSF 声码器、RMVPE、`checkpoints/vr` 谐波/非周期分离模型、两张分析 ONNX 与 `vocal2midi2` 自动标注模型）仅作为只读输入；二值化特征缓存写入 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅用于存放训练完成的检查点、导出声库与权重。
 
 ## 2. 环境准备、原生运行库与本地总门禁
 
@@ -25,9 +25,9 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 python3.12 -B -m scripts.setup_env --python python3.12
 ```
 
-### 2.2 准备无标签轨 `llama.cpp (b9453)` 原生运行库
+### 2.2 准备无标签轨 `llama.cpp` 原生运行库
 
-无标签纯音频自动标注中的 `Qwen3-ASR-1.7B-dml` GGUF 解码依赖固定版本 `checkpoints/vocal2midi2/llama_runtime` 原生共享库。首次使用自动标注前显式执行一次构建/拉取（Linux 低内存或无卡环境保持 `--build-jobs 1` 防止编译被杀）：
+无标签纯音频自动标注中的 `Qwen3-ASR-1.7B-dml` GGUF 解码依赖 `checkpoints/vocal2midi2/llama_runtime` 原生共享库。首次使用自动标注前显式执行一次构建/拉取（Linux 低内存或无卡环境保持 `--build-jobs 1` 防止编译被杀）：
 
 ```powershell
 ./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir checkpoints/vocal2midi2/llama_runtime --build-jobs 1
@@ -59,7 +59,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 - **音高、VR 高频谐噪分离与生理构音观测策略**：两轨的连续线性 `F0` 与基础 `voiced` 一律由 `RMVPE` 提取；32 维状态中的 8 维高频标签 `hf_harmonic_db_0..3` 与 `hf_aperiodic_db_0..3`（`6-20 kHz` 四子带，以及 150 ms 起音中的高频谐噪差）统一由 `checkpoints/vr`（`CascadedNet`）分离出的 `harmonic` 与 `aperiodic` 两轨直接按同频段 STFT 计算（接口、32 维契约哈希与导出格式保持不变）；保留 `analyzer.onnx` 负责其独有的 `egg_contact_quotient` 与 4 轴口腔相对动作投影（含双唇净开度加权及圆唇闭合扣减）及 `{-1, 0, +1}` 极性标签，`pitch.onnx` 负责周期清晰度辅助门控。原始 WAV 默认要求单声道；多声道录音仅在来源显式配置 `channel_policy: mean` 时于读入阶段等权转单声道再重采样，不改写原文件。
 - **全局音素与跨语种合并音素组**：
   - `dictionaries` 按语种（`zh`、`ja`、`en`、`nan`）绑定单个词典或同语种扩展词典列表（英语仅使用 `dictionaries/dictionary-en.txt`，`EP/GS/VF` 作为全局符号写入 `global_phonemes: [AP, SP, EP, GS, VF]`；跨语种合并音素精简为 4 组）。
-  - `global_phonemes`（默认 `[AP, SP]`）在词表中不带语种前缀，全语种共享同一全局 Token ID。
+  - `global_phonemes`（`[AP, SP, EP, GS, VF]`）在词表中不带语种前缀，全语种共享同一全局 Token ID。
   - `merged_phoneme_groups`（兼容 `lang/phone` 与 `lang:phone`）通过并查集传递闭包将跨语种等价音素映射到**同一个共享正整数 ID**，同时保留句级 `language_id` 区分语种韵律。`<pad>` 独占 `0`，模型 Embedding 行数严格按去重后的 `vocab_size = len(set(vocabulary.values()))` 构造。
 
 ### 3.2 扫描与批量登记数据来源
@@ -73,8 +73,8 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 # 批量登记无标签轨待注册目录（不带 --apply 为只读预览；加 --apply 正式落盘）
 ./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode no_label --language zh --speaker-template 'source:{dataset_name}' --stage pretrain --apply
 
-# 使用 dataset.yaml 内置模板登记指定完整标注目录，并允许参与预训练与精调
-./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode full_label --dataset-name opencpop --metadata-template opencpop --stage pretrain --stage finetune --quality-tier high --apply
+# 登记指定完整标注目录（默认参与预训练与精调）
+./env/Scripts/python.exe -B -m scripts.register_datasets --label-mode full_label --dataset-name opencpop --speaker opencpop --language zh --stage pretrain --stage finetune --apply
 ```
 
 | `scripts.register_datasets` 参数 | 说明 |
@@ -86,7 +86,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 | `--language` | 显式语种（`zh`、`ja`、`en`），也可由 `--metadata-template` 提供。 |
 | `--metadata-template` | 复用 `configs/dataset.yaml` 中 `registration_templates` 下的身份、语种与歌曲分组规则。 |
 | `--stage` | 可重复，`pretrain` 或 `finetune`（默认 `pretrain`）。 |
-| `--quality-tier` | `standard`（默认，仅预训练准入）或 `high`（可准入精调）。 |
+| `--stage`（默认） | `full_label` 默认参与 `pretrain` 与 `finetune`；`no_label` 仅允许 `pretrain`。 |
 | `--apply` | 校验通过后原子替换 YAML；省略时仅输出 JSON 预览结果。 |
 
 ### 3.3 生成预训练与精调二值特征缓存

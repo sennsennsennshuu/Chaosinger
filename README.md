@@ -26,7 +26,7 @@ flowchart TB
     FULL["完整标注轨 data/full_label<br/>transcriptions.csv + wavs/"]
     RAW["无标签纯音频轨 data/no_label<br/>原始干声 wavs/"]
     V2M["无标签预处理流水线（Vocal2Midi 2.0）<br/>整曲纯线性 LUFS 对齐 -> 12-36s 呼吸前/长静音灵活切片<br/>-> Qwen3-ASR / G2P -> TiFA 对齐 -> GAME 离散音符"]
-    DICT["跨语种词表策略（configs/dataset.yaml）<br/>global_phonemes（AP/SP）+ merged_phoneme_groups<br/>并查集共享唯一 Token ID"]
+    DICT["跨语种词表策略（configs/dataset.yaml）<br/>global_phonemes（AP/SP/EP/GS/VF）+ merged_phoneme_groups<br/>并查集共享唯一 Token ID"]
     RMVPE["RMVPE 音高提取<br/>两轨唯一连续线性 F0 与基础 voiced"]
     VRSEP["VR 谐波/非周期分离（checkpoints/vr）<br/>harmonic / aperiodic 两轨同频段 STFT<br/>-> 6-20 kHz 八维高频实声与气声能量（dB）"]
     ANALYZER["外部物理与构音分析器（仅准备与监督）<br/>analyzer.onnx（独有接触商与构音观测）+ pitch.onnx（周期置信）<br/>-> 口腔动作直接投影（R3MOE 净唇距加权与圆唇闭合扣减）及三值极性"]
@@ -94,7 +94,7 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 ## 仓库边界（请先阅读）
 
 - 本仓库只公开**源码、词典文本与配置示例**，**不发布任何训练语料、原始音频、预训练底模、自训检查点、导出的 ONNX 声库包或二进制 wheel / 运行库归档**。
-- `data/`、`checkpoints/` 与 `artifacts/` 在公开仓库中仅保留目录结构占位（`.gitkeep`）；所有生成缓存、检查点、门禁报告与导出产物统一写入 `artifacts/`，不污染原始输入目录。
+- `data/`、`checkpoints/` 与 `artifacts/` 在公开仓库中仅保留目录结构占位（`.gitkeep`）；二值化特征缓存写入 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅用于存放训练完成的检查点、导出声库与权重，不污染原始输入目录。
 - 因此 **fresh clone 不能直接训练或直接合成歌声**。在未按本文准备好 Python 环境、原生共享库、外部冻结输入模型与自训权重前，仓库仅可用于源码审计、配置契约校验与小结构单元测试。
 - `schema_version=3`、模型持久化标量 `_chaosinger_contract_revision=3` 与部署接口 `chaosinger.v3.onnx.v1` 执行严格版本隔离：任何旧版 `v2` 权重、19 维旧状态缓存或未声明字段均会被直接拒绝，不提供静默降级或 `UNK` 未知音素替换。
 
@@ -134,9 +134,9 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 - **防“响度等于张嘴”伪相关的成对增益解耦**：`ACO` 训练以 `25%` 概率执行上限 `3 dB` 的同录音固定构音增益成对干预，在保持构音投影与音高不变的条件下监督 `Mel` 的对应增益变化，抑制模型将呼吸声压与张嘴开度混为同一自由度（推理与导出图不引入任何随机扰动）。
 - **直观单轴别名 `mouth_opening`**：乐谱 `state` 支持用 `mouth_opening` 直接覆盖 `jaw_lip_aperture`（二者互斥）。默认按 `signed` 范围 `[-1, 1]` 解析；若使用 `[0, 1]` 归一化开度，显式写为 `{"range": "unit", "value": 0.4}` 或在折线字典中声明 `"range": "unit"`。
 
-### 3. DiffSinger 式全局音素与跨语种合并音素组
+### 3. 全局音素与跨语种合并音素组
 
-`configs/dataset.yaml` 顶层显式声明各语种词典（如 `zh`、`ja`、`en`、`nan` 及特定语料事件扩展词典）、`global_phonemes`（默认 `[AP, SP]`，不加语种前缀，全语种共享同一全局 ID）与 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
+`configs/dataset.yaml` 顶层显式声明各语种词典（`zh`、`ja`、`en`、`nan`，其中英语仅使用 `dictionaries/dictionary-en.txt`）、`global_phonemes`（`[AP, SP, EP, GS, VF]`，不加语种前缀，全语种共享同一全局 ID）与 4 组 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
 
 ## 歌手身份与身份强度
 
@@ -172,7 +172,7 @@ python -B -m scripts.setup_env --python <python解释器路径>
 # 可选：使用 CPython 3.12 创建独立 CUDA ORT 跨解释器验真环境 env-ort
 python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 
-# 使用无标签自动标注轨前，显式编译/准备固定版本 llama.cpp (b9453) 原生共享库
+# 使用无标签自动标注轨前，显式编译/准备 llama.cpp 原生共享库（放入 checkpoints/vocal2midi2/llama_runtime）
 ./env/Scripts/python.exe -B -m preprocessing.vocal2midi_setup --runtime-dir checkpoints/vocal2midi2/llama_runtime --build-jobs 1
 ```
 
@@ -288,11 +288,11 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 | `inference/` | `schema_version=3` 乐谱规划、物理轨迹覆盖、原生 PyTorch 推理与三图 ONNX 推理 |
 | `deployment/` | `>2 GiB external_data` ONNX 导出、公开声库元数据生成与跨解释器 CPU/CUDA ORT 验真 |
 | `configs/` | `base.yaml`、`variance.yaml`、`acoustic.yaml` 与 `dataset.yaml` |
-| `dictionaries/` | 多语种发音词典与特殊事件扩展词典文本 |
+| `dictionaries/` | 多语种发音词典文本 |
 | `scripts/` | 环境安装、体检预检、数据登记、二值化、训练、TensorBoard、导出、推理与云端同步命令行入口 |
 | `samples/` | `schema_version=3` 示例乐谱（`samples/example_score.json`） |
 | `test/` | `test_v3_*.py` 单元与全链路契约测试套件 |
-| `data/`、`checkpoints/`、`artifacts/` | 原始双轨语料、外部冻结输入模型与全部生成产物目录（公开仓库仅含 `.gitkeep`） |
+| `data/`、`checkpoints/`、`artifacts/` | 原始双轨语料与二值化缓存（`data/binary`）、外部冻结模型及运行库、训练完成的权重与导出声库目录（公开仓库仅含 `.gitkeep`） |
 
 ## 已知限制汇总
 

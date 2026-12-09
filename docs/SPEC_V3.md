@@ -158,7 +158,7 @@ VAR 588,776,525 + ACO 605,877,784 = 1,194,654,309参数，约1.195B。
 
 ---
 
-## E. DiffSinger 式跨语种词表优化：全局音素（`global_phonemes`）与合并音素组（`merged_phoneme_groups`）
+## E. 跨语种词表优化：全局音素（`global_phonemes`）与合并音素组（`merged_phoneme_groups`）
 
 为提升多语种预训练与精调时的发音共享效率、消除跨语种等价音素嵌入割裂，`v3` 全链路（`configs/dataset.yaml`、`preprocessing/`、`modules/`、`training/`、`inference/`、`deployment/`）必须原生支持全局音素与跨语种合并音素组：
 
