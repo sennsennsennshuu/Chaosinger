@@ -81,7 +81,7 @@ def _registration_entry(raw, templates, data_roots=None):
             raise ValueError(f'raw_data_dir 缺少数据集目录名：{merged["raw_data_dir"]}')
         merged['dataset_name'] = parts[0]
         sub = Path(*parts[1:]) if len(parts) > 1 else None
-        if sub is not None and merged['label_mode'] == 'full_label':
+        if sub is not None:
             merged.setdefault('transcriptions', (sub / 'transcriptions.csv').as_posix())
             merged.setdefault('audio_dir', (sub / 'wavs').as_posix())
         if 'name' not in merged:

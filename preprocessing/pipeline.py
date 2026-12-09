@@ -142,31 +142,50 @@ def _standardize_auto_result(report, source, output_dir):
     return active, stable, origins
 
 
+def _resolve_prelabeled_no_label(source):
+    """no_label 轨道若自带完整 raw 标注（transcriptions.csv + wavs），直接复用而不触发自动标注。"""
+    root = Path(source['root'])
+    candidates = []
+    tr = source.get('transcriptions')
+    ad = source.get('audio_dir')
+    if isinstance(tr, str) and isinstance(ad, str) and ('/' in tr or '\\' in tr):
+        candidates.append((tr, ad))
+    candidates.append(('raw/transcriptions.csv', 'raw/wavs'))
+    for csv_rel, wav_rel in candidates:
+        if (root / csv_rel).is_file() and (root / wav_rel).is_dir():
+            return {**source, 'transcriptions': csv_rel, 'audio_dir': wav_rel}
+    return None
+
+
 def _collect_catalogue(sources, output_dir, *, auto_labeler=None, tables=None, policy=None):
     """完整/自动CSV共用适配器；自动样本从原录音组划分，绝不按hash切片重分。"""
     catalogue, claims, audio_claims, reports = [], {}, {}, {}
     for source in sources:
         active, origins = source, None
         if source['label_mode'] == 'auto_vocal2midi2':
-            if auto_labeler is None:
-                from preprocessing.auto_label import auto_label_dataset
-                auto_labeler = auto_label_dataset
-            target = (Path(output_dir) / 'auto_labels' / source['name']).as_posix()
-            dataset = {**deepcopy(source), 'raw_data_dir': source['root']}
-            options = deepcopy(source['auto_labeling'])
-            if policy is not None:
-                for key in ('dictionaries', 'global_phonemes', 'merged_phoneme_groups'):
-                    if key in options and options[key] != policy[key]:
-                        raise ValueError('自动标注音素策略必须来自统一 dataset 配置: ' + key)
-                    options[key] = deepcopy(policy[key])
-            if tables is not None:
-                if 'vocabulary_path' in options:
-                    raise ValueError('继承完整tables时请勿另给auto_labeling.vocabulary_path')
-                if 'vocabulary' in options and options['vocabulary'] != tables['vocabulary']:
-                    raise ValueError('自动标注词表必须等于继承的完整vocabulary')
-                options['vocabulary'] = deepcopy(tables['vocabulary'])
-            result = auto_labeler(dataset, options, target)
-            active, reports[source['name']], origins = _standardize_auto_result(result, source, target)
+            prelabeled = _resolve_prelabeled_no_label(source)
+            if prelabeled is not None:
+                active = prelabeled
+            else:
+                if auto_labeler is None:
+                    from preprocessing.auto_label import auto_label_dataset
+                    auto_labeler = auto_label_dataset
+                target = (Path(output_dir) / 'auto_labels' / source['name']).as_posix()
+                dataset = {**deepcopy(source), 'raw_data_dir': source['root']}
+                options = deepcopy(source['auto_labeling'])
+                if policy is not None:
+                    for key in ('dictionaries', 'global_phonemes', 'merged_phoneme_groups'):
+                        if key in options and options[key] != policy[key]:
+                            raise ValueError('自动标注音素策略必须来自统一 dataset 配置: ' + key)
+                        options[key] = deepcopy(policy[key])
+                if tables is not None:
+                    if 'vocabulary_path' in options:
+                        raise ValueError('继承完整tables时请勿另给auto_labeling.vocabulary_path')
+                    if 'vocabulary' in options and options['vocabulary'] != tables['vocabulary']:
+                        raise ValueError('自动标注词表必须等于继承的完整vocabulary')
+                    options['vocabulary'] = deepcopy(tables['vocabulary'])
+                result = auto_labeler(dataset, options, target)
+                active, reports[source['name']], origins = _standardize_auto_result(result, source, target)
         csv_path, _ = dataset_paths(active)
         claim_csv_source(claims, active, csv_path)
         identity = validate_sample_identity(source)
