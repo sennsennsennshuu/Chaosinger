@@ -11,18 +11,46 @@ import json
 from pathlib import Path
 
 import torch
+import yaml
 
-from basics.config import artifact_path, config_from_dict, TrainingConfig, PROJECT_ROOT
+from basics.config import (artifact_path, prepared_cache_path, project_path,
+                           config_from_dict, TrainingConfig, PROJECT_ROOT)
 from basics.contract import require_contract
 from basics.phonemes import vocabulary_size, PHONEME_METADATA_FIELDS
 from preprocessing.v3_cache import validate_tables
 from utils.checkpoint import CheckpointError, read_checkpoint, resolve_checkpoint_reference, stable_hash
 
 
+def _prepared_dir_for_stage(config, stage):
+    """仅为官方默认缓存接入 dataset.yaml；显式自定义 prepared_dir 原样优先。
+
+    校验发生在修改训练配置之前。这里只读配置，不扫描原始数据、不建目录；
+    --manifest 的更高优先级仍由现有 CLI/runner 处理。
+    """
+    prepared = config.training.prepared_dir
+    prepared_cache_path(prepared, allow_base=True)
+    normalized = Path(prepared.replace('\\', '/')).as_posix()
+    official = {base + suffix for base in ('artifacts/data', 'data/binary')
+                for suffix in ('', '/pretrain', '/finetune')}
+    if normalized not in official:
+        return prepared
+    document = yaml.safe_load(project_path(config.dataset_config, output=True).read_text(
+        encoding='utf-8-sig')) or {}
+    if not isinstance(document, dict):
+        raise ValueError('dataset.yaml 必须是配置映射')
+    base = document.get('binary_data_dir', 'artifacts/data')
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError('binary_data_dir 必须为非空项目相对缓存路径')
+    prepared_cache_path(base, allow_base=True)
+    selected = (Path(base.replace('\\', '/')) / stage).as_posix()
+    prepared_cache_path(selected)
+    return selected
+
+
 def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target_speakers=None):
     """就地设置阶段并返回同一 Config；CLI 在 run_training 前调用此明确入口。
 
-    自定义 output_dir 保持不变，正式默认目录的阶段末级自动切换。此函数不加载
+    官方默认 output_dir/prepared_dir 随阶段切换；自定义目录优先。此函数不加载
     模型、不写文件；是否首次初始化由 runner 根据 latest.json 严格决定。
     """
     if stage not in ('pretrain', 'finetune') or type(use_ema) is not bool:
@@ -39,7 +67,9 @@ def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target
         raise ValueError('target_speakers 必须为无重复的完整歌手名列表')
     if stage == 'pretrain' and (init_checkpoint is not None or speakers):
         raise ValueError('预训练不接受跨阶段初始化或精调歌手筛选')
+    prepared_dir = _prepared_dir_for_stage(config, stage)
     t.dataset_stage = stage
+    t.prepared_dir = prepared_dir
     t.learning_rate = t.pretrain_learning_rate if stage == 'pretrain' else t.finetune_learning_rate
     t.warmup_steps = t.pretrain_warmup_steps if stage == 'pretrain' else t.finetune_warmup_steps
     t.init_checkpoint = init_checkpoint if init_checkpoint is not None else (t.init_checkpoint if stage == old_stage else None)

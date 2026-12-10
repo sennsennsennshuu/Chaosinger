@@ -73,6 +73,20 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'D/E专项门禁'):
             preflight.require_incremental_tests(document)
 
+    def test_finalize_requires_actual_success_for_all_training_speed_modules(self):
+        # 成功摘要必须来自实际执行；skip、删模块及只有 passed=True 都不作验收。
+        names = ('runner', 'cache', 'blocks', 'acoustic', 'compile')
+        document = {'successes': ['test.test_v3_speed_' + name + '.BehaviorTests.test_contract'
+                                  for name in names]}
+        self.assertEqual(preflight.require_training_speed_tests(document),
+                         {name: 1 for name in names})
+        for index in range(len(names)):
+            missing = {'successes': document['successes'][:index] + document['successes'][index+1:]}
+            with self.subTest(missing=names[index]), self.assertRaisesRegex(RuntimeError, '提速专项'):
+                preflight.require_training_speed_tests(missing)
+        with self.assertRaisesRegex(RuntimeError, '提速专项'):
+            preflight.require_training_speed_tests({'passed': True, 'skipped': document['successes']})
+
     def test_auto_label_must_have_all_real_stages_and_nonempty_aligned_rows(self):
         document = self.document()
         document.update(csv_rows=1, jsonl_rows=1, accepted_count=1,

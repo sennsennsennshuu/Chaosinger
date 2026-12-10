@@ -156,7 +156,7 @@ class TestV3CloudVRPlan(VRAssetsCase):
     def test_unrelated_protected_files_remain_byte_identical(self):
         paths = [self.write(name, ('original:' + name).encode('utf-8')) for name in
                  ('checkpoints/unrelated.pt', 'checkpoints/vr/owner.note',
-                  'data/full_label/original.wav', 'env/owner', 'artifacts/vocal2midi_runtime/b9453/owner')]
+                  'data/full_label/original.wav', 'env/owner', 'checkpoints/vocal2midi2/llama_runtime/owner')]
         before = [self.snapshot(path) for path in paths]
         unpack.vr_upload_plan(self.target, self.expected)
         self.assertEqual([self.snapshot(path) for path in paths], before)

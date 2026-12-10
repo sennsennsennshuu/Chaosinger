@@ -22,6 +22,13 @@ class TrainingRealCacheTests(unittest.TestCase):
         # 两条真实句子是集成门禁，不冒充所有物理头均有支持的正式完整语料。
         # 仍严格验证当前producer/source SHA、完整ID表和每个真实特征块。
         reader=FrozenFeatureReader(manifest,verify=True,require_core_support=False)
+        self.addCleanup(reader.close)
+        def create_trainer(config):
+            # 每个 Trainer 拥有自己的 reader 生命周期；run() 完成即关闭该句柄。
+            # 审计 reader 只用于检查身份，不能跨多个独立 Trainer 复用已关闭的资源。
+            owned=FrozenFeatureReader(manifest,verify=True,require_core_support=False)
+            self.addCleanup(owned.close)
+            return Trainer(config,manifest,engineering=True,feature_reader=owned)
         # 必须绑定当前 v3 共用原音回执，不能把其它工程/旧缓存伪装成本轮v3真实门禁。
         source_records=[entry.get('source_record', {}) for entry in reader.entries]
         expected_origin=(FIXTURE_ROOT/'origin.json').as_posix()
@@ -42,11 +49,11 @@ class TrainingRealCacheTests(unittest.TestCase):
                 config.training.dataset_stage=reader.manifest['dataset_stage']
                 config.training.variance_checkpoint=parent
                 config.training.accumulate_grad_batches=1
-            full=Trainer(baseline,manifest,engineering=True,feature_reader=reader)
+            full=create_trainer(baseline)
             full.run(steps=3)
-            split=Trainer(resumed,manifest,engineering=True,feature_reader=reader)
+            split=create_trainer(resumed)
             split.run(steps=2)
-            recovered=Trainer(resumed,manifest,engineering=True,feature_reader=reader)
+            recovered=create_trainer(resumed)
             self.assertEqual(recovered.step,2)
             recovered.run(steps=1)
             expected=read_checkpoint(baseline.training.output_dir+'/latest.json')

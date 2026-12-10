@@ -207,6 +207,21 @@ def get_params_for_muon(model: nn.Module, *, adamw_module_names: Iterable[str] =
             if (parameter.requires_grad or include_frozen) and parameter.ndim == 2 and id(parameter) not in adam_ids]
 
 
+def adamw_args_for_device(parameters, arguments):
+    """保留请求配置，仅为本次实际参数集合选择安全的 AdamW 执行后端。
+
+    原生 fused 只在全部待更新参数位于 CUDA 时启用；CPU、meta 审计及混合
+    设备自动回退到原非 fused 路径。返回副本，不改调用者配置、参数次序、
+    超参数或断点字段，严格恢复仍比较实际构建出的完整参数组。
+    """
+    result = dict(arguments)
+    if result.get('fused') and result.get('foreach'):
+        raise ValueError('AdamW foreach 与 fused 不能同时启用')
+    if result.get('fused') and any(parameter.device.type != 'cuda' for parameter in parameters):
+        result['fused'] = False
+    return result
+
+
 class Muon_AdamW(ChainedOptimizer):
     """DS 风格联合优化；冻结教师永不进入任一子优化器。"""
 
@@ -218,8 +233,11 @@ class Muon_AdamW(ChainedOptimizer):
             raise ValueError('没有可训练参数')
         muon_ids = {id(p) for p in get_params_for_muon(
             model, adamw_module_names=adamw_module_names, include_frozen=True)}
+        # 只检查精确分流后的 AdamW 参数，不因 Muon 分支的设备改变后端选择。
+        adam_parameters = [parameter for _, parameter in named if id(parameter) not in muon_ids]
+        adam_settings = adamw_args_for_device(adam_parameters, adamw_args or {})
         specs = [OptimizerSpec(Muon, dict(muon_args or {}), lambda p: id(p) in muon_ids),
-                 OptimizerSpec(DeviceAwareAdamW, dict(adamw_args or {}), None)]
+                 OptimizerSpec(DeviceAwareAdamW, adam_settings, None)]
         callback = (lambda p, index: print(f'优化器分流: shape={tuple(p.shape)}, branch={index}')) if verbose else None
         super().__init__([{'params': [p for _, p in named], 'param_names': [name for name, _ in named]}],
                          specs, lr, weight_decay, callback)

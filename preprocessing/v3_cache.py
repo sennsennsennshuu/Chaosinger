@@ -1,7 +1,7 @@
-"""v3 RMVPE 双轨特征缓存；所有产物只写 artifacts。
+"""v3 RMVPE 双轨特征缓存；只写 artifacts 或 data/binary 阶段目录。
 
 训练入口 FrozenFeatureReader 只冻结一次 complete manifest，再按每条记录的
-features.data/analysis.data 偏移读取并逐块验 SHA、shape 和完整表 ID。源音频、
+features.data/analysis.data 偏移读取；支持逐次审计或进程内首次验签。源音频、
 原始对齐只读；旧 NPZ 协议、旧19状态与非RMVPE F0 缓存全部明确失效。
 """
 from __future__ import annotations
@@ -15,11 +15,13 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 import tempfile
+import threading
 from typing import Callable
 
 import numpy as np
 from filelock import FileLock
 
+from basics.config import prepared_cache_path
 from basics.phonemes import (DEFAULT_GLOBAL_PHONEMES, TABLE_NAMES, PHONEME_METADATA_FIELDS,
     validate_vocabulary, phoneme_metadata, vocabulary_size)
 from preprocessing.v3_contract import (PROJECT_ROOT, V3Analyzer, canonical_json,
@@ -44,22 +46,18 @@ FEATURE_ARRAYS = ALIGNMENT_KEYS | frozenset(('schema_version', 'sample_rate', 's
     'f0_source_revision', 'frame_times_s'))
 
 from preprocessing.dataset_registry import validate_stage, validate_sample_identity
-from preprocessing.cache_incremental import IncrementalCacheMixin, binding_fingerprints, recover_transaction
+from preprocessing.cache_incremental import (IncrementalCacheMixin, TRANSACTION_FILES,
+    binding_fingerprints, recover_transaction)
 
 
 def _output_path(value) -> Path:
-    """所有产物必须位于真正的 v3/artifacts；拒绝绝对路径与链接逃逸。"""
-    path = input_path(value)
-    allowed = PROJECT_ROOT / 'artifacts'
-    resolved = path.resolve()
-    if not resolved.is_relative_to(allowed.resolve()) or resolved == allowed.resolve():
-        raise ValueError('v3 特征缓存必须位于项目 artifacts 的独立子目录')
-    # 即便链接指向 artifacts 内部也拒绝，避免非预期目录别名及清理归属混乱。
-    current = path
-    while current != PROJECT_ROOT:
-        if current.is_symlink() or current.is_junction():
-            raise ValueError('缓存路径不能含符号链接或 junction')
-        current = current.parent
+    """目录与固定状态文件都拒绝链接，检查早于加锁和增量事务恢复。"""
+    path = prepared_cache_path(value)
+    # 锁文件也可能已有链接；必须在 FileLock/SQLite 有机会打开它们之前拒绝。
+    for name in ('.writer.lock', '.incremental-transaction.json', *TRANSACTION_FILES):
+        child = path / name
+        if child.is_symlink() or child.is_junction():
+            raise ValueError('缓存状态文件不能含符号链接或 junction')
     return path
 
 
@@ -398,6 +396,8 @@ def _validate_manifest_stage_binding(document: Mapping):
 
 
 def _read_manifest_file(path: Path) -> dict:
+    if path.is_symlink() or path.is_junction():
+        raise ValueError('缓存清单不能含符号链接或 junction')
     document = json.loads(path.read_bytes())
     if (document.get('schema_version') != 3 or type(document.get('schema_version')) is not int
             or document.get('format') != FORMAT or document.get('state_contract') != _state_contract()
@@ -451,26 +451,42 @@ def _payload_identity(payloads):
         for role, part in sorted(payloads.items())}).encode('utf-8')).hexdigest()
 
 
-def _load_payload(root: Path, entry: Mapping):
+def _load_payload(root: Path, entry: Mapping, *, read_part=None, verify=True):
+    """解码同一份块字节；普通调用始终强验，冻结 reader 可复用已验证的不变块。
+
+    read_part 仅由持有进程私有只读句柄的 reader 提供；verify=False 只适用于
+    该进程已完成 SHA、结构与完整 ID 表校验的条目。NPZ 禁用 pickle、短读及
+    解压错误在快路径仍直接报错，绝不伪造数组或静默回退旧缓存。
+    """
     payloads = entry.get('payloads')
-    if not isinstance(payloads, Mapping) or set(payloads) != {'features', 'analysis'} or _payload_identity(payloads) != entry.get('sha256'):
+    if verify and (not isinstance(payloads, Mapping) or set(payloads) != {'features', 'analysis'}
+                   or _payload_identity(payloads) != entry.get('sha256')):
         raise ValueError('旧缓存或双 data 样本整体 SHA256 不一致')
     arrays = {}
     for role, part in payloads.items():
-        path = _part_path(root, part, role)
-        with path.open('rb') as handle:
-            handle.seek(part['offset'])
-            payload = handle.read(part['size_bytes'])
-        if hashlib.sha256(payload).hexdigest() != part.get('sha256'):
+        # 写入/增量审计继续走原路径；冻结读取只在首次或 every_read 时检查区间。
+        path = _part_path(root, part, role) if verify or read_part is None else None
+        if read_part is None:
+            with path.open('rb') as handle:
+                handle.seek(part['offset'])
+                payload = handle.read(part['size_bytes'])
+        else:
+            payload = read_part(role, part)
+        if len(payload) != part['size_bytes']:
+            raise ValueError(f'缓存样本 data 块读取不完整：{entry.get("uid")}/{role}')
+        if verify and hashlib.sha256(payload).hexdigest() != part.get('sha256'):
             raise ValueError(f'缓存样本 SHA256 损坏：{entry.get("uid")}/{role}')
         with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
             values = {name: archive[name] for name in archive.files}
-        if arrays.keys() & values.keys() or any((name in FEATURE_ARRAYS) != (role == 'features') for name in values):
+        if verify and (arrays.keys() & values.keys()
+                       or any((name in FEATURE_ARRAYS) != (role == 'features') for name in values)):
             raise ValueError('features/analysis 块出现重复或跨域字段')
         arrays.update(values)
-    summary = validate_feature_arrays(arrays)
-    if any(summary[name] != entry[name] for name in ('num_frames', 'num_tokens', 'array_schema_sha256', 'speaker_id', 'language_id', 'num_mels')):
-        raise ValueError('manifest 样本形状/类型与 data 块不一致')
+    if verify:
+        summary = validate_feature_arrays(arrays)
+        if any(summary[name] != entry[name] for name in
+               ('num_frames', 'num_tokens', 'array_schema_sha256', 'speaker_id', 'language_id', 'num_mels')):
+            raise ValueError('manifest 样本形状/类型与 data 块不一致')
     return arrays
 
 
@@ -876,21 +892,40 @@ class V3FeatureCache(IncrementalCacheMixin):
             return document
 
 
+def _stat_identity(info):
+    """统一路径/句柄的身份表示，保留 POSIX 变更时间与 Windows 创建时间。"""
+    # Windows 的部分 Python/文件系统组合在 fstat 中返回无效 ctime，而 stat
+    # 仍返回创建时间；两者应统一使用 birthtime，不能因此放弃 inode/长度/时间门禁。
+    timestamp = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if os.name == 'nt' else info.st_ctime_ns
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp)
+
+
 def _file_identity(path):
-    info = path.stat()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _stat_identity(path.stat())
 
 
 class FrozenFeatureReader:
-    """一次冻结 complete 清单；热路径不解析清单、不获取跨进程读锁。
+    """冻结 complete 清单，懒复用每个进程的两个只读句柄；不持有 writer 锁。
 
-    每次取样对 manifest/tables/data 做 O(1) 文件身份检查，读取指定块的同一份字节后
-    验 SHA/shape/ID，再复查身份。文件有变化立即拒绝，不静默切换训练样本。
-    调用者可读取 manifest 副本或 entries 副本，但不能修改内部冻结的条目。
+    every_read（默认审计）逐次复查文件身份、块 SHA、结构和完整 ID 表。
+    once 只用于训练全程不可变的缓存及其绑定源码/模型：每个进程中，每条
+    首次读取完整验签，成功后跳过重复 stat/SHA/结构检查。该模式不承诺发现
+    已验证条目的后续原地篡改；增删改/紧缩前必须停止消费、关闭 reader，
+    操作完成后重新构造，启动时仍严格验证 manifest、表、producer 和文件身份。
+    spawn 不传递句柄/锁/已验集合；fork 后也按 PID 重新检查并打开文件。
+    返回数组独立拥有内存，close 不影响已交付的样本。
     """
 
     def __init__(self, manifest_path='artifacts/v3_features/manifest.json', *, verify=True, fixture_binding=None,
-                 require_core_support=True):
+                 require_core_support=True, verify_mode='every_read'):
+        # 先创建可安全析构的空状态；任何启动门禁失败都不能遗留句柄。
+        self._handles = {}
+        self._verified_uids = set()
+        self._pid = None
+        self._io_lock = None
+        self._io_locks = {}
+        self._closed = False
+        self.verify_mode = verify_mode
         self.path = input_path(manifest_path)
         self.root = _output_path(self.path.parent.relative_to(PROJECT_ROOT))
         before = _file_identity(self.path)
@@ -911,6 +946,13 @@ class FrozenFeatureReader:
         self.table_identity = _file_identity(self.table_path)
         if before != self._manifest_identity:
             raise ValueError('冻结期间 manifest 已变化，请重新构造 reader')
+        # load_manifest 已在事务恢复后校验表结构与 SHA，但表身份到此处才冻结。
+        # 冻结后重读并核对同一摘要，再核对读取前后身份，拒绝中间换表或原地改写。
+        # 保持缓存格式/生成绑定不变；这次小表复核仅发生在构造时。
+        table_payload = self.table_path.read_bytes()
+        if (hashlib.sha256(table_payload).hexdigest() != document['tables_sha256']
+                or _file_identity(self.table_path) != self.table_identity):
+            raise ValueError('冻结期间 tables.json 已变化，请重新构造 reader')
         self._producer_identities = _validate_reader_binding(document, fixture_binding)
         self.manifest_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
         if _file_identity(self.path) != self._manifest_identity:
@@ -922,6 +964,114 @@ class FrozenFeatureReader:
         self._manifest = document
         self._entries = dict(document['items'])
         self._uids = tuple(self._entries)
+        # producer 验签可能耗时；冻结全部身份后再统一复查，拒绝启动期间的改动。
+        self._unchanged()
+
+    @property
+    def verify_mode(self):
+        return self._verify_mode
+
+    @verify_mode.setter
+    def verify_mode(self, value):
+        """训练装配阶段可选择策略；切换后必须重新逐项验签，不能继承旧豁免。"""
+        if not isinstance(value, str) or value not in ('once', 'every_read'):
+            raise ValueError('verify_mode 只接受 once 或 every_read')
+        # 策略切换与完整读取互斥，不能在旧策略验签到一半时产生新的 once 豁免。
+        with self._process_lock():
+            if getattr(self, '_verify_mode', None) != value:
+                self._verified_uids.clear()
+                self._verify_mode = value
+
+    def _process_lock(self):
+        """按 PID 懒建线程锁；首次并发只选一个锁，fork 后永不等待父线程的锁。"""
+        pid = os.getpid()
+        lock = self._io_locks.get(pid)
+        if lock is None:
+            # dict.setdefault 原子选定同一进程的锁；不能先检查 _pid 再分别创建锁。
+            lock = self._io_locks.setdefault(pid, threading.RLock())
+            # 新进程只保留自己的锁；已继承的父进程锁可能由不再存在的线程持有。
+            self._io_locks = {pid: lock}
+        return lock
+
+    def _release_handles(self):
+        """释放全部句柄，即使一个 close 失败也继续释放其余句柄并传播首个错误。"""
+        handles, self._handles = self._handles, {}
+        failure = None
+        for handle in handles.values():
+            try:
+                handle.close()
+            except OSError as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def _ensure_process(self):
+        """在当前进程锁内重置继承资源，worker 首读才检查冻结身份并打开 data。"""
+        if self._closed:
+            raise ValueError('冻结缓存 reader 已关闭，请重新构造')
+        pid = os.getpid()
+        if self._pid != pid:
+            self._release_handles()
+            self._verified_uids.clear()
+            self._pid = None
+            self._io_lock = self._process_lock()
+            self._unchanged()
+            self._pid = pid
+
+    def _read_part(self, role, part):
+        """调用方持有进程内锁；非缓冲只读句柄避免吞掉后续真实短读/磁盘错误。"""
+        handle = self._handles.get(role)
+        if handle is None:
+            handle = (self.root / (role + '.data')).open('rb', buffering=0)
+            try:
+                identity = _stat_identity(os.fstat(handle.fileno()))
+                if identity != self._data_identities[role]:
+                    raise ValueError('冻结的 data 文件在打开期间已变化')
+            except BaseException:
+                handle.close()
+                raise
+            self._handles[role] = handle
+        handle.seek(part['offset'])
+        return handle.read(part['size_bytes'])
+
+    def close(self):
+        """终止本 reader 的生命周期；幂等释放两份 data 句柄及进程内验签集合。"""
+        # close 不触发文件验签；fork 子进程销毁时也不能获取父线程遗留的锁。
+        with self._process_lock():
+            self._closed = True
+            self._verified_uids.clear()
+            self._release_handles()
+
+    def __enter__(self):
+        if self._closed:
+            raise ValueError('冻结缓存 reader 已关闭，请重新构造')
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def __del__(self):
+        # 显式 close 传播错误；析构只做兜底，兼容启动失败或解释器退出。
+        try:
+            self._release_handles()
+        except Exception:
+            pass
+
+    def __getstate__(self):
+        """只序列化已冻结的元数据；父进程继续持有自己的资源，不被 pickle 关闭。"""
+        with self._process_lock():
+            state = self.__dict__.copy()
+            state.update(_handles={}, _verified_uids=set(), _pid=None, _io_lock=None, _io_locks={})
+            return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._handles = {}
+        self._verified_uids = set()
+        self._pid = None
+        self._io_lock = None
+        self._io_locks = {}
 
     @property
     def manifest(self):
@@ -961,17 +1111,30 @@ class FrozenFeatureReader:
                 raise ValueError(f'冻结的生成源码/模型/metadata 已变化：{name}')
 
     def load_entry(self, entry):
-        self._unchanged()
-        uid = entry.get('uid') if isinstance(entry, Mapping) else entry
-        if uid not in self._entries:
-            raise KeyError(uid)
-        frozen = self._entries[uid]
-        if isinstance(entry, Mapping) and dict(entry) != frozen:
-            raise ValueError('调用方 entry 与冻结清单不同')
-        arrays = _load_payload(self.root, frozen)
-        _validate_table_ids(arrays, self._manifest['tables'])
-        self._unchanged()
-        return arrays
+        # 初始化、seek/read、策略切换与 close 共用同一个进程锁，首次并发同样安全。
+        with self._process_lock():
+            self._ensure_process()
+            uid = entry.get('uid') if isinstance(entry, Mapping) else entry
+            if uid not in self._entries:
+                raise KeyError(uid)
+            frozen = self._entries[uid]
+            if isinstance(entry, Mapping) and dict(entry) != frozen:
+                raise ValueError('调用方 entry 与冻结清单不同')
+            verify = self.verify_mode == 'every_read' or uid not in self._verified_uids
+            try:
+                if verify:
+                    self._unchanged()
+                arrays = _load_payload(self.root, frozen, read_part=self._read_part, verify=verify)
+                if verify:
+                    _validate_table_ids(arrays, self._manifest['tables'])
+                    self._unchanged()
+            except Exception:
+                # 任意磁盘/解压/验签失败均上抛；重试必须重新完整验证，失败不能记为已验。
+                self._verified_uids.discard(uid)
+                raise
+            if self.verify_mode == 'once':
+                self._verified_uids.add(uid)
+            return arrays
 
     def __getitem__(self, key):
         if isinstance(key, (int, np.integer)):

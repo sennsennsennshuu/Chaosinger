@@ -364,7 +364,7 @@ class TestV3LoudnessWorkerIntegration(unittest.TestCase):
              patch("preprocessing.auto_label.subprocess.run", side_effect=execute), \
              patch("preprocessing.vocal2midi_runtime.RealModels", Models), \
              patch("preprocessing.vocal2midi_runtime.align_word_notes", side_effect=alignment):
-            report = auto_label_dataset(dataset, {"llama_runtime_dir": "artifacts/vocal2midi_runtime/b9453"},
+            report = auto_label_dataset(dataset, {"llama_runtime_dir": "checkpoints/vocal2midi2/llama_runtime"},
                                         self.root / "public", stage="pretrain")
         self.assertTrue(report["passed"], report.get("errors", report.get("rejections")))
         audit = report["raw_recordings"][0]

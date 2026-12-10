@@ -104,6 +104,26 @@ def dataset(config=None, *, split='train', reader=None, stage='pretrain'):
                      stage=stage, config=short_config() if config is None else config)
 
 
+def trainer_fixture(config):
+    """为内存专项测试显式补齐当前 Trainer 的生命周期与运行设备字段。
+
+    仅绕过真实缓存、教师/声码器和磁盘目录绑定；loader、训练图、优化器、
+    EMA、保存/恢复和清理仍调用正式方法。模型及 EMA 分组在模型创建后初始化。
+    """
+    owner = object.__new__(Trainer)
+    owner.config, owner.engineering = config, True
+    owner.rank = owner.local_rank = 0
+    owner.world_size, owner.distributed, owner.owns_group = 1, False, False
+    owner.device = torch.device('cpu')
+    owner.ema_device = owner._device(config.training.ema_device)
+    # 对齐 Trainer.__init__，确保缓存 loader 可首次创建且异常清理不会掩盖根因。
+    owner.train_loader = None
+    owner.old_threads, owner.old_matmul_precision = torch.get_num_threads(), None
+    owner.closed = False
+    owner.lock = owner.monitor = owner.writer = None
+    return owner
+
+
 def assert_tensor_tree(test, left, right):
     """逐字段精确验证，不用损失接近替代确定性恢复。"""
     test.assertEqual(set(left), set(right))
@@ -221,36 +241,61 @@ class ContextDataTests(unittest.TestCase):
         config.training.num_workers = 2
         config.training.prefetch_factor = 2
         data = dataset(config)
-        # parent 的 epoch 故意错误，证明 worker 读取的是索引里的轮次。
-        data.set_epoch(99)
         sampler = FrameBatchSampler(data.budget_lengths, 2000, 1, 35, epoch_indices=True)
-        owner = object.__new__(Trainer)
-        owner.config, owner.rank, owner.device = config, 0, torch.device('cpu')
+        owner = trainer_fixture(config)
         owner.train, owner.sampler = data, sampler
-        iterator = iter(owner._loader())
-        self.assertEqual(iterator._num_workers, 2)
         try:
+            loader = owner._loader()
+            # 在正式 loader 同步 epoch 后故意改错 parent，spawn 的副本也持有 99；
+            # 每个样本仍须按采样索引里的 epoch 生成上下文，不能读这个过期字段。
+            data.set_epoch(99)
+            first_indices = next(iter(sampler))
+            iterator = iter(loader)
+            self.assertEqual(iterator._num_workers, 2)
+            self.assertEqual(loader.prefetch_factor, 2)
+            self.assertTrue(loader.persistent_workers)
+            workers = tuple(iterator._workers)
+            pids = tuple(worker.pid for worker in workers)
+            self.assertEqual(len(set(pids)), 2)
+            self.assertNotIn(None, pids)
             first = next(iterator)
+            assert_tensor_tree(self, collate_v3([data[index] for index in first_indices]), first)
             sampler.commit()
             checkpoint = deepcopy(sampler.state_dict())
             expected = [collate_v3([data[index] for index in indices]) for indices in sampler]
-        finally:
-            iterator._shutdown_workers()
-        sampler.load_state_dict(checkpoint)
-        iterator = iter(owner._loader())
-        try:
+
+            # 保留尚未消费的预取批次并重置 iterator，验证恢复真正丢弃旧队列，
+            # 同时复用缓存的 loader 与同一组进程，不以重建 worker 规避游标问题。
+            sampler.load_state_dict(checkpoint)
+            self.assertIs(owner._loader(), loader)
+            iterator = iter(loader)
+            self.assertEqual(tuple(worker.pid for worker in iterator._workers), pids)
+            self.assertTrue(all(worker.is_alive() for worker in workers))
             for planned in expected:
                 assert_tensor_tree(self, planned, next(iterator))
                 sampler.commit()
+            with self.assertRaises(StopIteration):
+                next(iterator)
+            self.assertEqual((sampler.epoch, sampler.cursor), (0, 1 + len(expected)))
+
+            sampler.next_epoch()
+            self.assertEqual(sampler.epoch, 1)
+            self.assertIs(owner._loader(), loader)
+            iterator = iter(loader)
+            self.assertEqual(tuple(worker.pid for worker in iterator._workers), pids)
+            self.assertTrue(all(worker.is_alive() for worker in workers))
+            expected = [collate_v3([data[index] for index in indices]) for indices in sampler]
+            for planned in expected:
+                assert_tensor_tree(self, planned, next(iterator))
+                sampler.commit()
+            with self.assertRaises(StopIteration):
+                next(iterator)
+            self.assertEqual((sampler.epoch, sampler.cursor), (1, len(expected)))
         finally:
-            iterator._shutdown_workers()
-        sampler.next_epoch()
-        iterator = iter(owner._loader())
-        try:
-            indices = next(iter(sampler))
-            assert_tensor_tree(self, collate_v3([data[index] for index in indices]), next(iterator))
-        finally:
-            iterator._shutdown_workers()
+            # 只在整个生命周期结束时调用正式清理，避免返回已关闭 iterator 的缓存 loader。
+            owner.close()
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(owner.cleanup_errors, [])
 
 
 class ContextObjectiveTests(unittest.TestCase):
@@ -438,13 +483,14 @@ class ContextRunnerWiringTests(unittest.TestCase):
         from training.runner import _TrainingGraph
         config = short_config('acoustic')
         batch = collate_v3([dataset(config)[(3, 1)]])
-        owner = object.__new__(Trainer)
-        owner.config, owner.rank, owner.device = config, 0, torch.device('cpu')
-        owner.step, owner.microbatch, owner.distributed = 0, 7, False
+        owner = trainer_fixture(config)
+        self.addCleanup(owner.close)
+        owner.step, owner.microbatch = 0, 7
         owner.teacher = owner.vocoder = None
         owner.model = AcousticSinger(config, 5, 2, 1).train()
         owner.graph = _TrainingGraph(owner)
         owner.wrapped = owner.graph
+        owner._configure_training_execution()
         def coupled(model, output, actual, *args, **kwargs):
             self.assertIs(actual, batch)
             self.assertEqual(kwargs['sample_sequence'], 7)
@@ -485,13 +531,8 @@ class ContextRunnerWiringTests(unittest.TestCase):
             random.seed(t.seed)
             np.random.seed(t.seed)
             torch.manual_seed(t.seed)
-            owner = object.__new__(Trainer)
-            owner.config, owner.engineering = deepcopy(config), True
-            owner.rank = owner.local_rank = 0
-            owner.world_size, owner.distributed, owner.owns_group = 1, False, False
-            owner.device = torch.device('cpu')
-            owner.old_threads, owner.closed = torch.get_num_threads(), False
-            owner.lock = owner.monitor = owner.writer = None
+            owner = trainer_fixture(deepcopy(config))
+            self.addCleanup(owner.close)
             owner.train = dataset(owner.config)
             owner.model = AcousticSinger(owner.config, 5, 2, 1).train()
             owner.optimizer = build_optimizer(owner.model, owner.config)
@@ -501,9 +542,15 @@ class ContextRunnerWiringTests(unittest.TestCase):
             owner.last_saved_step = None
             owner.teacher = owner.vocoder = owner.teacher_identity = owner.initialization = None
             owner.data_identity, owner.code_identity = owner.train.identity, 'in_memory_context_runner'
-            owner.ema = cpu_tree(owner.model.state_dict())
+            # 与正式初始化一致：独立复制 EMA 张量，并缓存当前模型/EMA 的分组引用。
+            # restore 会替换 EMA 张量并重建分组，后续更新必须落在恢复后的新张量上。
+            owner.ema = {name: value.detach().to(owner.ema_device, copy=True)
+                         for name, value in owner.model.state_dict().items()}
+            owner._initialize_ema_groups()
+            owner.optimizer.zero_grad(set_to_none=True)
             owner.graph = _TrainingGraph(owner)
             owner.wrapped = owner.graph
+            owner._configure_training_execution()
             owner.saved = []
             # 锁与真实磁盘提交由原训练集成门禁负责；本测试不写测试范围外的文件。
             owner._assert_output_binding = lambda: None
@@ -512,14 +559,18 @@ class ContextRunnerWiringTests(unittest.TestCase):
 
         baseline = build()
         baseline.run(steps=3)
+        self.assertEqual(baseline.cleanup_errors, [])
+        self.assertEqual(baseline.ema_updates, 3)
         expected = baseline.saved[-1]
         first = build()
         first.run(steps=2)
+        self.assertEqual(first.cleanup_errors, [])
         checkpoint = first.saved[-1]
         self.assertEqual((first.sampler.epoch, first.sampler.cursor), (0, 4))
         resumed = build()
         resumed.restore('test/in_memory_checkpoint', payload=checkpoint)
         resumed.run(steps=1)
+        self.assertEqual(resumed.cleanup_errors, [])
         actual = resumed.saved[-1]
         self.assertEqual((resumed.sampler.epoch, resumed.sampler.cursor), (1, 1))
 

@@ -15,7 +15,7 @@ from torch import nn
 
 from modules.optimizer.chained_optimizer import ChainedOptimizer
 from modules.optimizer.adamw import DeviceAwareAdamW
-from modules.optimizer.muon import Muon, Muon_AdamW, get_params_for_muon
+from modules.optimizer.muon import Muon, Muon_AdamW, get_params_for_muon, adamw_args_for_device
 from utils.checkpoint import CheckpointError
 
 
@@ -89,6 +89,8 @@ def build_optimizer(model: nn.Module, config: Any) -> torch.optim.Optimizer:
         parameters = [p for p in model.parameters() if p.requires_grad]
         if not parameters:
             raise ValueError('没有可训练参数')
+        # 构建前按实际设备解析 fused；配置校验与严格断点 validator 保持原样。
+        adam_args = adamw_args_for_device(parameters, adam_args)
         optimizer = DeviceAwareAdamW(parameters, lr=lr, **{'weight_decay': decay, **adam_args})
         optimizer_routing_report(model, optimizer)
         return optimizer

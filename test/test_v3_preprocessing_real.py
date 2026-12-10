@@ -155,7 +155,9 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         for name in PITCH_OUTPUTS:
             np.testing.assert_allclose(whole['pitch'][name], chunks['pitch'][name], rtol=3e-4, atol=2e-3)
 
-    def test_real_dual_tracks_via_formal_registered_pipeline(self):
+    @mock.patch('preprocessing.pipeline._resolve_prelabeled_no_label', return_value=None)
+    def test_real_dual_tracks_via_formal_registered_pipeline(self, _prelabeled):
+        # 密封原音夹具保留审计 CSV；本项明确走真实 ASR，不借现成标注捷径。
         # 正式双轨入口仅引用统一 helper 的日文 full 与中文 auto 副本，不额外复制原 WAV。
         _, _, _, full_sources = _real_source_fixture()
         original = next(item for item in full_sources if item['role'] == 'asr_ja')
@@ -163,7 +165,8 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         root = FIXTURE_ROOT
         auto_audio = Path(raw['copied_audio'])
         main_config = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
-        defaults = main_config['auto_labeling']
+        # 固定CPU门禁不覆盖正式GPU配置；沿用新默认llama_runtime定位。
+        defaults = {**main_config['auto_labeling'], 'device': 'cpu'}
         document = {'schema_version': 3, 'test_only': True,
         'preprocessing': {'vr_device': 'cpu'},
             'data_roots': {'full_label': (root / 'full_label').as_posix(),
@@ -180,13 +183,14 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
                  'quality_tier': 'standard', 'stages': ['pretrain'],
                  'speaker': raw['speaker'], 'language': raw['language'], 'audio_dir': 'raw/wavs',
                  'test_prefixes': [auto_audio.stem],
-                 'group': main_config['registration_templates']['opencpop']['group']}]}
+                 'group': {'mode': 'regex', 'namespace': 'opencpop',
+                           'pattern': r'^(?P<song>\d{4})\d{6}$', 'verified_song_identity': False}}]}
         path = root / 'datasets_dual.yaml'
         _write_if_changed(path, yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode('utf-8'))
         gate = _prepared_real_gate()
         from preprocessing.auto_label import model_preflight
         auto_producer = model_preflight(defaults, language=raw['language'])['source_sha256']
-        out = GATE_ROOT.replace('/cache_', '/dual_cache_') + '_' + auto_producer[:8]
+        out = GATE_ROOT.replace('/cache_', '/dual_cache_') + '_' + auto_producer[:8] + '_actual_asr'
         result = prepare_registered(_relative(path), stage='pretrain', output_dir=out, limit=2,
             analyzer=gate['analyzer'], rmvpe_extractor=gate['rmvpe'])
         manifest = load_manifest(result['manifest'])
@@ -263,7 +267,10 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         self.assertEqual({k: len(manifest['tables'][k]) for k in TABLE_NAMES},
                          {k: len(gate['tables'][k]) for k in TABLE_NAMES})
         self.assertEqual(manifest['vocab_size'], vocabulary_size(manifest['tables']['vocabulary']))
-        self.assertEqual(manifest['global_phonemes'], ['AP', 'SP'])
+        # 正式词表策略以当前配置为准，新增全局事件音素也必须原样进入缓存。
+        expected_globals = sorted(yaml.safe_load(Path('configs/dataset.yaml').read_text(
+            encoding='utf-8'))['global_phonemes'])
+        self.assertEqual(manifest['global_phonemes'], expected_globals)
         self.assertTrue(manifest['dictionary_sha256'])
         reader = FrozenFeatureReader(path, require_core_support=False)
         summaries = []

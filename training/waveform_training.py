@@ -1,100 +1,300 @@
-"""完整句Flow真实终点与短窗冻结声码器VJP的正式训练编排。
+"""完整句 Flow 八步真实终点与短窗冻结声码器 VJP 的正式训练编排。
 
-只对声码器裁窗；八步积分保留所选乐句的完整有效上下文，不以局部窗口取代
-模型整句注意力。随机计划由seed和真实更新步数寻址，严格续训不改变抽样序列。
+波形和终点共享按乐句无放回生成的确定性计划，各自按实际选中样本取均值。
+只对声码器裁窗，Flow 始终读取所选完整有效乐句；计划与局部噪声由
+seed、真实更新 step、rank、已提交微批序号和乐句索引寻址，不增加需要随断点保存的随机游标。
 """
 from __future__ import annotations
+
 import math
+
 import torch
+from torch.nn import functional as F
+
+from basics.contract import STATE_INDEX, decode_state
 from modules.neural.acoustic_waveform import render_acoustic_waveform
 from training.physical_objective import ramp
 from training.context import loss_frame_mask
-from training.waveform_losses import waveform_objectives,weighted_mean
-from basics.contract import STATE_INDEX,decode_state
+from training.waveform_losses import waveform_objectives, weighted_mean
 
 
 def _runs(mask):
-    # 每步仅复制一次小型bool时轴，避免为每个候选窗口同步GPU。
-    values=mask.detach().cpu().tolist();start=None
-    for i,value in enumerate([*values,False]):
-        if value and start is None:start=i
+    """只复制小型 bool 时轴，保留原始位置而不压缩内部缺失帧。"""
+    values = mask.detach().cpu().tolist() if isinstance(mask, torch.Tensor) else mask
+    start = None
+    for index, value in enumerate([*values, False]):
+        if value and start is None:
+            start = index
         elif not value and start is not None:
-            yield start,i;start=None
+            yield start, index
+            start = None
+
+
+def _positive_samples(samples, name):
+    """bool 虽然继承 int，仍不是合法的训练采样数量；禁止隐式截断浮点数。"""
+    if type(samples) is not int or samples < 1:
+        raise ValueError(f'{name} 必须为正整数')
+    return samples
+
+
+CONTEXT_FRAMES = 32
+
+
+class NoWaveformWindowError(ValueError):
+    """合法批次缺少训练要求的0.5秒连续窗；区别于时轴或配置输入错误。"""
+
+
+def audio_visible_mask(batch):
+    """训练、预览与采样共用同一音频有效性；谱面 padding 不能升级为真实音频。"""
+    frame = batch['frame_mask']
+    audio = batch.get('audio_frame_mask', frame)
+    if (frame.ndim != 2 or frame.dtype != torch.bool or audio.shape != frame.shape
+            or audio.dtype != torch.bool or audio.device != frame.device):
+        raise ValueError('音频与谱面 mask 必须为同设备同形 bool[B,T]')
+    return loss_frame_mask(batch) & audio
+
+
+def sampling_seed(config, step, *, rank=0, sample_sequence=0, phrase_index=None):
+    """保留 v3 既有首句 seed；新增句按稳定计划序号派生独立局部流。
+
+    v3 基线按单窗 randint 寻址，且首句噪声没有 flash 的原始批索引偏移。
+    因此本端 phrase_index 表示无放回计划内的序号：默认 K=1 仍从原 seed
+    开始，增加 K 只扩展计划和独立噪声流，不移动前缀乐句的随机位置。
+    """
+    for name, value in (('step', step), ('rank', rank), ('sample_sequence', sample_sequence)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f'{name} 必须为非负整数')
+    base = config.training.seed + rank + 32452843 * sample_sequence
+    return base + (104729 * step if phrase_index is None else 1009 * step + 15485863 * phrase_index)
 
 
 def window_context(frame_mask_row, start, end):
-    """声码器 halo 限制在目标句有效 run 内，禁止把前文/SP 当作波形裁窗。"""
+    """声码器 halo 限制在目标句有效 run 内，禁止跨孔洞或读取前文/SP。"""
     for first, last in _runs(frame_mask_row):
         if first <= start < end <= last:
-            return max(first, start - 32), min(last, end + 32)
+            return max(first, start - CONTEXT_FRAMES), min(last, end + CONTEXT_FRAMES)
     raise ValueError('声码器裁窗跨越无效帧或只读边界')
 
 
-def choose_window(frame_mask,config,step,*,rank=0,sample_sequence=0):
-    dt=config.audio['hop_size']/config.audio['sample_rate']
-    minimum=math.ceil(config.training.waveform_min_seconds/dt)
-    maximum=math.floor(config.training.waveform_max_seconds/dt)
-    candidates=[(i,a,b) for i,row in enumerate(frame_mask) for a,b in _runs(row) if b-a>=minimum]
-    if not candidates:raise ValueError('当前批次没有0.5s连续有效波形窗；不能静默跳过coupled监督')
-    generator=torch.Generator().manual_seed(config.training.seed+104729*step+rank+32452843*sample_sequence)
-    i,a,b=candidates[int(torch.randint(len(candidates),(1,),generator=generator))]
-    length=int(torch.randint(minimum,min(maximum,b-a)+1,(1,),generator=generator))
-    start=int(torch.randint(a,b-length+1,(1,),generator=generator))
-    return i,start,start+length
+def choose_windows(frame_mask, config, step, *, samples, rank=0, sample_sequence=0, phrase_mask=None):
+    """在原 v3 抽窗序列上扩展不同乐句的无放回计划，默认单句逐位兼容。
+
+    首次候选 randint、长度 randint、起点 randint 的调用次序完全不变。
+    每选完一句只删除其所有候选区间；增加 K 不重排已有计划前缀。
+    """
+    _positive_samples(samples, 'samples')
+    if frame_mask.ndim != 2 or frame_mask.dtype != torch.bool:
+        raise ValueError('coupled 采样要求 [B,T] bool 有效帧掩码')
+    if phrase_mask is not None and (phrase_mask.shape != frame_mask.shape
+            or phrase_mask.dtype != torch.bool or phrase_mask.device != frame_mask.device):
+        raise ValueError('原始乐句 mask 必须与音频有效 mask 同设备同形')
+    dt = config.audio['hop_size'] / config.audio['sample_rate']
+    minimum = math.ceil(config.training.waveform_min_seconds / dt)
+    maximum = math.floor(config.training.waveform_max_seconds / dt)
+    if minimum < 1 or maximum < minimum:
+        raise ValueError('波形中心窗的帧数上下限无效')
+    candidates = [(index, first, last) for index, row in enumerate(frame_mask.detach().cpu().tolist())
+        for first, last in _runs(row) if last - first >= minimum]
+    if not candidates:
+        raise NoWaveformWindowError('当前批次没有0.5s连续有效波形窗；不能静默跳过coupled监督')
+    generator = torch.Generator().manual_seed(
+        sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence))
+    windows = []
+    while candidates and len(windows) < samples:
+        index, first, last = candidates[int(torch.randint(len(candidates), (1,), generator=generator))]
+        length = int(torch.randint(minimum, min(maximum, last - first) + 1, (1,), generator=generator))
+        start = int(torch.randint(first, last - length + 1, (1,), generator=generator))
+        windows.append((index, start, start + length))
+        candidates = [candidate for candidate in candidates if candidate[0] != index]
+    return windows
 
 
-def coupled_waveform_objectives(model,output,batch,config,vocoder,step,*,rank=0,sample_sequence=0):
-    if config.loss.waveform_gradient_mode!='coupled':
+
+def choose_validation_windows(frame_mask, config, step, *, samples, rank=0,
+                              sample_sequence=0, phrase_mask=None):
+    """验证容许合法短句，仍只读取真实连续有效段；训练的0.5秒硬门槛保持不变。"""
+    try:
+        return choose_windows(frame_mask, config, step, samples=samples, rank=rank,
+            sample_sequence=sample_sequence, phrase_mask=phrase_mask)
+    except NoWaveformWindowError:
+        # 非法掩码、预算或随机种子等其它 ValueError 不能被当成短句吞掉。
+        pass
+    candidates = []
+    for index, row in enumerate(frame_mask.detach().cpu().tolist()):
+        intervals = list(_runs(row))
+        if intervals:
+            first, last = max(intervals, key=lambda bounds: bounds[1] - bounds[0])
+            candidates.append((index, first, last))
+    if not candidates:
+        return []
+    generator = torch.Generator().manual_seed(
+        sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence))
+    order = torch.randperm(len(candidates), generator=generator).tolist()
+    maximum = math.floor(config.training.waveform_max_seconds
+        * config.audio['sample_rate'] / config.audio['hop_size'])
+    # 短句使用实际可观测长度，不补零、不拼接孔洞两侧，也不制造最小0.5秒支持。
+    return [(candidates[i][0], candidates[i][1],
+        min(candidates[i][2], candidates[i][1] + maximum)) for i in order[:samples]]
+
+
+def choose_window(frame_mask, config, step, *, rank=0, sample_sequence=0, phrase_mask=None):
+    """保留既有单窗公开接口；训练和预览复用相同计划的首句。"""
+    return choose_windows(frame_mask, config, step, samples=1, rank=rank,
+        sample_sequence=sample_sequence, phrase_mask=phrase_mask)[0]
+
+
+def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, rank, sample_sequence,
+                              collect_endpoints=False):
+    """完整句八步积分一次供两个目标复用，各自使用配置数量的计划前缀。
+
+    两种采样数可以不同，分母分别取实际的 K_wave / K_flow。每句先对
+    有效帧求自身均值，再对样本求均值，避免长句或长中心窗改变样本权重。
+    """
+    if config.loss.waveform_gradient_mode != 'coupled':
         raise ValueError('v3仅允许coupled，禁止波形梯度封锁模式')
-    ratio=ramp(step,config.loss.waveform_start_step,config.loss.waveform_warmup_steps)
-    enabled=config.loss.waveform>0 and ratio>0
-    endpoint_ratio=ramp(step,config.loss.flow_endpoint_start_step,config.loss.flow_endpoint_warmup_steps)
-    if not enabled and not endpoint_ratio:return {'total':output['mel'].sum()*0}
-    supervised = loss_frame_mask(batch) & batch.get('audio_frame_mask', batch['frame_mask'])
-    i,start,end=choose_window(supervised,config,step,rank=rank,sample_sequence=sample_sequence)
-    frames=int(torch.nonzero(batch['frame_mask'][i],as_tuple=False)[-1,0])+1
-    # 只选择一条真实完整乐句，避免全批八步反传。所有选中张量保留主干图。
-    def row(value):return value[i:i+1,:frames]
-    coarse=row(output['coarse_normalized_mel'])
-    hidden=row(output['flow_hidden']);code=row(output['code']);mask=row(batch['frame_mask'])
-    generator=torch.Generator(device=coarse.device).manual_seed(config.training.seed+1009*step+rank+32452843*sample_sequence)
-    noise=torch.randn(coarse.shape,device=coarse.device,dtype=coarse.dtype,generator=generator)
-    endpoint=model.flow.endpoint(coarse,hidden,code,mask,noise,steps=config.model.flow_steps)
-    endpoint_mel=endpoint.float()*config.model.mel_std+config.model.mel_mean
-    terms={}
-    if config.loss.flow_endpoint>0:
-        target=row(batch['mel'])
-        endpoint_mask = row(supervised)
-        target = torch.where(endpoint_mask[..., None], target, endpoint_mel.detach())
-        error=(endpoint_mel-target).abs()
-        terms['flow_endpoint']=weighted_mean(error,endpoint_mask)*config.loss.flow_endpoint*endpoint_ratio
-    if enabled:
-        # 声码器额外读取左右32帧上下文；只监督中心有效0.5–1.0s，不学习零填边缘。
-        a,b=window_context(supervised[i],start,end)
-        mel=endpoint_mel[:,a:b]
-        full_f0=output['f0'][i:i+1].float()
-        f0=full_f0[:,a:b];voiced=row(output['voiced'])[:,a:b]
-        visible=row(supervised)[:,a:b];voiced=voiced & visible;parameters=row(output['source_filter'])[:,a:b].float()
-        source_noise=torch.randn((1,1,(b-a)*vocoder.generator.upp),device=mel.device,generator=generator)
-        # 声码器始终FP32。autocast关闭不等于no_grad，Mel/Flow/微观头VJP全部保留。
-        with torch.autocast(device_type=mel.device.type,enabled=False):
-            audio=render_acoustic_waveform(vocoder,model.wave_source,parameters,mel.float(),f0.float(),voiced,visible,source_noise,
-                phase=vocoder.generator.source_phase(full_f0)[:,:,a*vocoder.generator.upp:b*vocoder.generator.upp])
-            hop=config.audio['hop_size'];left=(start-a)*hop;right=(end-a)*hop
-            audio=audio[:,left:right]
-            target=batch['waveform'][i:i+1,start*hop:end*hop].float()
-            target_f0=batch['f0'][i:i+1,start:end]
-            target_voiced=batch['voiced'][i:i+1,start:end]
-            losses=waveform_objectives(audio,target,target_f0,target_voiced,supervised[i:i+1,start:end],
-                sample_rate=config.audio['sample_rate'],hop=hop)
-            scales={'wave_stft':config.loss.waveform_stft,'wave_valley':config.loss.inter_harmonic_valley,
-                'wave_macro':config.loss.waveform_macro,'wave_macro_delta':config.loss.waveform_macro_difference,
-                'wave_hf_mod':config.loss.glottal_modulation}
-            terms.update({key:value*scales[key]*config.loss.waveform*ratio for key,value in losses.items()})
-            # 第一微观参数预测接触商代理，同时影响有界脉冲；不监督未知CQ帧。
-            index=STATE_INDEX['egg_contact_quotient']
-            physical=decode_state(batch['state_target'][i:i+1,a:b])
-            cq=physical['egg_contact_quotient']
-            cq_weight=batch['state_weight'][i:i+1,a:b,index]*visible
-            terms['micro_contact']=weighted_mean((parameters[...,0].sigmoid()-cq).abs(),cq_weight)*config.loss.glottal*ratio
-    return {'total':sum(terms.values(),output['mel'].sum()*0),**terms}
+    wave_samples = _positive_samples(config.training.waveform_samples, 'waveform_samples')
+    flow_samples = _positive_samples(config.training.flow_endpoint_samples, 'flow_endpoint_samples')
+    ratio = ramp(step, config.loss.waveform_start_step, config.loss.waveform_warmup_steps)
+    endpoint_ratio = ramp(step, config.loss.flow_endpoint_start_step, config.loss.flow_endpoint_warmup_steps)
+    wave_enabled = config.loss.waveform > 0 and ratio > 0
+    endpoint_enabled = config.loss.flow_endpoint > 0 and endpoint_ratio > 0
+    if not wave_enabled and not endpoint_enabled:
+        return {}, 0, 0
+    count = max(wave_samples if wave_enabled else 0, flow_samples if endpoint_enabled else 0)
+    visible_mask = audio_visible_mask(batch)
+    selector = choose_validation_windows if collect_endpoints else choose_windows
+    plan = selector(visible_mask, config, step, samples=count, rank=rank,
+        sample_sequence=sample_sequence, phrase_mask=loss_frame_mask(batch))
+    if collect_endpoints:
+        output['_validation_waveform_support'] = {
+            'selected_phrases': len(plan), 'samples': sum(end-start for _, start, end in plan)
+                * config.audio['hop_size'],
+            'short_windows': sum((end-start)*config.audio['hop_size']/config.audio['sample_rate']
+                < config.training.waveform_min_seconds for _, start, end in plan)}
+        if not plan:
+            return {}, 0, 0
+    # 一次取回所有选中乐句的真实右边界；frame_mask 中的前窗和内部孔洞原样保留。
+    indices = [index for index, _, _ in plan]
+    selected_mask = batch['frame_mask'][indices]
+    positions = torch.arange(1, selected_mask.shape[1] + 1, device=selected_mask.device)
+    lengths = (selected_mask.long() * positions).amax(1).detach().cpu().tolist()
+    maximum = max(lengths)
+
+    def padded_rows(value):
+        # 仅右侧补齐到本组最长句，cat/pad 保留每条原始主干图的反向连接。
+        return torch.cat([F.pad(value[index:index + 1, :frames],
+            (0, maximum - frames) if value.ndim == 2 else (0, 0, 0, maximum - frames))
+            for (index, _, _), frames in zip(plan, lengths)], dim=0)
+
+    coarse = padded_rows(output['coarse_normalized_mel'])
+    hidden, code, mask = padded_rows(output['flow_hidden']), padded_rows(output['code']), padded_rows(batch['frame_mask'])
+    generators, noises = [], []
+    for phrase_position, ((index, _, _), frames) in enumerate(zip(plan, lengths)):
+        generator = torch.Generator(device=coarse.device).manual_seed(
+            sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence, phrase_index=phrase_position))
+        # 必须先以旧 B=1 的原句形状抽样，再补零；直接抽 [K,T_max,M] 会改变
+        # 短句的随机数及同一个生成器随后 source_noise 的流位置。
+        shape = output['coarse_normalized_mel'][index:index + 1, :frames].shape
+        noise = torch.randn(shape, device=coarse.device, dtype=coarse.dtype, generator=generator)
+        generators.append(generator)
+        noises.append(F.pad(noise, (0, 0, 0, maximum - frames)))
+    endpoints = model.flow.endpoint(coarse, hidden, code, mask, torch.cat(noises, dim=0),
+        steps=config.model.flow_steps)
+    if collect_endpoints:
+        # 只在验证保存已算出的整句终点，物理看板不重复执行昂贵的八步 Flow。
+        output['_validation_endpoints'] = {index: endpoints[position:position + 1, :frames].detach()
+            for position, (index, _, _) in enumerate(plan) for frames in [lengths[position]]}
+
+    endpoint_losses, waveform_losses = [], {}
+    for position, ((index, start, end), frames, generator) in enumerate(zip(plan, lengths, generators)):
+        def row(value):
+            # 每句损失仍按原始时轴计算，不把补齐帧计入分母或声码器上下文。
+            return value[index:index + 1, :frames]
+
+        supervised = row(visible_mask)
+        endpoint = endpoints[position:position + 1, :frames]
+        endpoint_mel = endpoint.float() * config.model.mel_std + config.model.mel_mean
+        if endpoint_enabled and position < flow_samples:
+            target = torch.where(supervised[..., None], row(batch['mel']), endpoint_mel.detach())
+            endpoint_losses.append(weighted_mean((endpoint_mel - target).abs(), supervised))
+        if not wave_enabled or position >= wave_samples:
+            continue
+        # 声码器额外读取左右 32 帧上下文，只有中心的连续有效窗参与波形监督。
+        first, last = window_context(visible_mask[index], start, end)
+        mel = endpoint_mel[:, first:last]
+        # 保留整句原始 F0，包括末端音频缺失后的谱面条件，避免最后一帧扫频被截断。
+        full_f0 = output['f0'][index:index + 1].float()
+        f0 = full_f0[:, first:last]
+        visible = supervised[:, first:last]
+        voiced = row(output['voiced'])[:, first:last] & visible
+        parameters = row(output['source_filter'])[:, first:last].float()
+        source_noise = torch.randn((1, 1, (last - first) * vocoder.generator.upp),
+            device=mel.device, dtype=torch.float32, generator=generator)
+        # 关闭 autocast 仅保证 FP32；不能使用 no_grad 或 detach 封锁 VJP。
+        with torch.autocast(device_type=mel.device.type, enabled=False):
+            audio = render_acoustic_waveform(vocoder, model.wave_source, parameters,
+                mel.float(), f0, voiced, visible, source_noise,
+                phase=vocoder.generator.source_phase(full_f0)[:, :,
+                    first * vocoder.generator.upp:last * vocoder.generator.upp])
+            hop = config.audio['hop_size']
+            audio = audio[:, (start - first) * hop:(end - first) * hop]
+            target = batch['waveform'][index:index + 1, start * hop:end * hop].float()
+            losses = waveform_objectives(audio, target,
+                batch['f0'][index:index + 1, start:end], batch['voiced'][index:index + 1, start:end],
+                visible_mask[index:index + 1, start:end],
+                sample_rate=config.audio['sample_rate'], hop=hop)
+            # 接触商只使用当前句且有真实音频支持的逐轴权重，内部孔洞不补监督。
+            physical = decode_state(batch['state_target'][index:index + 1, first:last])
+            cq = physical['egg_contact_quotient']
+            cq_weight = batch['state_weight'][index:index + 1, first:last,
+                STATE_INDEX['egg_contact_quotient']] * visible
+            losses['micro_contact'] = weighted_mean((parameters[..., 0].sigmoid() - cq).abs(), cq_weight)
+        for name, value in losses.items():
+            waveform_losses.setdefault(name, []).append(value)
+    terms = {}
+    if endpoint_losses:
+        terms['flow_endpoint'] = torch.stack(endpoint_losses).mean() * config.loss.flow_endpoint * endpoint_ratio
+    scales = {'wave_stft': config.loss.waveform_stft, 'wave_valley': config.loss.inter_harmonic_valley,
+        'wave_macro': config.loss.waveform_macro, 'wave_macro_delta': config.loss.waveform_macro_difference,
+        'wave_hf_mod': config.loss.glottal_modulation,
+        'lf_cycle_coherence': config.loss.lf_cycle_coherence, 'glottal_tilt': config.loss.glottal_tilt}
+    for name, values in waveform_losses.items():
+        scale = config.loss.glottal if name == 'micro_contact' else scales[name] * config.loss.waveform
+        terms[name] = torch.stack(values).mean() * scale * ratio
+    return terms, min(wave_samples, len(plan)) if wave_enabled else 0, len(endpoint_losses)
+
+
+def coupled_waveform_objectives(model, output, batch, config, vocoder, step, *, rank=0,
+                                sample_sequence=0, distributed=False, collect_endpoints=False):
+    """训练时按全球实际句数归一；rank0-only 验证必须显式保持 distributed=False。
+
+    DDP 随后会对梯度除 world_size，因此本地均值乘 world_size*K_local/K_global。
+    波形/终点分别计数。先完整计算本地目标再汇总计数与失败位，某 rank 无安全窗
+    或渲染失败时所有 rank 同步退出，不能让其余 rank 卡在归一 collective。
+    """
+    error = None
+    terms, wave_count, flow_count = {}, 0, 0
+    try:
+        terms, wave_count, flow_count = _local_coupled_objectives(model, output, batch,
+            config, vocoder, step, rank=rank, sample_sequence=sample_sequence,
+            **({'collect_endpoints': True} if collect_endpoints else {}))
+    except Exception as caught:
+        error = caught
+    if distributed:
+        if not torch.distributed.is_initialized():
+            raise RuntimeError('分布式 coupled 归一要求已初始化 process group')
+        counts = torch.tensor([wave_count, flow_count, int(error is not None)],
+            device=output['mel'].device, dtype=torch.int64)
+        torch.distributed.all_reduce(counts)
+        global_wave, global_flow, failures = counts.tolist()
+        if failures:
+            messages = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(messages, None if error is None else str(error))
+            raise ValueError(f'coupled 本地目标分布式失败：{messages}') from error
+        world = torch.distributed.get_world_size()
+        terms = {name: value * (world * (flow_count if name == 'flow_endpoint' else wave_count)
+            / max(1, global_flow if name == 'flow_endpoint' else global_wave))
+            for name, value in terms.items()}
+    elif error is not None:
+        raise error
+    return {'total': sum(terms.values(), output['mel'].sum() * 0), **terms}

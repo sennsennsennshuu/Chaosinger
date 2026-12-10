@@ -103,9 +103,11 @@ class TestAutoLabelContract(unittest.TestCase):
             with self.subTest(events=events), self.assertRaises(ValueError):
                 validate_events(events, 1, kind='phone')
 
-    def test_runtime_path_explicit(self):
-        with self.assertRaisesRegex(ValueError, 'llama_runtime_dir'):
-            normalize_options({})
+    def test_runtime_defaults_to_checkpoint_directory(self):
+        # 默认运行库随冻结输入归位；不能继续要求显式填写旧artifacts路径。
+        options = normalize_options({})
+        self.assertEqual(Path(options['llama_runtime_dir']).resolve(),
+                         Path('checkpoints/vocal2midi2/llama_runtime').resolve())
 
     def test_unknown_option_not_silent(self):
         with self.assertRaisesRegex(ValueError, '未知'):
@@ -130,7 +132,7 @@ class TestAutoLabelContract(unittest.TestCase):
     def test_no_empty_success(self):
         result = auto_label_dataset({'name': 'empty', 'label_mode': 'auto_vocal2midi2',
             'speaker': 'explicit', 'language': 'zh', 'audio_files': []},
-            {'llama_runtime_dir': 'artifacts/vocal2midi_runtime/b9453'}, self.root/'empty')
+            {}, self.root/'empty')
         self.assertFalse(result['passed'])
         self.assertFalse(result['real_model_inference'])
         self.assertEqual(result['csv_rows'], 0)
@@ -253,8 +255,11 @@ def run_real_gate(language='zh'):
                   if language == 'zh' else {'mode': 'recording', 'namespace': original['speaker'],
                                             'verified_song_identity': False}),
         'audio_files': [original['copied_audio']]}
-    options = {'checkpoint_root':'checkpoints/vocal2midi2','llama_runtime_dir':'artifacts/vocal2midi_runtime/b9453',
-               'asr_engine':'qwen3','device':'cpu'}
+    import yaml
+    current = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
+    # 真实短原音门禁显式CPU；正式配置的GPU选择与默认运行时路径保持不变。
+    options = {**current['auto_labeling'], 'device': 'cpu',
+               **{key: current[key] for key in ('dictionaries','global_phonemes','merged_phoneme_groups')}}
     gate = {'schema_version':3,'passed':False,'real_model_inference':False,
             'stages':{s:{'executed':False} for s in STAGES},'source_files':{},'model_files':{}}
     try:

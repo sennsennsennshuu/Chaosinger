@@ -3,7 +3,7 @@ from __future__ import annotations
 
 def acoustic_scalar_tag(tag):
     """保留v3全部真实优化项；不以过期目标名白名单藏掉新的波形/物理损失。"""
-    return tag.startswith(('train/loss/','valid/loss/','train/lr','train/grad_norm'))
+    return tag.startswith(('train/loss/','valid/loss/','valid/physics/','train/lr','train/grad_norm'))
 
 class Monitor:
     """Scalars/Images/Audio共享同一个Writer，媒体以sample编号形成可折叠组。"""
@@ -12,6 +12,10 @@ class Monitor:
         self.writer=SummaryWriter(str(directory),purge_step=purge_step)
     def scalars(self,split,values,step):
         for name,value in values.items():self.writer.add_scalar(split+'/loss/'+name,float(value),step)
+    def physical_scalars(self,values,step):
+        # H：物理观测使用独立命名空间；缺测值不冒充零损失或零误差。
+        for name,value in values.items():
+            self.writer.add_scalar('valid/physics/'+name,float(value),step)
     def preview(self,index,step,*,gt,diff,aux,sample_rate,image=None):
         import torch
         waves=[torch.as_tensor(value).float().reshape(1,-1) for value in (gt,diff,aux)]

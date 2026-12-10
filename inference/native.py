@@ -8,7 +8,7 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from basics.config import config_from_dict, config_fingerprint
+from basics.config import config_from_dict, inference_config_fingerprint
 from basics.contract import CONTRACT_BUFFER, require_contract
 from basics.phonemes import vocabulary_size
 from deployment.contracts import relative_path, sha256_file
@@ -27,7 +27,7 @@ def read_inference_checkpoint(path, *, allow_untrained=False):
     config = config_from_dict(raw)
     # runner唯一根格式：即使metadata内存在同名字段，也不能替代这些必需字段。
     # 归一化尺度包含在完整有效配置指纹中，32维顺序由完整状态合同单独核验。
-    if payload.get('config_hash') != config_fingerprint(config):
+    if payload.get('config_hash') != inference_config_fingerprint(config, raw):
         raise ValueError('检查点根config_hash缺失或与完整v3配置摘要不匹配')
     require_contract(payload.get('state_contract'))
     if payload.get('task') != config.task:

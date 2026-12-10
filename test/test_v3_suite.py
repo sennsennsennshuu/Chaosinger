@@ -19,7 +19,18 @@ class GateResult(unittest.TextTestResult):
 
 
 def main():
-    suite = unittest.defaultTestLoader.discover('test', pattern='test_v3_*.py', top_level_dir='.')
+    discovered = unittest.defaultTestLoader.discover('test', pattern='test_v3_*.py', top_level_dir='.')
+    def cases(suite):
+        for entry in suite:
+            if isinstance(entry, unittest.TestSuite):
+                yield from cases(entry)
+            else:
+                yield entry
+    # ONNX 预处理准入依赖 RMVPE 的真实等价收据。冷启动先执行 RMVPE 并完成
+    # tearDownClass 封口，再执行消费者；不把尚未生成的收据当成已验收输入。
+    ordered = list(cases(discovered))
+    ordered.sort(key=lambda test: 0 if test.id().startswith('test.test_v3_rmvpe.') else 1)
+    suite = unittest.TestSuite(ordered)
     runner = unittest.TextTestRunner(verbosity=2, resultclass=GateResult)
     result = runner.run(suite)
     document = {'schema_version': 3, 'passed': result.wasSuccessful(),

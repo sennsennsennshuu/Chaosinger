@@ -14,7 +14,7 @@ def asr_probe(language="zh"):
     import soundfile as sf
     from preprocessing.vocal2midi_runtime import RealModels
     from preprocessing.auto_label_contract import atomic_json
-    options = {'asr_engine': 'qwen3', 'device': 'cpu', 'llama_runtime_dir': 'artifacts/vocal2midi_runtime/b9453',
+    options = {'asr_engine': 'qwen3', 'device': 'cpu', 'llama_runtime_dir': 'checkpoints/vocal2midi2/llama_runtime',
                'qwen_model_dir': 'checkpoints/vocal2midi2/Qwen3-ASR-1.7B-dml', 'max_decode_tokens': 128,
                'min_asr_probability': .05}
     if language == 'ja':

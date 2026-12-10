@@ -1,24 +1,79 @@
 """固定 llama.cpp b9453 的项目内可复现 bootstrap；不下载或更换 ASR 模型。
 
 Windows 校验官方 release digest 后部署 CPU DLL。Linux 仅从同 tag 构建共享库，
-所有检出、构建、运行库和日志留在显式 artifacts 目录；不写系统或 checkpoints。
+运行库仅写显式 artifacts 目录或固定 checkpoints/vocal2midi2/llama_runtime；
+下载包、源码检出和构建仍留在 artifacts；不写系统、原始 data 或其他 checkpoints。
 只有用户/部署显式运行本入口才联网，模型推理与预检均不自动安装。
 """
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.request
 import zipfile
+from uuid import uuid4
 
-from preprocessing.auto_label_contract import (relative_path, atomic_json, sha256_file, UPSTREAM_COMMIT)
+from preprocessing.auto_label_contract import (relative_path, canonical, sha256_file, UPSTREAM_COMMIT)
 
 TAG = "b9453"
+
+
+# 只有该目录是运行库归位的特例；不能把整个 checkpoints 开放为输出目录。
+CHECKPOINT_RUNTIME = Path("checkpoints/vocal2midi2/llama_runtime")
+
+
+def _reject_runtime_links(path):
+    """逐级检查未解析的路径，拒绝软链接、悬空链接和 Windows 目录联接。"""
+    path = Path(path)
+    # 先检查祖先，再检查子项，避免通过已存在的链接访问项目外目录。
+    for current in (*reversed(path.parents), path):
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError(f"运行库路径不允许软链接或 junction: {current}")
+
+
+def _runtime_target(value):
+    """保留公共合同的项目根校验，只为固定运行库目录增加受限写入例外。"""
+    target = relative_path(value)
+    # 不接受先穿越再归一化的路径，也拒绝 Windows 文件流与尾部别名。
+    if any(part == ".." or ":" in part or part.endswith((" ", ".")) for part in target.parts):
+        raise ValueError(f"运行库路径不允许路径穿越或别名: {value}")
+    if target != CHECKPOINT_RUNTIME and not target.is_relative_to(Path("artifacts")):
+        raise ValueError(f"运行库仅允许 artifacts 或 {CHECKPOINT_RUNTIME.as_posix()}: {value}")
+    _reject_runtime_links(target)
+    if target != CHECKPOINT_RUNTIME:
+        relative_path(target, output=True)
+    return target
+
+
+def _atomic_runtime_bytes(path, data):
+    """仅向校验过的运行库目录原子发布文件，不放宽公共 atomic_json 的写域。"""
+    path = Path(path)
+    _runtime_target(path.parent)
+    _reject_runtime_links(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # 下载或构建期间路径可能发生变化，发布前必须重新验证。
+        _runtime_target(path.parent)
+        _reject_runtime_links(path)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def prepare_runtime(runtime_dir, *, build_jobs=1):
@@ -26,8 +81,17 @@ def prepare_runtime(runtime_dir, *, build_jobs=1):
     # 单任务可避免cc1plus被OOM杀死；显式--build-jobs可在资源充足时提速。
     if type(build_jobs) is not int or build_jobs < 1:
         raise ValueError("build_jobs 必须为正整数")
-    target = relative_path(runtime_dir, output=True)
+    target = _runtime_target(runtime_dir)
+    # 归位仅影响最终运行库；下载和构建不得落进冻结模型所在的 checkpoints。
+    workspace = target.parent if target.is_relative_to(Path("artifacts")) else Path("artifacts/vocal2midi_runtime")
+    workspace = _runtime_target(target if workspace == Path(".") else workspace)
+    for name in (f"llama-{TAG}-bin-win-cpu-x64.zip", f"llama.cpp-{TAG}", f"llama.cpp-{TAG}-build"):
+        _reject_runtime_links(workspace / name)
+    if target.is_dir():
+        for path in target.iterdir():
+            _reject_runtime_links(path)
     target.mkdir(parents=True, exist_ok=True)
+    workspace.mkdir(parents=True, exist_ok=True)
     source = {}
     if sys.platform == "win32":
         name = f"llama-{TAG}-bin-win-cpu-x64.zip"
@@ -36,7 +100,8 @@ def prepare_runtime(runtime_dir, *, build_jobs=1):
         with urllib.request.urlopen(req, timeout=60) as f:
             release = json.load(f)
         asset = next(a for a in release["assets"] if a["name"] == name)
-        archive = target.parent / name
+        archive = workspace / name
+        _reject_runtime_links(archive)
         # 既有压缩包仍逐字节复核，不靠文件名/大小确认其身份。
         if not archive.is_file():
             urllib.request.urlretrieve(asset["browser_download_url"], archive)
@@ -47,20 +112,21 @@ def prepare_runtime(runtime_dir, *, build_jobs=1):
             for member in z.infolist():
                 if not member.filename.endswith(".dll"):
                     continue
-                if Path(member.filename).name != member.filename:
+                if (Path(member.filename).name != member.filename
+                        or PureWindowsPath(member.filename).name != member.filename
+                        or ":" in member.filename):
                     raise ValueError("运行库压缩包存在目录穿越或非预期布局")
                 p = target / member.filename
                 data = z.read(member)
                 # 安装为同目录原子替换，已有相同库可安全重跑。
-                from preprocessing.auto_label_contract import atomic_bytes
-                atomic_bytes(p, data)
+                _atomic_runtime_bytes(p, data)
         source = {"url": asset["browser_download_url"], "archive_sha256": actual}
         mandatory = ("llama.dll", "ggml.dll", "ggml-base.dll")
     elif sys.platform.startswith("linux"):
         for command in ("git", "cmake"):
             if shutil.which(command) is None:
                 raise RuntimeError(f"Linux b9453 CPU 构建需要 {command} 与 C/C++ 编译器；未静默换运行库")
-        checkout, build = target.parent / f"llama.cpp-{TAG}", target.parent / f"llama.cpp-{TAG}-build"
+        checkout, build = workspace / f"llama.cpp-{TAG}", workspace / f"llama.cpp-{TAG}-build"
         if not checkout.exists():
             subprocess.run(["git", "clone", "--depth", "1", "--branch", TAG,
                 "https://github.com/ggml-org/llama.cpp.git", checkout.as_posix()], check=True, cwd=Path.cwd())
@@ -79,11 +145,14 @@ def prepare_runtime(runtime_dir, *, build_jobs=1):
                        check=True, cwd=Path.cwd())
         for p in (build / "bin").glob("*.so*"):
             if p.name.startswith(("libllama", "libggml")):
-                shutil.copyfile(p, target / p.name)
+                _atomic_runtime_bytes(target / p.name, p.read_bytes())
         source = {"repository": "https://github.com/ggml-org/llama.cpp.git", "tag": TAG, "commit": commit}
         mandatory = ("libllama.so", "libggml.so", "libggml-base.so")
     else:
         raise RuntimeError("本 bootstrap 仅支持 Windows x64 / Linux；不冒充未验证的平台支持")
+    _runtime_target(target)
+    for path in target.iterdir():
+        _reject_runtime_links(path)
     for name in mandatory:
         if not (target / name).is_file():
             raise FileNotFoundError(target / name)
@@ -91,13 +160,13 @@ def prepare_runtime(runtime_dir, *, build_jobs=1):
     manifest = {"schema_version": 3, "llama_cpp_tag": TAG, "platform": sys.platform,
                 "backend": "cpu", "upstream_vocal2midi_commit": UPSTREAM_COMMIT,
                 "source": source, "library_files": libraries, "verification": "build_or_official_release_digest"}
-    atomic_json(target / "runtime_manifest.json", manifest)
+    _atomic_runtime_bytes(target / "runtime_manifest.json", canonical(manifest) + b"\n")
     return manifest
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-dir", required=True, help="显式项目相对 artifacts 运行库目录")
+    parser.add_argument("--runtime-dir", required=True, help="显式项目相对运行库目录：artifacts/... 或 checkpoints/vocal2midi2/llama_runtime")
     parser.add_argument("--build-jobs", type=int, default=1, help="Linux共享库编译并行度；无卡环境默认1避免OOM")
     args = parser.parse_args()
     receipt = prepare_runtime(args.runtime_dir, build_jobs=args.build_jobs)

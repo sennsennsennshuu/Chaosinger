@@ -348,7 +348,10 @@ class AcousticSinger(ScoreEncoder):
             return None
         lower = getattr(training, 'aco_state_jitter_std_min', .01)
         upper = getattr(training, 'aco_state_jitter_std_max', .02)
-        if (any(type(value) not in (int, float) or not math.isfinite(value) for value in (lower, upper))
+        # 配置在正式入口和 eager 增强编排中先校验；张量主干编译时不重做
+        # Python math.isfinite，避免把配置常数转换成不可追踪的 torch 布尔输出。
+        if not torch.compiler.is_compiling() and (
+                any(type(value) not in (int, float) or not math.isfinite(value) for value in (lower, upper))
                 or not 0. <= lower <= upper <= .1):
             raise ValueError('ACO state jitter std 必须为有限 0 <= min <= max <= 0.1')
         if upper == 0.:

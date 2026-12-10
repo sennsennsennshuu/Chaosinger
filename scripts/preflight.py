@@ -34,7 +34,9 @@ def verify_v2_readonly():
 
 def verify_g_preservation():
     """G升级保留协调会话最新文档和32维契约，不批量重写README/use/SPEC。"""
-    baseline=artifact_path('artifacts/v3_gates/g7_20261209_baseline.json')
+    # H 为用户后续正式授权；使用独立快照，不覆写 G 历史保护证据。
+    current=artifact_path('artifacts/h_section_20261210/preservation.json')
+    baseline=current if current.is_file() else artifact_path('artifacts/v3_gates/g7_20261209_baseline.json')
     if not baseline.is_file():
         return {'verified':False,'reason':'非G本地验收现场'}
     frozen=read_json(baseline)
@@ -46,13 +48,14 @@ def verify_g_preservation():
 
 
 def run_command(command, log, *, environment=None):
-    result = subprocess.run(command, cwd=PROJECT_ROOT, text=True, encoding='utf-8', errors='replace',
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment)
+    # 长门禁即时落盘完整日志；进程仍在运行时即可定位失败或资源等待。
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(result.stdout, encoding='utf-8')
+    with log.open('w', encoding='utf-8') as output:
+        result = subprocess.run(command, cwd=PROJECT_ROOT, text=True, encoding='utf-8', errors='replace',
+                                stdout=output, stderr=subprocess.STDOUT, env=environment)
     if result.returncode:
         raise RuntimeError('门禁失败，请查看' + log.relative_to(PROJECT_ROOT).as_posix())
-    return result.stdout
+    return log.read_text(encoding='utf-8', errors='replace')
 
 
 def _verify_source_files(files, description):
@@ -206,6 +209,29 @@ def require_g_tests(unit):
     return counts
 
 
+
+def require_training_speed_tests(unit):
+    """提速开关须由本轮实际行为测试覆盖，整模块跳过不能签发正式门禁。"""
+    prefixes = {name: 'test.test_v3_speed_' + name + '.'
+                for name in ('runner', 'cache', 'blocks', 'acoustic', 'compile')}
+    successes = unit.get('successes', [])
+    counts = {name: sum(test.startswith(prefix) for test in successes)
+              for name, prefix in prefixes.items()}
+    if any(value < 1 for value in counts.values()):
+        raise RuntimeError('五项训练提速专项未实际全部通过：' + str(counts))
+    return counts
+
+def require_h_tests(unit):
+    """H 六个专项必须在本轮实际通过，不能用整模块 skip 替代。"""
+    names = ('waveform', 'physical', 'metrics', 'sampling', 'compatibility', 'validation')
+    successes = unit.get('successes', [])
+    counts = {name: sum(test.startswith('test.test_v3_h_' + name + '.') for test in successes)
+              for name in names}
+    if any(value < 1 for value in counts.values()):
+        raise RuntimeError('H 专项没有全部实际通过：' + str(counts))
+    return counts
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-tests', action='store_true')
@@ -249,6 +275,8 @@ def main(argv=None):
                 report['tests']['real_training_manifest'] = environment['CHAOSINGER_REAL_TRAINING_MANIFEST']
                 report['tests']['D_E_incremental'] = require_incremental_tests(unit)
                 report['tests']['G_1_to_7'] = require_g_tests(unit)
+                report['tests']['training_speed'] = require_training_speed_tests(unit)
+                report['tests']['H'] = require_h_tests(unit)
             report['gates'].update(unit=True, waveform_gradient=True)
         if args.replay_deployment:
             run_command([sys.executable, '-B', '-m', 'test.test_v3_deployment_replay'], output/'source_replay.log')

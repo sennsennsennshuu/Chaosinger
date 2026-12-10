@@ -189,7 +189,7 @@ class TestV3AutoLabelingOptions(unittest.TestCase):
         result = effective_auto_labeling({"device": "cpu", "asr_context": "旧提示"}, {
             "device": "dml", "asr_context": "新提示", "resume": False,
             "worker_timeout_seconds": 3600, "stop_after": "tifa",
-            "llama_runtime_dir": "artifacts/vocal2midi_runtime/b9453",
+            "llama_runtime_dir": "checkpoints/vocal2midi2/llama_runtime",
             "rmvpe_model": "checkpoints/rmvpe/model.pt"})
         self.assertEqual(result["device"], "dml")
         self.assertEqual(result["asr_context"], "新提示")
@@ -234,7 +234,7 @@ class TestV3AutoLabelingOptions(unittest.TestCase):
                       {"onset_tolerance": -.1}, {"resume": 1},
                       {"game_steps": []}, {"game_steps": [0., .5, .5]},
                       {"game_steps": [0., .9, .8]}, {"game_steps": [False, .5]},
-                      {"asr_engine": "auto"}, {"device": "cuda"}, {"stop_after": "guessed"},
+                      {"asr_engine": "auto"}, {"device": "vulkan"}, {"stop_after": "guessed"},
                       {"vocabulary": [], "vocabulary_path": "artifacts/vocab.json"}):
             with self.subTest(value=value), self.assertRaises((TypeError, ValueError)):
                 effective_auto_labeling(value)
@@ -257,8 +257,10 @@ class TestV3AutoLabelingOptions(unittest.TestCase):
 
     def test_qwen_runtime_requirement_stays_at_execution_boundary(self):
         self.assertEqual(effective_auto_labeling({})["asr_engine"], "qwen3")
-        with self.assertRaisesRegex(ValueError, "llama_runtime_dir"):
-            normalize_options({})
+        # 参数归一化补齐新的冻结运行库默认目录，实际文件仍在执行预检中验签。
+        options = normalize_options({})
+        self.assertEqual(Path(options["llama_runtime_dir"]).resolve(),
+                         Path("checkpoints/vocal2midi2/llama_runtime").resolve())
 
     def test_normalized_full_config_is_idempotent(self):
         first = effective_auto_labeling({"max_decode_tokens": 768})
@@ -367,7 +369,7 @@ class TestV3ChunkedAsr(unittest.TestCase):
                      patch.object(llama, "llama_vocab_n_tokens", return_value=4), \
                      patch.object(llama, "llama_get_logits_ith", return_value=logits), \
                      patch.dict("os.environ", {}, clear=False):
-                    adapter = RealModels({"llama_runtime_dir": "artifacts/vocal2midi_runtime/b9453"})
+                    adapter = RealModels({"llama_runtime_dir": "checkpoints/vocal2midi2/llama_runtime"})
                     if fail_first:
                         with self.assertRaisesRegex(ValueError, "asr_not_closed"):
                             adapter.asr(np.zeros(25 * 16000, np.float32), 16000, "zh")
@@ -542,7 +544,7 @@ class TestV3AutoLabelingIntegration(_TemporaryProjectArtifacts):
             return SimpleNamespace(returncode=0)
         with patch("preprocessing.auto_label.model_preflight", side_effect=preflight), \
              patch("preprocessing.auto_label.subprocess.run", side_effect=fake_worker):
-            report = auto_label_dataset(dataset, {"llama_runtime_dir": "artifacts/vocal2midi_runtime/b9453"},
+            report = auto_label_dataset(dataset, {"llama_runtime_dir": "checkpoints/vocal2midi2/llama_runtime"},
                                         self.root / "published", stage="pretrain")
         self.assertTrue(report["passed"], report.get("errors"))
         with Path(report["csv_path"]).open(encoding="utf-8", newline="") as handle:

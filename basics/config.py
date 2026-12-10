@@ -47,6 +47,37 @@ def artifact_path(value: str | Path) -> Path:
     return resolved
 
 
+def prepared_cache_path(value: str | Path, *, allow_base: bool = False) -> Path:
+    """仅解析阶段特征缓存；不扩大全局 artifact_path 的生成物权限。
+
+    旧缓存继续使用 artifacts 的独立子目录，新缓存仅允许 data/binary 下的
+    pretrain、finetune 及其子目录。data/binary 本身只作为配置中的阶段基目录，
+    写入器不得直接向该共享根发布 manifest。逐级检查未经 resolve 的路径，
+    防止项目内部的链接别名绕过真实目标校验；Windows 路径规则在各平台一致。
+    """
+    resolved = project_path(value, output=True)
+    relative = Path(str(value).replace('\\', '/'))
+    parts = PurePosixPath(str(value).replace('\\', '/')).parts
+    # 拒绝先穿越再返回、Windows 尾点/尾空格别名和 NTFS 备用数据流。
+    if any(part == '..' or part != part.rstrip(' .') or ':' in part or '\0' in part
+           for part in parts):
+        raise ValueError(f'缓存路径不能含路径穿越或 Windows 路径别名：{value}')
+    path = PROJECT_ROOT / relative
+    artifact_root = PROJECT_ROOT / 'artifacts'
+    binary_root = PROJECT_ROOT / 'data' / 'binary'
+    in_artifacts = path != artifact_root and path.is_relative_to(artifact_root)
+    binary_parts = path.relative_to(binary_root).parts if path.is_relative_to(binary_root) else ()
+    in_binary_stage = bool(binary_parts) and binary_parts[0] in ('pretrain', 'finetune')
+    if not (in_artifacts or in_binary_stage or (allow_base and path == binary_root)):
+        raise ValueError('特征缓存必须位于 artifacts 独立子目录或 data/binary/<pretrain|finetune>')
+    current = PROJECT_ROOT
+    for part in path.relative_to(PROJECT_ROOT).parts:
+        current = current / part
+        if current.is_symlink() or current.is_junction():
+            raise ValueError('缓存路径不能含符号链接或 junction')
+    return resolved
+
+
 def _configuration_path(value: str | Path) -> Path:
     """配置只从 v3 内部读取；禁止通过 base_config 混载 v2 模型配置。"""
     return project_path(value, output=True)
@@ -66,7 +97,7 @@ class ModelConfig:
     dropout: float = .1
     drop_path_rate: float = .1
     state_stride: int = 4
-    gradient_checkpointing: bool = True
+    gradient_checkpointing: bool | str = True
     pitch_limit_cents: float = 1200.
     mel_mean: float = -5.
     mel_std: float = 3.
@@ -115,6 +146,12 @@ class LossConfig:
     waveform_gradient_mode: str = 'coupled'
     inter_harmonic_valley: float = .05
     glottal_modulation: float = .05
+    # H：逐窗相对 GT 监督，不增加状态维度或离散唱法分类头。
+    lf_cycle_coherence: float = .05
+    glottal_tilt: float = .03
+    state_coupling_diff: float = .05
+    glide_edge_weight: float = 1.5
+    glide_edge_seconds: float = .15
     waveform_stft_sizes: list[int] = field(default_factory=lambda: [256, 512, 1024, 2048, 4096])
     harmonic_frequency_min_hz: float = 2000.
     harmonic_frequency_max_hz: float = 10000.
@@ -180,6 +217,14 @@ class TrainingConfig:
     devices: str | int = 'auto'
     distributed_backend: str = 'auto'
     ema_decay: float = .999
+    # EMA 默认驻留训练设备；CPU 节省显存时可显式降低更新频率。
+    ema_device: str = 'auto'
+    ema_update_every: int = 1
+    # once 以冻结缓存为前提；每个进程首次读块仍进行完整内容和结构验签。
+    cache_verify_mode: str = 'once'
+    compile: bool = False
+    compile_mode: str = 'default'
+    float32_matmul_precision: str = 'high'
     output_dir: str = 'artifacts/checkpoints/variance'
     prepared_dir: str = 'artifacts/data'
     variance_checkpoint: str | None = None
@@ -216,6 +261,11 @@ class TrainingConfig:
     # 编码状态只抖动5:32；主F0/清浊和全部监督目标绝不原位修改。
     aco_state_jitter_std_min: float = .01
     aco_state_jitter_std_max: float = .02
+    # H：仅预训练可选补偿；每个原句最多追加一次，默认关闭。
+    dynamic_range_oversample: bool = False
+    dynamic_range_oversample_max: float = 2.
+    # VAR 配套 ACO 可选验证链；缺权重时波形预测指标必须明确为缺测。
+    validation_acoustic_checkpoint: str | None = None
 
 
 @dataclass
@@ -280,7 +330,7 @@ TOP_LEVEL_FIELD_MAP: dict[str, tuple[str, ...]] = {
         'finetune_warmup_steps', 'init_checkpoint', 'init_use_ema', 'target_speakers', 'teacher_device',
         'freezing_enabled', 'frozen_params', 'adaptive_resources', 'resource_interval', 'min_workers',
         'max_workers', 'prefetch_factor', 'pin_memory', 'cpu_threads', 'resource_memory_fraction',
-        'gpu_memory_reserve_mb', 'gpu_prefetch', 'distributed_backend', 'ema_decay', 'output_dir')},
+        'gpu_memory_reserve_mb', 'gpu_prefetch', 'distributed_backend', 'ema_decay', 'ema_device', 'ema_update_every', 'cache_verify_mode', 'compile', 'compile_mode', 'float32_matmul_precision', 'output_dir')},
     'max_updates': ('training', 'max_steps'), 'ds_workers': ('training', 'num_workers'),
     'val_check_interval': ('training', 'validate_every'), 'num_ckpt_keep': ('training', 'keep_checkpoints'),
     'pl_trainer_devices': ('training', 'devices'), 'binary_data_dir': ('training', 'prepared_dir'),
@@ -456,10 +506,24 @@ def config_from_dict(values: dict[str, Any]) -> Config:
         raise ValueError('模型卷积核或 dropout/drop_path_rate 无效')
     if m.mel_std <= 0 or m.pitch_limit_cents <= 0 or not 0 < m.voicing_threshold < 1 or not 0 <= m.reflow_t0 < 1:
         raise ValueError('Mel 尺度、音高范围、清浊阈值或 Reflow 起点无效')
+    if not (type(m.gradient_checkpointing) is bool or m.gradient_checkpointing == 'flow_only'):
+        raise ValueError('model.gradient_checkpointing 必须为 true/false/flow_only')
+    if min(m.encoder_layers, m.state_layers, m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.state_stride) < 1:
+        raise ValueError('模型层数、FFN 倍数及 stride 必须为正整数')
+    if m.kernel_size < 3 or m.kernel_size % 2 == 0 or not 0 <= m.dropout < 1 or not 0 <= m.drop_path_rate < 1:
+        raise ValueError('模型卷积核或 dropout/drop_path_rate 无效')
+    if m.mel_std <= 0 or m.pitch_limit_cents <= 0 or not 0 < m.voicing_threshold < 1 or not 0 <= m.reflow_t0 < 1:
+        raise ValueError('Mel 尺度、音高范围、清浊阈值或 Reflow 起点无效')
     if m.flow_steps != 8 or m.source_filter_revision != 3 or not 0 < m.source_filter_residual_limit <= .25:
         raise ValueError('v3 要求 flow_steps=8、source_filter_revision=3 和 (0,.25] 残差预算')
     if loss.objective_version != 3 or loss.waveform_gradient_mode != 'coupled':
         raise ValueError('v3 要求 objective_version=3 和 waveform_gradient_mode=coupled')
+    if not 1. <= loss.glide_edge_weight <= 2. or not 0. <= loss.glide_edge_seconds <= .15:
+        raise ValueError('H 滑腔边界权重须在[1,2]，窗口须在[0,0.15]秒')
+    if not 1. <= t.dynamic_range_oversample_max <= 2.:
+        raise ValueError('H 动态采样倍率须在[1,2]，禁止超过2倍')
+    if t.validation_acoustic_checkpoint is not None:
+        artifact_path(t.validation_acoustic_checkpoint)
     for name, value in asdict(loss).items():
         if name not in ('waveform_gradient_mode', 'waveform_stft_sizes') and value < 0:
             raise ValueError(f'loss.{name} 必须为非负数')
@@ -504,7 +568,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
                       'validate_every', 'save_every', 'log_every', 'keep_checkpoints', 'lr_decay_steps',
                       'lr_slow_start_reference_steps', 'resource_interval', 'prefetch_factor',
                       'tensorboard_media_interval', 'waveform_samples', 'waveform_batch_size',
-                      'waveform_batch_frames', 'flow_endpoint_samples', 'validation_cpu_threads')
+                      'waveform_batch_frames', 'flow_endpoint_samples', 'validation_cpu_threads', 'ema_update_every')
     _positive_ints(asdict(t), positive_names, 'training')
     nonnegative_names = ('warmup_steps', 'lr_slow_start_steps', 'num_workers', 'permanent_ckpt_start',
                          'permanent_ckpt_interval', 'min_workers', 'max_workers', 'cpu_threads',
@@ -518,6 +582,14 @@ def config_from_dict(values: dict[str, Any]) -> Config:
         raise ValueError('固定缓降分界必须介于 warmup 与参考周期之间，与 max_steps 无关')
     if not 0 <= t.ema_decay < 1 or not 0 < t.resource_memory_fraction < 1 or t.max_workers < t.min_workers or t.max_workers > 64:
         raise ValueError('EMA、自适应资源比例或 worker 范围无效')
+    if t.ema_device not in ('auto', 'cuda', 'cpu'):
+        raise ValueError('training.ema_device 必须为 auto/cuda/cpu')
+    if t.cache_verify_mode not in ('once', 'every_read'):
+        raise ValueError('training.cache_verify_mode 必须为 once/every_read')
+    if t.compile_mode not in ('default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'):
+        raise ValueError('training.compile_mode 不是受支持的编译模式')
+    if t.float32_matmul_precision not in ('highest', 'high', 'medium'):
+        raise ValueError('training.float32_matmul_precision 必须为 highest/high/medium')
     if t.devices != 'auto' and (type(t.devices) is not int or t.devices < 1):
         raise ValueError('devices 只支持 auto 或正整数')
     if t.distributed_backend not in ('auto', 'gloo', 'nccl'):
@@ -575,7 +647,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
                   analysis.analyzer_metadata, analysis.pitch_model, analysis.pitch_metadata, analysis.vr_checkpoint):
         project_path(value)
     artifact_path(t.output_dir)
-    artifact_path(t.prepared_dir)
+    prepared_cache_path(t.prepared_dir, allow_base=True)
     return config
 
 
@@ -667,4 +739,25 @@ def load_config(path: str | Path = 'configs/base.yaml', *, overlays: list[str | 
 def config_fingerprint(config: Config) -> str:
     """完整有效值参与 SHA256；继承写法和字典键顺序不影响指纹。"""
     payload = json.dumps(config.to_dict(), sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def inference_config_fingerprint(config: Config, saved: dict) -> str:
+    """只允许推理读取 H 之前的完整配置，不放宽训练断点的严格身份。
+
+    H 新字段全是训练目标、采样和验证选项，不进入模型数学图。旧声库保存配置
+    没有这些字段时按原字段集合验签；其它缺项、别名或配置篡改仍须立即拒绝。
+    """
+    values = config.to_dict()
+    optional = {'loss': ('lf_cycle_coherence', 'glottal_tilt', 'state_coupling_diff',
+        'glide_edge_weight', 'glide_edge_seconds'),
+        'training': ('dynamic_range_oversample', 'dynamic_range_oversample_max',
+            'validation_acoustic_checkpoint')}
+    for section, names in optional.items():
+        for name in names:
+            if name not in saved.get(section, {}):
+                values[section].pop(name)
+    if values != saved:
+        raise ValueError('检查点根 config_hash 必须绑定完整有效配置，不能缺少模型或音频字段')
+    payload = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf-8')
     return hashlib.sha256(payload).hexdigest()

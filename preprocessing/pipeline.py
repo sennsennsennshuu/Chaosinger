@@ -507,7 +507,7 @@ def main(argv=None):
     parser.add_argument('--stage', choices=('pretrain', 'finetune'))
     parser.add_argument('--scan-only', action='store_true')
     parser.add_argument('--dataset-name', action='append', dest='dataset_names')
-    parser.add_argument('--output', help='省略时按阶段输出至 artifacts/data/{pretrain,finetune}')
+    parser.add_argument('--output', help='省略时读取 dataset.yaml 的 binary_data_dir，并追加 pretrain/finetune 阶段名')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--tables-dir', help='预训练缓存目录，内含完整 tables.json 与 manifest.json；finetune必需')
     parser.add_argument('--cpu-threads', type=int, default=2)
@@ -520,6 +520,8 @@ def main(argv=None):
     parser.add_argument('--compact',action='store_true')
     parser.add_argument('--vr-checkpoint')
     parser.add_argument('--vr-device',choices=('cpu','cuda','auto'))
+    # 显式覆盖声道策略；省略时保留 dataset.yaml 的配置，不能覆盖为默认 reject。
+    parser.add_argument('--channel-policy', choices=('reject', 'mean'))
     for name in ('minimum-rms-dbfs','min-observation-quality','neighbor-max-gap-seconds',
                  'minimum-seconds','target-min-seconds','maximum-seconds','long-silence-seconds',
                  'breath-lead-seconds','silence-threshold-db','min-silence-hop-ms','max-sil-kept-ms',

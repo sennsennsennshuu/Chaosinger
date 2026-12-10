@@ -22,8 +22,12 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(width))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        scale = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
-        return (x.float() * scale).to(x.dtype) * self.weight.to(x.dtype)
+        # 导出仍使用原有 FP32 归约与显式回转，保持已验收的 ONNX 数学路径。
+        if torch.onnx.is_in_onnx_export():
+            scale = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+            return (x.float() * scale).to(x.dtype) * self.weight.to(x.dtype)
+        # 与原实现一样按输入精度使用增益；混精度下 dtype 一致才能命中原生融合。
+        return F.rms_norm(x, (self.weight.shape[0],), self.weight.to(x.dtype), 1e-6)
 
 
 class DropPath(nn.Module):
@@ -57,11 +61,37 @@ class RotaryAttention(nn.Module):
         self.output = nn.Linear(width, width, bias=False)
         inv = 10000 ** (-torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
         self.register_buffer('inv_frequency', inv, persistent=False)
+        # 运行时表不注册为参数或持久 buffer，严格续训的 state_dict 键名完全不变。
+        self._rope_cache = {}
+
+    def _apply(self, fn, recurse=True):
+        # 模型迁移设备/精度后释放旧表，也避免 inv_frequency 转换后复用过期数值。
+        result = super()._apply(fn, recurse=recurse)
+        self._rope_cache.clear()
+        return result
+
+    def _rotary_tables(self, x):
+        """动态图只计算当前长度；普通训练按设备、精度复用并成倍扩长。"""
+        length = x.shape[-2]
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            # 不向编译图写入含符号长度的 Python 字典；ONNX 保持动态位置原公式。
+            pos = torch.arange(length, device=x.device, dtype=torch.float32)
+            angle = pos[:, None] * self.inv_frequency[None, :]
+            return angle.cos().to(x.dtype), angle.sin().to(x.dtype)
+        key = (x.device, x.dtype)
+        tables = self._rope_cache.get(key)
+        if tables is None or tables[0].shape[0] < length:
+            capacity = length if tables is None else max(length, 2 * tables[0].shape[0])
+            # 推理预热生成的表以后也可能参与反向，不能缓存 inference tensor。
+            with torch.inference_mode(False), torch.no_grad():
+                pos = torch.arange(capacity, device=x.device, dtype=torch.float32)
+                angle = pos[:, None] * self.inv_frequency[None, :]
+                tables = angle.cos().to(x.dtype), angle.sin().to(x.dtype)
+            self._rope_cache[key] = tables
+        return tables[0][:length], tables[1][:length]
 
     def _rotate(self, x):
-        pos = torch.arange(x.shape[-2], device=x.device, dtype=torch.float32)
-        angle = pos[:, None] * self.inv_frequency[None, :]
-        cosine, sine = angle.cos().to(x.dtype), angle.sin().to(x.dtype)
+        cosine, sine = self._rotary_tables(x)
         a, b = x[..., 0::2], x[..., 1::2]
         return torch.stack((a * cosine - b * sine, a * sine + b * cosine), -1).flatten(-2)
 
@@ -130,6 +160,14 @@ class SequenceBlock(nn.Module):
         return apply_mask(self.norm_out(x), mask)
 
 
+def gradient_checkpointing_mode(config):
+    """布尔模式保持兼容；禁止把 flow_only 或拼写错误隐式转换为 True。"""
+    mode = config.gradient_checkpointing
+    if type(mode) is bool or (isinstance(mode, str) and mode == 'flow_only'):
+        return mode
+    raise ValueError('gradient_checkpointing 必须为 true、false 或 flow_only')
+
+
 class SequenceStack(nn.Module):
     def __init__(self, config, layers, condition_dim=0, *, layer_offset=0,
                  total_layers=None, ffn_multiplier=None):
@@ -137,7 +175,8 @@ class SequenceStack(nn.Module):
         total = total_layers or sum(getattr(config, name, 0) for name in
             ('encoder_layers', 'state_layers', 'phonator_layers', 'flow_layers'))
         total = max(total, layers, 1)
-        self.use_checkpoint = bool(config.gradient_checkpointing)
+        # flow_only 的重算边界由 Flow 积分管理，encoder/state/phonator 均不重算。
+        self.use_checkpoint = gradient_checkpointing_mode(config) is True
         maximum = float(getattr(config, 'drop_path_rate', .10))
         multiplier = config.ffn_multiplier if ffn_multiplier is None else ffn_multiplier
         self.layers = nn.ModuleList(SequenceBlock(config.hidden_size, config.num_heads,
@@ -145,9 +184,12 @@ class SequenceStack(nn.Module):
             total_layers=total, drop_path_rate=maximum * (layer_offset + index) / max(total - 1, 1))
             for index in range(layers))
 
-    def forward(self, x, mask, condition=None):
+    def forward(self, x, mask, condition=None, *, checkpoint_layers=None):
+        # 积分整步已经 checkpoint 时显式关闭内层重算，避免嵌套保存/重复重算。
+        enabled = self.use_checkpoint if checkpoint_layers is None else checkpoint_layers
         for layer in self.layers:
-            if self.training and self.use_checkpoint and torch.is_grad_enabled():
+            if (self.training and enabled and torch.is_grad_enabled()
+                    and not torch.onnx.is_in_onnx_export()):
                 x = checkpoint(layer, x, mask, condition, use_reentrant=False)
             else:
                 x = layer(x, mask, condition)

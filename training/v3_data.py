@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import Dataset
 
 from basics.config import project_path
+from basics.contract import STATE_INDEX
 from preprocessing.v3_cache import FrozenFeatureReader, validate_tables
 from preprocessing.dataset_registry import validate_sample_identity, validate_stage
 from utils.checkpoint import stable_hash
@@ -27,8 +28,17 @@ class V3Dataset(Dataset):
         if split not in ('train', 'valid', 'test'):
             raise ValueError('数据划分只能为 train/valid/test')
         self.manifest_path = str(manifest_path)
-        # 启动时冻结清单和 tables，NPZ 的 SHA 与数组合同在首次读取时逐项验证。
-        self.reader = reader or FrozenFeatureReader(manifest_path, verify=False)
+        # 正式配置由主入口提供；旧 Config/内存 fixture 缺字段时保持逐次审计兼容。
+        training = getattr(config, 'training', None)
+        has_verify_mode = training is not None and hasattr(training, 'cache_verify_mode')
+        verify_mode = getattr(training, 'cache_verify_mode', 'every_read')
+        if not isinstance(verify_mode, str) or verify_mode not in ('once', 'every_read'):
+            raise ValueError('training.cache_verify_mode 只接受 once 或 every_read')
+        self.reader = reader if reader is not None else FrozenFeatureReader(
+            manifest_path, verify=False, verify_mode=verify_mode)
+        # train/valid 可共享 reader；只配置真实冻结读取器，不要求内存替身实现资源接口。
+        if isinstance(self.reader, FrozenFeatureReader) and has_verify_mode:
+            self.reader.verify_mode = verify_mode
         if self.reader.path != project_path(manifest_path):
             raise ValueError('冻结 reader 与指定 manifest 路径不同')
         self.manifest = self.reader.manifest
@@ -98,6 +108,14 @@ class V3Dataset(Dataset):
                                 for position, index in enumerate(pool)}
         overhead = self.context.max_prefix_frames if self.context is not None else 0
         self.budget_lengths = tuple(length + overhead for length in self.lengths)
+        self.sampling_weights = None
+        if (split == 'train' and stage == 'pretrain'
+                and getattr(training, 'dynamic_range_oversample', False)):
+            # 只读已有物理标签；不开启时不增加任何缓存读取或改变旧随机计划。
+            sample_rate, hop = config.audio['sample_rate'], config.audio['hop_size']
+            self.sampling_weights = tuple(dynamic_range_sample_weight(self.reader[item['uid']],
+                sample_rate=sample_rate, hop=hop, maximum=training.dynamic_range_oversample_max)
+                for item in self.entries)
         self.identity = stable_hash({'binding': self.manifest['binding_sha256'], 'split': split,
             'stage': stage, 'target_speakers': selected,
             # 拓扑改变会改变增强语义，即使特征块 SHA 不变也必须使严格恢复失效。
@@ -105,10 +123,17 @@ class V3Dataset(Dataset):
                 {name: entry.get(name) for name in ('prev_uid', 'speaker_id', 'language_id', 'dataset_name',
                     'source_audio', 'source_start_s', 'source_end_s')}) for entry in self.entries],
             'neighbor_gap_limits': self._neighbor_gap_limits,
+            'dynamic_range_sampling_weights': self.sampling_weights,
             'context': None if self.context is None else self.context.identity(), 'tables': self.tables})
 
     def __len__(self):
         return len(self.entries)
+
+    def close(self):
+        """由训练生命周期显式释放共享 reader；重复调用安全，内存 fixture 无须实现。"""
+        close = getattr(self.reader, 'close', None)
+        if callable(close):
+            close()
 
     def set_epoch(self, epoch):
         """设置直接访问时的默认 epoch；正式多 worker 使用索引携带的轮次。"""
@@ -232,10 +257,35 @@ def collate_v3(items):
     return result
 
 
+def dynamic_range_sample_weight(arrays, *, sample_rate=44100, hop=512, maximum=2.):
+    """H：使用缓存有效有声 RMS 的 p90-p10 动态与原句长度作温和补偿。
+
+    12 秒以下不加权；10 dB 以内的平稳句保持 1，20 dB/24 秒达到配置上限。
+    这是采样规则而非物理真值，不改变特征、标签、目标波形或说话人身份。
+    """
+    if type(maximum) not in (int, float) or not np.isfinite(maximum) or not 1. <= maximum <= 2.:
+        raise ValueError('H 动态采样上限必须为[1,2]内有限数')
+    index = STATE_INDEX['dyn_log_rms']
+    labels, quality = arrays['physical_targets'], arrays['physical_weights']
+    valid = np.asarray(arrays['frame_mask'], dtype=bool) & np.asarray(arrays['voiced'], dtype=bool)
+    valid &= np.asarray(arrays.get('audio_frame_mask', arrays['frame_mask']), dtype=bool)
+    valid &= np.asarray(quality[:, index]) > 0
+    seconds = float(np.asarray(arrays['frame_mask'], dtype=bool).sum()) * hop / sample_rate
+    values = np.asarray(labels[:, index])[valid]
+    if not np.isfinite(values).all():
+        raise ValueError('H 有效动态标签含 NaN/Inf')
+    if seconds < 12. or values.size < 2:
+        return 1.
+    # dyn_log_rms 由[-14,2]线性映射至[-1,1]；还原自然对数后转为幅度dB。
+    db = (values.astype(np.float64) * 8. - 6.) * (20. / np.log(10.))
+    dynamic = float(np.percentile(db, 90) - np.percentile(db, 10))
+    return 1. + (float(maximum) - 1.) * float(np.clip((dynamic - 10.) / 10., 0., 1.)) * min(1., seconds / 24.)
+
+
 class FrameBatchSampler:
     """按 B*max(T) 预算分配完整乐句，所有 rank 每个 epoch 的批次数相同。"""
 
-    def __init__(self, lengths, max_frames, max_size, seed, *, rank=0, world_size=1, epoch_indices=False):
+    def __init__(self, lengths, max_frames, max_size, seed, *, rank=0, world_size=1, epoch_indices=False, weights=None):
         if type(epoch_indices) is not bool:
             raise ValueError('epoch_indices 必须为 bool')
         self.epoch_indices = epoch_indices
@@ -245,13 +295,22 @@ class FrameBatchSampler:
                 or any(type(length) is not int or not 1 <= length <= max_frames for length in lengths)):
             raise ValueError('帧预算、整句长度、随机种子或分布式 rank 无效')
         self.lengths, self.max_frames, self.max_size = tuple(lengths), max_frames, max_size
+        if weights is not None and (len(weights) != len(lengths) or any(
+                type(value) not in (int, float) or not np.isfinite(value) or not 1. <= value <= 2.
+                for value in weights)):
+            raise ValueError('H 采样权重必须逐句对应且为[1,2]内有限数')
+        self.weights = None if weights is None else tuple(float(value) for value in weights)
         self.seed, self.rank, self.world_size = seed, rank, world_size
         self.epoch = self.cursor = self.consumed_batches = self.epoch_start_batches = 0
         self._plan()
 
     def _plan(self):
         order = list(range(len(self.lengths)))
-        random.Random(self.seed + self.epoch).shuffle(order)
+        rng = random.Random(self.seed + self.epoch)
+        if self.weights is not None:
+            # 每个原句先保留一次，再按 w-1 的概率追加一次，单轮实际重复也不超过2倍。
+            order.extend(index for index, weight in enumerate(self.weights) if rng.random() < weight - 1.)
+        rng.shuffle(order)
         batches, batch, largest = [], [], 0
         for index in order:
             length = self.lengths[index]
@@ -293,7 +352,7 @@ class FrameBatchSampler:
         self._plan()
 
     def state_dict(self):
-        return {'schema_version': 3, 'lengths_hash': stable_hash(self.lengths), 'epoch_indices': self.epoch_indices, 'epoch': self.epoch,
+        return {'schema_version': 3, 'lengths_hash': stable_hash(self.lengths), 'weights_hash': stable_hash(self.weights), 'epoch_indices': self.epoch_indices, 'epoch': self.epoch,
             'cursor': self.cursor, 'rank': self.rank, 'world_size': self.world_size,
             'max_frames': self.max_frames, 'max_size': self.max_size, 'seed': self.seed,
             'consumed_batches': self.consumed_batches, 'epoch_start_batches': self.epoch_start_batches,
@@ -303,14 +362,14 @@ class FrameBatchSampler:
         """先在临时采样器校验全部字段，失败时不污染活跃游标。"""
         if not isinstance(state, dict) or set(state) != set(self.state_dict()):
             raise ValueError('采样器状态字段缺失或含旧字段')
-        for key in ('schema_version', 'lengths_hash', 'epoch_indices', 'rank', 'world_size', 'max_frames', 'max_size', 'seed'):
+        for key in ('schema_version', 'lengths_hash', 'weights_hash', 'epoch_indices', 'rank', 'world_size', 'max_frames', 'max_size', 'seed'):
             if type(state[key]) is not type(self.state_dict()[key]) or state[key] != self.state_dict()[key]:
                 raise ValueError(f'采样器恢复 {key} 不符')
         for name in ('epoch', 'cursor', 'consumed_batches', 'epoch_start_batches'):
             if type(state[name]) is not int or state[name] < 0:
                 raise ValueError(f'采样器 {name} 必须为非负整数')
         candidate = FrameBatchSampler(self.lengths, self.max_frames, self.max_size, self.seed,
-                                      rank=self.rank, world_size=self.world_size, epoch_indices=self.epoch_indices)
+                                      rank=self.rank, world_size=self.world_size, epoch_indices=self.epoch_indices, weights=self.weights)
         if state['epoch'] > state['consumed_batches']:
             raise ValueError('采样 epoch 大于全部已消费批次，不可能来自真实训练')
         expected_start = 0

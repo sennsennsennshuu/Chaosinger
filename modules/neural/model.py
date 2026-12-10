@@ -5,10 +5,11 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from basics.contract import STATE_DIM
 from modules.neural.blocks import (SequenceStack, TimeEmbedding, apply_mask,
-                                    expand_sequence, pool_sequence)
+                                    expand_sequence, gradient_checkpointing_mode, pool_sequence)
 from modules.optimizer import AdamWLinear
 
 
@@ -108,6 +109,8 @@ class ResidualFlow(nn.Module):
     def __init__(self, config, mel_bins):
         super().__init__()
         width = config.hidden_size
+        # 主代理只需传入原配置字段；两种开启模式都以每个 Heun 步为积分重算边界。
+        self.use_checkpoint = gradient_checkpointing_mode(config) is not False
         self.t0 = float(config.reflow_t0)
         if not 0. <= self.t0 < 1.:
             raise ValueError('reflow_t0必须位于[0,1)')
@@ -119,9 +122,11 @@ class ResidualFlow(nn.Module):
             total_layers=model_depth(config), ffn_multiplier=config.ffn_multiplier)
         self.output = AdamWLinear(width, mel_bins)
 
-    def velocity(self, x, time, hidden, coarse, code, mask):
+    def velocity(self, x, time, hidden, coarse, code, mask, *, checkpoint_layers=None):
+        # 单次流匹配损失仍遵守 SequenceStack 的布尔策略；flow_only 不增加无积分重算。
         content = self.input(x) + self.coarse(coarse) + hidden + self.time(time)[:, None]
-        return apply_mask(self.output(self.sequence(content, mask, code)), mask)
+        sequence = self.sequence(content, mask, code, checkpoint_layers=checkpoint_layers)
+        return apply_mask(self.output(sequence), mask)
 
     def training_loss(self, target, coarse, hidden, code, mask, *, backbone_grad=1., return_components=False):
         """监督时间严格从部署初态t0出发；目标不来自推理不可得的隐含条件。"""
@@ -154,12 +159,21 @@ class ResidualFlow(nn.Module):
         for index in range(steps):
             time = torch.full((current.shape[0],), self.t0 + index * delta,
                               device=current.device, dtype=torch.float32)
-            first = self.velocity(current, time, hidden, coarse, code, mask)
-            proposal = apply_mask(current + delta * first, mask)
-            last = self.velocity(proposal, time + delta, hidden, coarse, code, mask)
-            current = apply_mask(current + .5 * delta * (first + last), mask)
+            if (self.training and self.use_checkpoint and torch.is_grad_enabled()
+                    and not torch.onnx.is_in_onnx_export()):
+                # 时间与步长显式传入，反向重算不捕获循环末尾的 index/time。
+                current = checkpoint(self._heun_step, current, time, hidden, coarse,
+                                     code, mask, delta, use_reentrant=False)
+            else:
+                current = self._heun_step(current, time, hidden, coarse, code, mask, delta)
         return current
 
+    def _heun_step(self, current, time, hidden, coarse, code, mask, delta):
+        """一个完整 Heun 步对应两次速度求值；始终保留 coarse/hidden/code 的梯度。"""
+        first = self.velocity(current, time, hidden, coarse, code, mask, checkpoint_layers=False)
+        proposal = apply_mask(current + delta * first, mask)
+        last = self.velocity(proposal, time + delta, hidden, coarse, code, mask, checkpoint_layers=False)
+        return apply_mask(current + .5 * delta * (first + last), mask)
 
     def endpoint(self, coarse, hidden, code, frame_mask, noise, steps=8):
         """训练波形监督与部署共用的可微八步接口；不包裹no_grad。"""

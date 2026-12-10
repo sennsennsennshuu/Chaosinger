@@ -27,8 +27,10 @@ from modules.neural.split import VarianceSinger, AcousticSinger
 from modules.neural.acoustic_waveform import FrozenVocoder, render_acoustic_waveform
 from training.v3_data import V3Dataset, FrameBatchSampler, collate_v3
 from training.physical_objective import supervised_objectives
+from training.physical_validation import load_validation_acoustic, validation_physical_metrics
+from training.waveform_training import choose_validation_windows
 from training.context import loss_frame_mask
-from training.waveform_training import coupled_waveform_objectives, choose_window, window_context
+from training.waveform_training import coupled_waveform_objectives, choose_window, audio_visible_mask, window_context
 from training.transfer import configure_stage, resolve_resume_provenance, initialize_transfer
 from training.optimizers import build_optimizer, learning_rate_for_update, validate_optimizer_state
 from utils.checkpoint import (CheckpointManager, CheckpointError, restore_rng_state, cpu_tree,
@@ -60,7 +62,8 @@ def _training_identity():
     names = [path for folder in ('basics', 'modules') for path in (PROJECT_ROOT / folder).rglob('*.py')]
     names += [PROJECT_ROOT / name for name in ('training/runner.py', 'training/v3_data.py',
         'training/physical_objective.py', 'training/context.py', 'training/transfer.py', 'training/optimizers.py', 'training/waveform_training.py',
-        'training/waveform_losses.py', 'utils/checkpoint.py')]
+        'training/waveform_losses.py', 'training/physical_validation.py', 'training/physical_metrics.py',
+        'utils/checkpoint.py')]
     return stable_hash({path.relative_to(PROJECT_ROOT).as_posix(): file_sha256(path) for path in names})
 
 
@@ -143,7 +146,13 @@ class _TrainingGraph(nn.Module):
         self.last_output = None
 
     def forward(self, batch):
-        output = self.model(batch)
+        error = None
+        try:
+            output = getattr(self.owner, '_model_forward', self.model.forward)(batch)
+        except Exception as caught:
+            error = caught
+        # 先同步前向错误，避免其它 rank 进入 coupled collective 后无限等待。
+        self.owner._agree(error, '模型训练前向')
         self.last_output = output
         return self.owner._objectives(self.model, output, batch)
 
@@ -154,6 +163,8 @@ class Trainer:
         self.owns_group = False
         self.closed = False
         self.old_threads = torch.get_num_threads()
+        self.old_matmul_precision = None
+        self.train_loader = None
         self.config, self.engineering = config, engineering
         try:
             self._initialize(config, manifest, resume, feature_reader, resume_explicit_fields)
@@ -232,8 +243,10 @@ class Trainer:
                 raise ValueError('新 v3 入口尚未实现这些选项，必须显式关闭：' + ','.join(unsupported or ['finetune/freezing 参数']))
             if t.flow_endpoint_execution != 'direct_trimmed':
                 raise ValueError('当前入口仅实现 direct_trimmed 的完整句八步终点')
-            if t.waveform_samples != 1 or t.flow_endpoint_samples != 1:
-                raise ValueError('当前每步 coupled 计划只允许一条完整句和一个真实中心窗')
+            # 默认仍为单句；显式多句预算由采样器按当前可用条数安全裁剪。
+            for name in ('waveform_samples', 'flow_endpoint_samples'):
+                if type(getattr(t, name)) is not int or getattr(t, name) < 1:
+                    raise ValueError(name + ' 必须为正整数')
             if t.precision not in ('bf16', 'fp32'):
                 raise ValueError('新 v3 入口只支持 bf16/fp32；未实现 FP16 GradScaler')
             if type(t.devices) is int and t.devices != self.world_size:
@@ -243,6 +256,10 @@ class Trainer:
                 explicit_fields=resume_explicit_fields)
             self.validation_device = self._device(t.validation_device)
             self.teacher_device = self._device(t.teacher_device)
+            self.ema_device = self._device(t.ema_device)
+            if self.device.type == 'cuda':
+                self.old_matmul_precision = torch.get_float32_matmul_precision()
+                torch.set_float32_matmul_precision(t.float32_matmul_precision)
             if t.cpu_threads:
                 torch.set_num_threads(t.cpu_threads)
             random.seed(t.seed + self.rank)
@@ -279,7 +296,8 @@ class Trainer:
                 raise CheckpointError('pretrain 不接受跨阶段初始化')
             self.optimizer = build_optimizer(self.model, config)
             self.sampler = FrameBatchSampler(self.train.budget_lengths, t.max_batch_frames, t.max_batch_size,
-                t.seed, rank=self.rank, world_size=self.world_size, epoch_indices=True)
+                t.seed, rank=self.rank, world_size=self.world_size, epoch_indices=True,
+                weights=self.train.sampling_weights)
             self.step = self.microbatch = self.ema_updates = 0
             self.last_saved_step = None
             self.teacher = self.vocoder = None
@@ -298,13 +316,16 @@ class Trainer:
             device_ids=[self.local_rank] if self.device.type == 'cuda' else None,
             broadcast_buffers=False, find_unused_parameters=True) if self.distributed else self.graph
         # 参数广播后才初始化 EMA，防止各 rank 的不同初始化种子污染 EMA。
-        self.ema = cpu_tree(self.model.state_dict())
+        self.ema = {name: value.detach().to(self.ema_device, copy=True)
+                    for name, value in self.model.state_dict().items()}
+        self._initialize_ema_groups()
         self.optimizer.zero_grad(set_to_none=True)
         error = None
         try:
             if resume is not None:
                 self.restore(resume, payload=resume_payload)
             restored_rng = _capture_rng(self.device)
+            self._configure_training_execution()
             if t.tensorboard and self.rank == 0:
                 from training.tensorboard import Monitor
                 self.monitor = Monitor(self.output / 'tensorboard', purge_step=self.step if resume else None)
@@ -318,6 +339,71 @@ class Trainer:
         except BaseException as caught:
             error = caught
         self._agree(error, '恢复与监控初始化')
+
+    def _initialize_ema_groups(self):
+        """缓存同类型参数引用，不改变模型注册树；restore 替换 EMA 后重建。"""
+        grouped, integers = {}, []
+        for name, value in self.model.state_dict().items():
+            target = self.ema[name]
+            if value.is_floating_point():
+                key = (target.device, target.dtype)
+                targets, sources = grouped.setdefault(key, ([], []))
+                targets.append(target)
+                sources.append(value.detach())
+            else:
+                integers.append((target, value.detach()))
+        self._ema_groups, self._ema_integers = tuple(grouped.values()), integers
+
+    @torch.no_grad()
+    def _update_ema(self):
+        """每 K 次成功更新采样一次 EMA；中途保存不额外刷新，恢复时钟不漂移。
+
+        decay**K 保持时间衰减尺度；K>1 是对模型轨迹的稀疏采样，并不声称
+        与逐步读取不同参数的 EMA 数值相同。默认 K=1 保持原更新语义。
+        """
+        interval = self.config.training.ema_update_every
+        if self.step % interval:
+            return
+        weight = 1. - self.config.training.ema_decay ** interval
+        for targets, sources in self._ema_groups:
+            values = [source.to(device=target.device, dtype=target.dtype)
+                      for target, source in zip(targets, sources)]
+            torch._foreach_lerp_(targets, values, weight)
+        for target, source in self._ema_integers:
+            target.copy_(source)
+        self.ema_updates += 1
+
+    def _configure_training_execution(self):
+        """只编译训练 callable，模型、优化器和检查点始终使用原模块/原键。
+
+        验证、原生推理与 ONNX 继续执行原图；Flow 的速度场在梯度积分内复用
+        编译图，DDP 完整目标包装与 coupled 的错误传播不进入编译器。
+        """
+        self._model_forward = self.model.forward
+        if not self.config.training.compile:
+            return
+        options = {'dynamic': True, 'mode': self.config.training.compile_mode}
+        if hasattr(self.model, 'render_external'):
+            # 随机增益计划、成对 RNG 重放与状态抖动留在 eager 编排层；
+            # 只编译真正的 ACO 张量主干，不能因 Python 分支悄悄关闭增强。
+            eager_core = self.model.render_external
+            compiled_core = torch.compile(eager_core, **options)
+            def render_external(*args, **kwargs):
+                if self.model.training and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
+                    return compiled_core(*args, **kwargs)
+                return eager_core(*args, **kwargs)
+            self.model.render_external = render_external
+        else:
+            self._model_forward = torch.compile(self.model.forward, **options)
+        if hasattr(self.model, 'flow'):
+            flow = self.model.flow
+            eager = flow.velocity
+            compiled = torch.compile(eager, **options)
+            def velocity(*args, **kwargs):
+                if flow.training and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
+                    return compiled(*args, **kwargs)
+                return eager(*args, **kwargs)
+            flow.velocity = velocity
 
     def _load_teacher(self):
         """教师使用自己保存的结构和根契约，设备由硬件 overlay 明确决定。"""
@@ -382,31 +468,57 @@ class Trainer:
         use_gt = torch.rand((batch['frame_mask'].shape[0],), generator=generator) < ratio
         if validation:
             use_gt.zero_()  # 验证使用可部署教师条件，不借真实标签美化效果。
-        # 未知 GT 逐轴使用冻结教师；不把质量为零的中性占位当真值。
-        with torch.no_grad():
-            prediction = self.teacher(_to(batch, self.teacher_device))
         device = batch['frame_mask'].device
-        use_gt = use_gt.to(device)[:, None]
-        physical = torch.where(use_gt[..., None] & (batch['state_weight'] > 0),
-            batch['state_target'], prediction['state'].to(device))
+        use_gt = use_gt.to(device)
+        frame_mask = batch['frame_mask']
         f0_mask = batch.get('f0_mask', batch['state_weight'][..., 0] > 0)
-        f0 = torch.where(use_gt & f0_mask, batch['f0'], prediction['f0'].to(device))
-        voiced = torch.where(use_gt & (batch['state_weight'][..., 4] > 0),
-            batch['voiced'], prediction['voiced'].to(device))
+        # 只排除 padding；前窗/SP 仍参与模型条件，不能按 loss_frame_mask 跳过。
+        missing_state = ((batch['state_weight'] <= 0) & frame_mask[..., None]).any(dim=(1, 2))
+        missing_pitch = ((~f0_mask) & frame_mask).any(dim=1)
+        selected = torch.nonzero((~use_gt) | missing_state | missing_pitch, as_tuple=False).flatten()
+        physical, f0, voiced = batch['state_target'], batch['f0'], batch['voiced']
+        if selected.numel():
+            count = frame_mask.shape[0]
+            # 张量与 UID 列表按同一索引裁批；元数据标量保持不变。
+            subset = {name: (value.index_select(0, selected.to(value.device))
+                if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == count
+                else [value[i] for i in selected.tolist()] if isinstance(value, list) and len(value) == count
+                else value) for name, value in batch.items()}
+            with torch.no_grad():
+                prediction = self.teacher(_to(subset, self.teacher_device))
+            use = use_gt[selected, None]
+            state_part = torch.where(use[..., None] & (batch['state_weight'][selected] > 0),
+                physical[selected], prediction['state'].to(device))
+            f0_part = torch.where(use & f0_mask[selected], f0[selected], prediction['f0'].to(device))
+            voiced_part = torch.where(use & (batch['state_weight'][selected, :, 4] > 0),
+                voiced[selected], prediction['voiced'].to(device))
+            physical = physical.index_copy(0, selected, state_part)
+            f0 = f0.index_copy(0, selected, f0_part)
+            voiced = voiced.index_copy(0, selected, voiced_part)
         return {**batch, 'condition_f0': f0, 'condition_voiced': voiced, 'condition_state': physical}
 
-    def _objectives(self, model, output, batch, *, vocoder=None):
-        if self.config.task == 'acoustic':
-            # 音频未支持的尾帧不能进入 Flow 或波形目标；谱面条件本身仍完整保留。
-            visible = loss_frame_mask(batch) & batch.get('audio_frame_mask', batch['frame_mask'])
-            target = torch.where(visible[..., None], batch['mel'], torch.zeros_like(batch['mel']))
-            normalized = (target.float() - self.config.model.mel_mean) / self.config.model.mel_std
-            output['flow_loss'] = model.flow.training_loss(normalized, output['coarse_normalized_mel'],
-                output['flow_hidden'], output['code'], batch['frame_mask'], loss_mask=visible)
-        terms = supervised_objectives(output, batch, self.config, self.step)
+    def _objectives(self, model, output, batch, *, vocoder=None, validation=False):
+        distributed = self.distributed and not validation
+        error = None
+        try:
+            if self.config.task == 'acoustic':
+                # 只读前窗仍参与积分，但无真实音频或非目标帧不进入监督。
+                visible = audio_visible_mask(batch)
+                target = torch.where(visible[..., None], batch['mel'], torch.zeros_like(batch['mel']))
+                normalized = (target.float() - self.config.model.mel_mean) / self.config.model.mel_std
+                output['flow_loss'] = model.flow.training_loss(normalized, output['coarse_normalized_mel'],
+                    output['flow_hidden'], output['code'], batch['frame_mask'], loss_mask=visible)
+            terms = supervised_objectives(output, batch, self.config, self.step)
+        except Exception as caught:
+            error = caught
+        if distributed:
+            self._agree(error, '物理与Flow本地目标')
+        elif error is not None:
+            raise error
         if self.config.task == 'acoustic':
             wave = coupled_waveform_objectives(model, output, batch, self.config,
-                self.vocoder if vocoder is None else vocoder, self.step, rank=self.rank, sample_sequence=self.microbatch)
+                self.vocoder if vocoder is None else vocoder, self.step, rank=self.rank,
+                sample_sequence=self.microbatch, distributed=distributed, collect_endpoints=validation)
             terms['total'] = terms['total'] + wave['total']
             terms.update({name: value for name, value in wave.items() if name != 'total'})
         return terms
@@ -456,7 +568,8 @@ class Trainer:
         step, microbatch = payload['step'], payload['microbatch']
         if (step > self.config.training.max_steps or type(microbatch) is not int
                 or type(payload['accumulation']) is not int or microbatch != step * payload['accumulation']
-                or type(payload['ema_updates']) is not int or payload['ema_updates'] != step
+                or type(payload['ema_updates']) is not int
+                or payload['ema_updates'] != step // self.config.training.ema_update_every
                 or payload['schedule'] != self._schedule(step)):
             raise CheckpointError('更新/累积/EMA/LR 时钟不一致')
         self._validate_weights(payload['model'], self.model.state_dict(), 'raw')
@@ -468,7 +581,8 @@ class Trainer:
             if not isinstance(state, dict) or set(state) != {'rank', 'sampler', 'rng'} or state['rank'] != rank:
                 raise CheckpointError('rank 状态字段或次序非法')
             sampler = FrameBatchSampler(self.train.budget_lengths, self.sampler.max_frames, self.sampler.max_size,
-                self.sampler.seed, rank=rank, world_size=self.world_size, epoch_indices=True)
+                self.sampler.seed, rank=rank, world_size=self.world_size, epoch_indices=True,
+                weights=self.sampler.weights)
             try:
                 sampler.load_state_dict(state['sampler'])
             except ValueError as error:
@@ -500,8 +614,10 @@ class Trainer:
         self.initialization = deepcopy(initialization)
         self.model.load_state_dict(payload['model'], strict=True)
         self.optimizer = candidate
-        self.ema = cpu_tree(payload['ema'])
-        self.step, self.microbatch, self.ema_updates = step, microbatch, step
+        self.ema = {name: value.detach().to(self.ema_device, copy=True)
+                    for name, value in payload['ema'].items()}
+        self._initialize_ema_groups()
+        self.step, self.microbatch, self.ema_updates = step, microbatch, payload['ema_updates']
         self.last_saved_step = step
         self.sampler.load_state_dict(states[self.rank]['sampler'])
         self.train.set_epoch(self.sampler.epoch)
@@ -512,7 +628,8 @@ class Trainer:
         try:
             self._assert_output_binding()
             accumulation = self.config.training.accumulate_grad_batches
-            if (self.microbatch != self.step * accumulation or self.ema_updates != self.step
+            if (self.microbatch != self.step * accumulation
+                    or self.ema_updates != self.step // self.config.training.ema_update_every
                     or self.sampler.consumed_batches != self.microbatch
                     or any(parameter.grad is not None for parameter in self.model.parameters())):
                 raise CheckpointError('禁止在未提交的梯度累积中保存：否则会丢失梯度')
@@ -535,7 +652,7 @@ class Trainer:
                     'source_identity': self.code_identity, 'world_size': self.world_size,
                     'step': self.step, 'microbatch': self.microbatch, 'accumulation': accumulation,
                     'schedule': self._schedule(self.step), 'model': self.model.state_dict(),
-                    'optimizer': self.optimizer.state_dict(), 'ema': self.ema, 'ema_updates': self.ema_updates,
+                    'optimizer': self.optimizer.state_dict(), 'ema': cpu_tree(self.ema), 'ema_updates': self.ema_updates,
                     'rank_states': states, 'teacher_identity': self.teacher_identity,
                     'initialization': self.initialization})
             except BaseException as caught:
@@ -551,7 +668,11 @@ class Trainer:
                 or index >= t.num_valid_plots or self.step % t.tensorboard_media_interval):
             return
         visible = loss_frame_mask(batch) & batch.get('audio_frame_mask', batch['frame_mask'])
-        i, start, end = choose_window(visible, self.config, self.step, rank=self.rank, sample_sequence=self.microbatch)
+        plan = choose_validation_windows(visible, self.config, self.step, samples=1, rank=self.rank,
+            sample_sequence=self.microbatch, phrase_mask=loss_frame_mask(batch))
+        if not plan:
+            return
+        i, start, end = plan[0]
         frames = int(torch.nonzero(batch['frame_mask'][i], as_tuple=False)[-1, 0]) + 1
         a, b = window_context(visible[i], start, end)
         generator = torch.Generator(device=output['mel'].device).manual_seed(
@@ -564,12 +685,15 @@ class Trainer:
         source_noise = torch.randn((1, 1, (b-a) * vocoder.generator.upp),
             device=coarse.device, generator=generator)
         hop = self.config.audio['hop_size']
+        # 预览与 H 整句物理看板使用同一整句声门时钟，不能在裁窗处重新积分。
+        phase = vocoder.generator.source_phase(output['f0'][i:i+1].float())
+        phase = phase[:, :, a * vocoder.generator.upp:b * vocoder.generator.upp]
         def render(mel):
             with torch.autocast(device_type=coarse.device.type, enabled=False):
                 wave = render_acoustic_waveform(vocoder, model.wave_source,
                     output['source_filter'][i:i+1, a:b].float(), mel[:, a:b].float(),
                     output['f0'][i:i+1, a:b].float(), output['voiced'][i:i+1, a:b],
-                    visible[i:i+1, a:b], source_noise)
+                    visible[i:i+1, a:b], source_noise, phase=phase)
             return wave[:, (start-a)*hop:(end-a)*hop]
         refined, auxiliary = render(endpoint), render(output['coarse_mel'][i:i+1, :frames])
         gt = batch['waveform'][i:i+1, start*hop:end*hop]
@@ -585,7 +709,8 @@ class Trainer:
         """只有 rank0 计算，但逐样本同步结果/异常；全部 rank 均不调用 DDP forward。"""
         rng = _capture_rng(self.device)
         old_threads = torch.get_num_threads()
-        raw = evaluation = vocoder = None
+        raw = evaluation = vocoder = acoustic = None
+        physics, acoustic_identity = [], None
         was_training = self.model.training
         result = None
         try:
@@ -604,6 +729,10 @@ class Trainer:
                         evaluation.load_state_dict(self.ema, strict=True)
                         if self.vocoder is not None:
                             vocoder = FrozenVocoder(project_path(self.config.vocoder_checkpoint)).to(self.validation_device)
+                    acoustic, acoustic_identity = load_validation_acoustic(self.config,
+                        self.train.tables, self.validation_device, engineering=getattr(self, 'engineering', False))
+                    if acoustic is not None:
+                        vocoder = FrozenVocoder(project_path(acoustic.config.vocoder_checkpoint)).to(self.validation_device)
                 except BaseException as caught:
                     error = caught
             self._agree(error, 'EMA 验证初始化')
@@ -616,8 +745,10 @@ class Trainer:
                         batch = self.condition(batch, validation=True)
                         with torch.no_grad(), self.autocast(self.validation_device):
                             output = evaluation(batch)
-                            terms = self._objectives(evaluation, output, batch, vocoder=vocoder)
+                            terms = self._objectives(evaluation, output, batch, vocoder=vocoder, validation=True)
                             self._preview(evaluation, vocoder, output, batch, index)
+                            physics.append(validation_physical_metrics(evaluation, output, batch, self.config,
+                                vocoder, acoustic=acoustic, step=self.step, sequence=self.microbatch))
                         for name, value in terms.items():
                             scalar = float(value)
                             if not np.isfinite(scalar):
@@ -633,8 +764,21 @@ class Trainer:
                     means = {name: value / len(self.valid) for name, value in sums.items()}
                     if self.monitor:
                         self.monitor.scalars('valid', means, self.step)
+                    from training.physical_metrics import (aggregate_physical_metrics,
+                        aggregate_state_physical_metrics, metric_scalars)
+                    physical = {
+                        'waveform': aggregate_physical_metrics([entry['waveform'] for entry in physics]),
+                        'state': aggregate_state_physical_metrics([entry['state'] for entry in physics]),
+                        'prediction_waveform_available': self.config.task == 'acoustic' or acoustic is not None,
+                        'validation_acoustic': acoustic_identity,
+                        'scope': 'whole_target_phrase_gt_rms_quartiles; masked_context_and_audio_gaps_excluded'}
+                    if self.monitor:
+                        scalars = {kind + '/' + key: value for kind in ('waveform', 'state')
+                            for key, value in metric_scalars(physical[kind]).items()}
+                        self.monitor.physical_scalars(scalars, self.step)
                     result = {'schema_version': 3, 'step': self.step, 'samples': len(self.valid),
-                        'losses': means, 'weights': 'ema', 'device': str(self.validation_device)}
+                        'losses': means, 'physical_metrics': physical,
+                        'physical_samples': physics, 'weights': 'ema', 'device': str(self.validation_device)}
                     atomic_json(self.output / 'validation_latest.json', result)
                 except BaseException as caught:
                     error = caught
@@ -649,14 +793,16 @@ class Trainer:
 
     def _loader(self):
         t = self.config.training
-        # sampler 将 (epoch,index) 发给 worker；此处仅同步直接访问数据集的调试视图。
+        # 数据集抽样由 (seed,epoch,index) 寻址；持久 worker 不依赖进程 RNG。
         self.train.set_epoch(self.sampler.epoch)
-        # iterator 创建与 worker base_seed 使用独立流，恢复中途 epoch 不改变 dropout。
-        generator = torch.Generator().manual_seed(t.seed + self.rank + 1000003 * self.sampler.epoch)
-        return DataLoader(self.train, batch_sampler=self.sampler, collate_fn=collate_v3,
-            num_workers=t.num_workers, pin_memory=t.pin_memory and self.device.type == 'cuda',
-            generator=generator, **({'prefetch_factor': t.prefetch_factor,
-                'persistent_workers': False} if t.num_workers else {}))
+        if self.train_loader is None:
+            # 独立 generator 隔离 iterator/worker 初始化，不消耗模型 Dropout 的随机流。
+            generator = torch.Generator().manual_seed(t.seed + self.rank)
+            self.train_loader = DataLoader(self.train, batch_sampler=self.sampler, collate_fn=collate_v3,
+                num_workers=t.num_workers, pin_memory=t.pin_memory and self.device.type == 'cuda',
+                generator=generator, **({'prefetch_factor': t.prefetch_factor,
+                    'persistent_workers': True} if t.num_workers else {}))
+        return self.train_loader
 
     def run(self, *, steps=None):
         t = self.config.training
@@ -714,13 +860,7 @@ class Trainer:
                     self.optimizer.zero_grad(set_to_none=True)
                     # 只有实际 optimizer.step 成功才推进调度、EMA 和保存/验证时钟。
                     self.step += 1
-                    self.ema_updates += 1
-                    with torch.no_grad():
-                        for name, value in self.model.state_dict().items():
-                            if value.is_floating_point():
-                                self.ema[name].lerp_(value.detach().cpu(), 1. - t.ema_decay)
-                            else:
-                                self.ema[name].copy_(value.detach().cpu())
+                    self._update_ema()
                     self.graph.last_output = None
                     if self.rank == 0 and self.step % t.log_every == 0:
                         print(json.dumps({'step': self.step, 'lr': lr, 'grad_norm': float(norm),
@@ -751,6 +891,16 @@ class Trainer:
             return
         self.closed = True
         actions = []
+        loader = getattr(self, 'train_loader', None)
+        iterator = getattr(loader, '_iterator', None)
+        if iterator is not None:
+            actions.append(iterator._shutdown_workers)
+        # 主进程的 reader 与 worker 的独立句柄分别释放；重复 close 必须安全。
+        reader = getattr(getattr(self, 'train', None), 'reader', None)
+        if callable(getattr(reader, 'close', None)):
+            actions.append(reader.close)
+        if self.old_matmul_precision is not None:
+            actions.append(lambda: torch.set_float32_matmul_precision(self.old_matmul_precision))
         if self.monitor is not None:
             actions.append(self.monitor.close)
         if self.lock is not None and self.lock.is_locked:

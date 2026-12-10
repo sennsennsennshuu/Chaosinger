@@ -54,6 +54,12 @@ loss:
   waveform_stft_sizes: [256, 512, 1024, 2048, 4096]
   inter_harmonic_valley: 0.05
   glottal_modulation: 0.05
+  # H：相对同窗 GT 的锁相/倾斜目标，不强制固定唱法模板。
+  lf_cycle_coherence: 0.05
+  glottal_tilt: 0.03
+  state_coupling_diff: 0.05
+  glide_edge_weight: 1.5
+  glide_edge_seconds: 0.15
   macro_envelope: 0.10
   macro_difference: 0.05
   # D：固定构音的录音增益反例，不对原始力度/音色做总体去相关。
@@ -65,6 +71,18 @@ loss:
   flow_endpoint_warmup_steps: 6000
 
 training:
+  # H：预训练长句高动态补偿默认关闭，上限2倍；精调始终不启用。
+  dynamic_range_oversample: false
+  dynamic_range_oversample_max: 2.0
+  # VAR 可选接入验收过的同阶段 ACO 才能获得预测波形物理指标。
+  validation_acoustic_checkpoint: null
+  # 训练提速：EMA驻留设备、冻结缓存首读验签与可选编译。
+  ema_device: auto
+  ema_update_every: 1
+  cache_verify_mode: once
+  compile: false
+  compile_mode: default
+  float32_matmul_precision: high
   # G：确定性只读前窗/静音间隔；验证和推理不启用随机拼窗与微抖动。
   context_prob_zero: 0.25
   context_neighbor_prob: 0.70
@@ -107,7 +125,7 @@ training:
   lr_decay_gamma: 0.8
   optimizer_cls: modules.optimizer.muon.Muon_AdamW
   muon_args: {weight_decay: 0.1, momentum: 0.95, nesterov: true, ns_steps: 5}
-  adamw_args: {weight_decay: 0.0}
+  adamw_args: {weight_decay: 0.0, fused: true}
   prepared_dir: artifacts/data
   output_dir: artifacts/checkpoints/variance/pretrain
   # 永久点与最近提交取并集，重叠点只保存同一份文件。

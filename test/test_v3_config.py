@@ -174,23 +174,100 @@ class V3ConfigTests(unittest.TestCase):
             load_config(overlays='configs/cloud.yaml')
 
     def test_data_sources_preserve_original_rules_as_readonly_inputs(self):
-        # 用户已显式迁入15个来源根；保留原18条语言/身份规则，不能回退旧目录。
-        current = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8-sig'))
+        from preprocessing.dataset_config import _normalize
+        from preprocessing.dataset_registry import (
+            IDENTITY_FIELDS, _read_config, _registration_entry, select_registered,
+            validate_sample_identity,
+        )
+
+        # 使用正式转换入口解析别名和默认值；不扫描原音，也不创建或改写输入文件。
+        path = Path('configs/dataset.yaml')
+        original = path.read_bytes()
+        readonly = AssertionError('数据来源配置归一化不得写入文件或创建目录')
+        with patch.object(Path, 'write_text', side_effect=readonly), \
+                patch.object(Path, 'write_bytes', side_effect=readonly), \
+                patch.object(Path, 'mkdir', side_effect=readonly):
+            current, _ = _read_config(path)
+            declared = deepcopy(current['datasets'])
+            resolved = [_registration_entry(row, current.get('registration_templates', {}),
+                                            current['data_roots']) for row in declared]
+            sources = [_normalize({key: value for key, value in row.items()
+                                   if key not in IDENTITY_FIELDS}) for row in resolved]
+            automatic = _registration_entry(
+                {'raw_data_dir': 'data/no_label/alias_probe', 'label_mode': 'no_label',
+                 'speaker': 'alias_probe', 'spk_id': 18, 'language': 'zh'},
+                {}, current['data_roots'])
+
         self.assertEqual(current['schema_version'], 3)
-        self.assertEqual(current['data_roots'], {'full_label': 'data/full_label',
-                                                'auto_vocal2midi2': 'data/no_label'})
-        entries = {row['name']: row for row in current['datasets']}
-        self.assertEqual(set(entries), set(current['registration_templates']))
-        for name, template in current['registration_templates'].items():
-            row = entries[name]
-            self.assertEqual(row['label_mode'], 'full_label')
-            self.assertEqual(row['stages'], ['pretrain', 'finetune'])
-            self.assertEqual(row['quality_tier'], 'standard')
-            for field, expected in template.items():
-                self.assertEqual(row[field], expected, name + '/' + field)
-        self.assertEqual(len(current['registration_templates']), 18)
-        self.assertEqual(current['quality_tiers']['finetune'], ['high', 'standard'])
+        self.assertEqual(current['data_roots'],
+                         {'full_label': 'data/full_label', 'auto_vocal2midi2': 'data/no_label'})
+        # 固定用户显式指定的19条身份/语言关系，不能由目录名猜测或恢复旧18条模板。
+        expected = {
+            'opencpop/raw': ('opencpop', 0, 'zh'),
+            'Myun_mellow/raw': ('Myun_mellow', 1, 'zh'),
+            'Myun_normal/raw': ('Myun_normal', 2, 'ja'),
+            'Myun_soft/raw': ('Myun_soft', 3, 'ja'),
+            'Myun_power/raw': ('Myun_power', 4, 'ja'),
+            'bgy/raw': ('Myun_normal', 2, 'ja'),
+            'extraction/向安怡/raw': ('XiangAnyi', 5, 'zh'),
+            'itako/raw': ('itako', 6, 'ja'),
+            'karasu/raw': ('karasu', 7, 'ja'),
+            'kiritan/raw': ('kiritan', 8, 'ja'),
+            'PJS/raw': ('PJS', 9, 'ja'),
+            'Amaboshi_CipherDB2/raw': ('Amaboshi_CipherDB2', 10, 'ja'),
+            'ONIKU_KURUMI_UTAGOE_DB/raw': ('ONIKU_KURUMI', 11, 'ja'),
+            'Project-AIdol-Public-English-Dataset-latest/raw': ('Project-AIdol', 12, 'en'),
+            'Gtsingers/Chinese': ('Gtsingers_zh', 13, 'zh'),
+            'Gtsingers/English': ('Gtsingers_en', 14, 'en'),
+            'Gtsingers/Japanese': ('Gtsingers_ja', 15, 'ja'),
+            'std/zh/raw': ('std_zh', 16, 'zh'),
+            'std/ja/raw': ('std_ja', 17, 'ja'),
+            'ppopCS/raw': ('ppopCS', 18, 'zh'),
+            'CSD/english/raw': ('CSD_en', 19, 'en'),
+            'CSD/korean/raw': ('CSD_ko', 20, 'ko'),
+            'ACV-001/tw/raw': ('ACV001_tw', 21, 'nan'),
+        }
+        self.assertEqual(len(resolved), 23)
+        self.assertEqual(len({row['name'] for row in resolved}), 23)
+        self.assertEqual(
+            {row['raw_data_dir']: (row['speaker'], row['spk_id'], row['language'])
+             for row in current['datasets']},
+            {'data/full_label/' + name: rule for name, rule in expected.items()})
+        for raw, row, source in zip(current['datasets'], resolved, sources):
+            with self.subTest(source=row['name']):
+                self.assertEqual((row['label_mode'], row['stages'], row['quality_tier']),
+                                 ('full_label', ['pretrain', 'finetune'], 'standard'))
+                for field in ('speaker', 'spk_id', 'language'):
+                    self.assertEqual(source[field], raw[field])
+                self.assertEqual(source['test_prefixes'], raw.get('test_prefixes', []))
+                # 转录表和音频仍归属同一原始目录，不能另选CSV或重定位时轴输入。
+                for field, suffix in (('transcriptions', 'transcriptions.csv'), ('audio_dir', 'wavs')):
+                    self.assertEqual((Path(source['root']) / source[field]).as_posix(),
+                                     (Path(raw['raw_data_dir']) / suffix).as_posix())
+
+        policy = current['_phoneme_policy']
+        self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan'})
+        self.assertEqual(policy['global_phonemes'], ['AP', 'EP', 'GS', 'SP', 'VF'])
+        self.assertEqual(len(policy['merged_phoneme_groups']), 4)
+        self.assertEqual({frozenset(group) for group in policy['merged_phoneme_groups']},
+                         {frozenset(group) for group in (
+                             ('zh:i', 'ja:i', 'en:iy', 'nan:i'), ('zh:ai', 'en:ay'),
+                             ('zh:s', 'ja:s', 'en:s', 'nan:s'), ('zh:m', 'ja:m', 'en:m', 'nan:m'))})
+        self.assertEqual(current['quality_tiers'],
+                         {'pretrain': ['high', 'standard'], 'finetune': ['high', 'standard']})
+        self.assertEqual(current['stage_label_modes'],
+                         {'pretrain': ['full_label', 'auto_vocal2midi2'], 'finetune': ['full_label']})
+        # no_label仅是自动标注别名；默认只供预训练，精调仍必须拒绝该轨道。
+        self.assertEqual((automatic['label_mode'], automatic['stages'], automatic['quality_tier']),
+                         ('auto_vocal2midi2', ['pretrain'], 'standard'))
+        registry = {**current, 'datasets': [*resolved, automatic]}
+        for stage, expected_rows in (('pretrain', [*resolved, automatic]), ('finetune', resolved)):
+            self.assertEqual(select_registered(registry, stage=stage), expected_rows)
+        with self.assertRaisesRegex(ValueError, 'full_label'):
+            validate_sample_identity({**automatic, 'stages': ['pretrain', 'finetune']})
+        self.assertEqual(current['datasets'], declared)
         self.assertNotIn('../v2', json.dumps(current, ensure_ascii=False))
+        self.assertEqual(path.read_bytes(), original)
 
     def test_only_single_formal_model_config_family_exists(self):
         allowed = {'base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml', 'cloud.yaml'}
