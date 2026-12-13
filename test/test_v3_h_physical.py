@@ -79,6 +79,21 @@ class StateCouplingDifferenceTests(unittest.TestCase):
         self.assertNotEqual(p.grad[0, 0, cq].item(), 0.)
         self.assertNotEqual(p.grad[0, 2, rms].item(), 0.)
 
+    def test_small_positive_quality_preserves_frame_and_pair_normalization(self):
+        # 质量是相对权重。整批同乘正数不能让半精度帧监督或单个差分对消失。
+        for dtype, quality in ((torch.float16, 1.e-8), (torch.float32, 1.e-9), (torch.float32, 1.e-40)):
+            with self.subTest(dtype=dtype, quality=quality):
+                config, batch, output = objective_fixture(2)
+                axis = STATE_INDEX['egg_contact_quotient']
+                batch['state_weight'][..., axis] = quality
+                batch['state_target'][0, 1, axis] = .5
+                output['state'] = output['state'].detach().to(dtype).requires_grad_()
+                terms = supervised_objectives(output, batch, config)
+                self.assertAlmostEqual(terms['glottal'].item(), .0625, places=7)
+                self.assertAlmostEqual(terms['state_coupling_diff'].item(), .125, places=7)
+                (terms['glottal'] + terms['state_coupling_diff']).backward()
+                self.assertEqual(output['state'].grad[0, :, axis].tolist(), [.5, -.75])
+
     def test_constant_offsets_do_not_impose_a_coupling_slope_or_style(self):
         p = torch.zeros(1, 4, STATE_DIM, requires_grad=True)
         # 各轴斜率可相反；只要求逐轴跟随本条 GT，不硬编码推响度后的方向。
@@ -201,6 +216,29 @@ class GlideEdgeTests(unittest.TestCase):
         loss = supervised_objectives(output, batch, config)['pitch']
         self.assertAlmostEqual(loss.item(), (.25 * 1.5 + .5) / .75 * .03125, places=7)
 
+    def test_quality_checked_before_joint_minimum_but_after_frame_exclusion(self):
+        for name in ('base_cents', 'transition_cents'):
+            for other_quality in (0., .75):
+                with self.subTest(axis=name, other_quality=other_quality):
+                    config, batch, output = self.pitch_case(3)
+                    batch['state_weight'][:, 0, 1:3] = other_quality
+                    batch['state_weight'][:, 0, STATE_INDEX[name]] = float('inf')
+                    with self.assertRaisesRegex(ValueError, '质量'):
+                        supervised_objectives(output, batch, config)
+                    batch['loss_frame_mask'][:, 0] = False
+                    loss = supervised_objectives(output, batch, config)['pitch']
+                    self.assertAlmostEqual(loss.item(), .03125 * 1.25, places=7)
+
+    def test_long_note_offset_rounding_keeps_exact_boundary_only(self):
+        # 缓存相位以 FP32 存储，10.5 秒长音的 150ms 收尾反乘后约为 0.150000304。
+        config, batch, output = self.pitch_case(4)
+        batch['note_duration'].fill_(10.5)
+        batch['note_phase'][0] = torch.tensor([.15 / 10.5, .15001 / 10.5,
+                                               1. - .15001 / 10.5, 1. - .15 / 10.5])
+        supervised_objectives(output, batch, config)['pitch'].backward()
+        grad = output['state'].grad[0, :, STATE_INDEX['base_cents']]
+        torch.testing.assert_close(grad, -.25 / 4 * torch.tensor([1.5, 1., 1., 1.5]))
+
     def test_sum_respects_different_contract_scales_and_opposite_parts_cancel(self):
         config, batch, output = objective_fixture(1)
         support_pitch(batch)
@@ -213,14 +251,17 @@ class GlideEdgeTests(unittest.TestCase):
         loss.backward()
         self.assertEqual(output['state'].grad[0, 0, transition].item(),
                          2. * output['state'].grad[0, 0, base].item())
-        with torch.no_grad():
-            output['state'][..., transition] = -.125
-        # +300c base 与 -300c transition 的共同轨迹严格为零，不强拉任一分解。
-        output['state'].grad = None
-        loss = supervised_objectives(output, batch, config)['pitch']
-        loss.backward()
-        self.assertEqual(loss.item(), 0.)
-        self.assertTrue(torch.equal(output['state'].grad, torch.zeros_like(output['state'])))
+        # 相反音分的共同轨迹严格为零。接近零的分解也不能因加减编码偏移引入伪梯度。
+        for delta in (.25, .025, 1.e-7):
+            with self.subTest(delta=delta):
+                with torch.no_grad():
+                    output['state'][..., base] = delta
+                    output['state'][..., transition] = -.5 * delta
+                output['state'].grad = None
+                loss = supervised_objectives(output, batch, config)['pitch']
+                loss.backward()
+                self.assertEqual(loss.item(), 0.)
+                self.assertTrue(torch.equal(output['state'].grad, torch.zeros_like(output['state'])))
 
     def test_f0_and_vibrato_supervision_do_not_receive_the_edge_multiplier(self):
         for name in ('f0', 'vibrato_cents'):
@@ -313,6 +354,51 @@ class GlideEdgeTests(unittest.TestCase):
 
 
 class HPhysicalIntegrationTests(unittest.TestCase):
+    def test_axis_and_f0_masks_cut_only_their_own_supervision(self):
+        config, batch, output = objective_fixture(5)
+        cq, rms = STATE_INDEX['egg_contact_quotient'], STATE_INDEX['dyn_log_rms']
+        pitch = [STATE_INDEX[name] for name in ('f0', 'base_cents', 'transition_cents',
+            'vibrato_cents', 'vibrato_rate_hz', 'vibrato_extent_cents', 'onset_glide_cents')]
+        batch['state_mask'] = torch.ones_like(batch['state_target'], dtype=torch.bool)
+        batch['state_mask'][0, 2, cq] = False
+        batch['f0_mask'] = torch.tensor([[True, True, False, True, True]])
+        batch['state_weight'].fill_(1.)
+        batch['state_target'][0, 2, [cq, *pitch]] = .5
+        batch['state_target'][0, 2, rms] = .5
+        terms = supervised_objectives(output, batch, config)
+        for name in ('glottal', 'pitch', 'vibrato', 'onset'):
+            self.assertEqual(terms[name].item(), 0., name)
+        # 11 轴各 4 对，只有 CQ 中间两对退出，RMS 的两次跳变都要保留。
+        self.assertAlmostEqual(terms['state_coupling_diff'].item(), .25 / 42, places=7)
+        terms['total'].backward()
+        self.assertEqual(output['state'].grad[0, 2, [cq, *pitch]].count_nonzero().item(), 0)
+        self.assertNotEqual(output['state'].grad[0, 2, rms].item(), 0.)
+
+    def test_var_rejects_broadcast_across_readonly_and_target_positions(self):
+        # [B,1] 的前窗值不能被 where 隐式复制到本句帧或本句 token 上。
+        for name in ('state_mask', 'f0_mask', 'voiced_logits', 'token_durations',
+                     'oral_polarity_weight', 'oral_polarity_mask'):
+            with self.subTest(name=name):
+                config, batch, output = objective_fixture(2)
+                batch['loss_frame_mask'][0, 0] = False
+                batch['state_weight'].fill_(1.)
+                if name == 'token_durations':
+                    batch.update(tokens=torch.tensor([[1, 2]]), token_durations=torch.tensor([[5]]),
+                                 loss_token_mask=torch.tensor([[False, True]]))
+                    output['log_duration'] = torch.zeros(1, 2)
+                elif name == 'voiced_logits':
+                    output[name] = torch.ones(1, 1)
+                elif name.startswith('oral_'):
+                    batch.update(oral_polarity=torch.zeros(1, 2, 4, dtype=torch.long),
+                                 oral_polarity_weight=torch.ones(1, 2, 4))
+                    batch[name] = torch.ones(1, 1, 4, dtype=torch.bool if name.endswith('mask') else torch.float32)
+                    output['oral_polarity_logits'] = torch.zeros(1, 2, 4, 3)
+                else:
+                    shape = (1, 1, STATE_DIM) if name == 'state_mask' else (1, 1)
+                    batch[name] = torch.ones(shape, dtype=torch.bool)
+                with self.assertRaisesRegex(ValueError, name):
+                    supervised_objectives(output, batch, config)
+
     def test_audio_gap_excludes_coupling_pairs_and_glide_even_with_positive_quality(self):
         # 复现五帧中间音频缺口：谱面/监督时轴仍有效且质量未预先清零。
         for name, axis_name in (('state_coupling_diff', 'egg_contact_quotient'),
@@ -432,8 +518,8 @@ class HPhysicalIntegrationTests(unittest.TestCase):
             self.assertEqual(output[name].grad[:, 2].count_nonzero().item(), 0)
             self.assertGreater(output[name].grad[:, :2].abs().sum().item(), 0.)
 
-    def test_real_var_graph_backward_without_optimizer_or_file_writes(self):
-        """实际小 VAR 前向/VJP，仅验证接线，不作训练收敛与听感验收。"""
+    def real_var_fixture(self):
+        """在内存中构造带只读前窗的真实小 VAR，供两条反传路径共用。"""
         from modules.neural.split import VarianceSinger
         from test.test_v3_model import fixture_batch, fixture_config, fixture_state
         torch.set_num_threads(2)
@@ -450,6 +536,38 @@ class HPhysicalIntegrationTests(unittest.TestCase):
         batch['oral_polarity'] = torch.zeros(2, 32, 4, dtype=torch.int64)
         batch['oral_polarity_weight'] = torch.zeros(2, 32, 4)
         batch['token_durations'] = torch.tensor([[11, 11, 10], [11, 11, 10]])
+        return model, batch, config
+
+    def test_real_var_gt_f0_still_trains_pitch_when_predicted_unvoiced(self):
+        model, batch, config = self.real_var_fixture()
+        # 强制清浊头漏判，隔离 F0 单项，防止合成音分梯度掩盖 F0 路径断开。
+        with torch.no_grad():
+            model.prior.voicing.weight[0].zero_()
+            model.prior.voicing.bias[0] = -10.
+        axis = STATE_INDEX['f0']
+        batch['state_weight'].zero_()
+        batch['state_weight'][..., axis] = 1.
+        batch['state_target'][..., axis] = 2. * 660. / 4000. - 1.
+        batch['f0_mask'] = batch['frame_mask'].clone()
+        batch['f0_mask'][:, 9] = False
+        valid = batch['loss_frame_mask'] & batch['f0_mask']
+        output = model(batch)
+        self.assertFalse(output['voiced'].any())
+        hz = output['f0_continuous']
+        hz.retain_grad()
+        loss = supervised_objectives(output, batch, config)['pitch']
+        expected = .5 * ((hz.detach()[valid] - 660.) / 2000.).square().mean()
+        torch.testing.assert_close(loss, expected, atol=1.e-8, rtol=1.e-5)
+        loss.backward()
+        self.assertEqual(hz.grad[~valid].count_nonzero().item(), 0)
+        self.assertGreater(hz.grad[valid].abs().sum().item(), 0.)
+        grad = model.prior.pitch.weight.grad
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(grad.abs().sum().item(), 0.)
+
+    def test_real_var_graph_backward_without_optimizer_or_file_writes(self):
+        """实际小 VAR 前向/VJP，仅验证接线，不作训练收敛与听感验收。"""
+        model, batch, config = self.real_var_fixture()
         output = model(batch)
         output['state'].retain_grad()
         terms = supervised_objectives(output, batch, config)
@@ -491,10 +609,25 @@ class HPhysicalIntegrationTests(unittest.TestCase):
         hashes = next(value for value in baseline.values()
                       if isinstance(value, dict) and 'basics/contract.py' in value)
         for name in ('basics/contract.py', 'preprocessing/v3_contract.py',
-                     'preprocessing/v3_cache.py', 'deployment/contracts.py',
+                     'deployment/contracts.py',
                      'modules/neural/model.py', 'modules/neural/split.py'):
             with self.subTest(name=name):
                 self.assertEqual(hashlib.sha256(Path(name).read_bytes()).hexdigest(), hashes[name])
+        # 旧清单不变。读取器已加入历史兼容，不能再断言整个文件逐字节未改。
+        # 逐项还原 H 生产源码并同时锁定两端全套摘要，任一侧单独改动都必须拒绝。
+        from preprocessing.cache_compatibility import is_dec10_reader_pair
+        from preprocessing.v3_cache import producer_binding
+        current = producer_binding()['producer']
+        previous = {name: hashes[name] for name in current if name != 'utils/audio.py'}
+        # H 本机快照未收录 utils/audio.py；此值取自同版真实冻结 manifest。
+        previous['utils/audio.py'] = '801fbfe99c953c578b80dfae377d09299c5e057dfedc9446003b185a6ca7edc0'
+        self.assertEqual({name for name in current if previous[name] != current[name]},
+            {'preprocessing/v3_cache.py', 'preprocessing/pipeline.py', 'preprocessing/dataset_registry.py'})
+        self.assertTrue(is_dec10_reader_pair(previous, current))
+        for name in current:
+            with self.subTest(changed=name):
+                self.assertFalse(is_dec10_reader_pair({**previous, name: '0' * 64}, current))
+                self.assertFalse(is_dec10_reader_pair(previous, {**current, name: '0' * 64}))
         self.assertEqual(STATE_DIM, 32)
         self.assertEqual(ONNX_INTERFACE, 'chaosinger.v3.onnx.v1')
         self.assertEqual(len(contract_hash()), 64)

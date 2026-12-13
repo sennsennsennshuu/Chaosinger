@@ -15,16 +15,24 @@ from uuid import uuid4
 import yaml
 
 from basics.config import PROJECT_ROOT, project_path
-from preprocessing.dataset_registry import (LABEL_MODES, scan_registry,
-                                             validate_sample_identity, _read_config)
+from preprocessing.dataset_registry import (LABEL_MODES, LABEL_MODE_ALIASES, _norm_label_mode,
+    _read_config, registration_defaults, resolve_prelabeled_no_label, scan_registry, validate_sample_identity)
 
 
 def register_datasets(config_path='configs/dataset.yaml', *, label_mode, dataset_names=None,
                       speaker=None, speaker_template=None, language=None, metadata_template=None,
-                      stages=('pretrain',), quality_tier='standard', apply=False):
+                      stages=None, quality_tier=None, apply=False):
     """对未注册目录生成显式条目；先把整个候选配置验真，再替换正式YAML。"""
+    # 手册及公开 YAML 使用 no_label，登记身份和缓存仍使用原有规范名。
+    label_mode = _norm_label_mode(label_mode)
     if label_mode not in LABEL_MODES or type(apply) is not bool:
         raise ValueError('必须显式选择双轨之一，apply必须为布尔值')
+    # 省略阶段/质量时分别按轨道补齐；显式收窄 full_label 为 pretrain 仍然有效。
+    defaults = registration_defaults(label_mode)
+    resolved_stages = defaults['stages'] if stages is None else stages
+    resolved_quality = defaults['quality_tier'] if quality_tier is None else quality_tier
+    validate_sample_identity({'dataset_name': 'registration_request', 'label_mode': label_mode,
+        'stages': resolved_stages, 'quality_tier': resolved_quality})
     if speaker is not None and speaker_template is not None:
         raise ValueError('固定speaker与speaker_template不能同时指定')
     original_path = project_path(config_path, output=True)
@@ -38,8 +46,9 @@ def register_datasets(config_path='configs/dataset.yaml', *, label_mode, dataset
         raise ValueError('不存在显式指定的metadata_template')
     if language is None:
         language = template.get('language')
-    if not isinstance(language, str) or language not in ('zh', 'ja', 'en'):
-        raise ValueError('请明确指定language=zh/ja/en，或选择含语言的注册模板')
+    # 已标注输入由实际词典决定可用语言，不能用 ASR 的语种表限制韩语、闽南语等。
+    if not isinstance(language, str) or language not in document['_phoneme_policy']['dictionaries']:
+        raise ValueError('请显式指定配置中已声明词典的 language，或选择含该语言的注册模板')
     if speaker is None and speaker_template is None and 'speaker' not in template:
         raise ValueError('请明确提供speaker/speaker_template或含身份规则的模板，禁止根据目录猜个人身份')
     if speaker_template is not None:
@@ -64,8 +73,14 @@ def register_datasets(config_path='configs/dataset.yaml', *, label_mode, dataset
     added = []
     for item in selected:
         name = item['dataset_name']
+        # 纯音频需要走 auto_label.model_preflight；批量登记遇到不支持的语种时
+        # 拒绝整个请求，避免部分数据已落盘、剩余数据到二值化时才报错。
+        if label_mode == 'auto_vocal2midi2' and language not in ('zh', 'ja', 'en', 'yue'):
+            source = {**template, 'root': item['raw_data_dir']}
+            if resolve_prelabeled_no_label(source) is None:
+                raise ValueError(f'{name} 缺少预标注，自动标注不支持 language={language}')
         entry = {'name': name + '__' + label_mode, 'dataset_name': name, 'label_mode': label_mode,
-                 'stages': list(stages), 'quality_tier': quality_tier, 'language': language}
+                 'stages': list(resolved_stages), 'quality_tier': resolved_quality, 'language': language}
         if metadata_template is not None:
             entry['metadata_template'] = metadata_template
         if speaker is not None:
@@ -103,22 +118,23 @@ def register_datasets(config_path='configs/dataset.yaml', *, label_mode, dataset
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default='configs/dataset.yaml')
-    parser.add_argument('--label-mode', required=True, choices=LABEL_MODES)
+    parser.add_argument('--label-mode', required=True, choices=(*LABEL_MODES, *LABEL_MODE_ALIASES))
     parser.add_argument('--dataset-name', action='append', dest='dataset_names', help='省略时批量登记该轨全部未注册目录')
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument('--speaker', help='明确的训练身份名称，不识别真实人名')
     identity.add_argument('--speaker-template', help='显式命名规则，例如source:{dataset_name}')
-    parser.add_argument('--language', choices=('zh', 'ja', 'en'))
+    parser.add_argument('--language', help='须在所选配置的 dictionaries 中声明')
     parser.add_argument('--metadata-template', help='复用dataset.yaml中显式声明的身份/语言/歌曲分组规则')
     parser.add_argument('--stage', action='append', dest='stages', choices=('pretrain', 'finetune'))
-    parser.add_argument('--quality-tier', choices=('standard', 'high'), default='standard')
+    parser.add_argument('--quality-tier', choices=('standard', 'high'),
+                        help='省略时两轨均默认使用 standard')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     if Path.cwd().resolve() != PROJECT_ROOT:
         raise ValueError('请从v3项目根执行扫描注册')
     result = register_datasets(args.config, label_mode=args.label_mode, dataset_names=args.dataset_names,
         speaker=args.speaker, speaker_template=args.speaker_template, language=args.language,
-        metadata_template=args.metadata_template, stages=args.stages or ['pretrain'],
+        metadata_template=args.metadata_template, stages=args.stages,
         quality_tier=args.quality_tier, apply=args.apply)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return result

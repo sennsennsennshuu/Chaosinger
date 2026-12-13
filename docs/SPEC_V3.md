@@ -1,16 +1,6 @@
-# Chaosinger v3 架构升级与双端同步正式 Spec（用户拍板交接）
+# Chaosinger v3 技术规范
 
-## 0. 工作目录切换与双端同步边界
-1. **本地新项目根目录正式变更为 `H:\Chaosinger\v3`**：
-   - 严禁修改、回退或破坏 `H:\Chaosinger\v2`（保持只读归档参考）。
-   - 建库开始时仅有约100个基础文件，尚缺完整训练/预处理代码；现按本规范迁入并重构`modules/preprocessing/training/inference/scripts/utils/test/samples`。规范保存于`docs/SPEC_V3.md`，进度由`TODO.md`跟踪。项目内路径全部相对，测试以`test_`开头置于`test/`，统一UTF-8和中文工程注释。
-2. **云端同步建立独立 `/root/autodl-tmp/Chaosinger-v3`**：
-   - 与云端旧 `Chaosinger-v2` 严格隔离；基础只读原始音频/基础对齐可安全复用，但 `v3` 的分析/特征扩展缓存、`configs`、`checkpoints`、源码与测试必须独立存放。
-   - 先在本地 `H:\Chaosinger\v3` 完成代码、真实标注、单元测试与CPU/CUDA ORT部署门禁；不要求5060执行正式大模型训练步。之后才探测云端；实例变更或不可达时请求最新SSH，完成独立云端资源/数据预检后再进入正式长训（**门禁未完成前严禁正式长训**）。
-3. **版本与序列化硬隔离**：
-   - `schema_version: 3`，模型内注册持久化 buffer `_chaosinger_contract_revision = 3`，ONNX 接口标识升级为 `chaosinger.v3.onnx.v1`，严格拒绝任何 `v2` 旧权重或旧 19 维状态缓存静默混载。
-
----
+安装、数据登记、预处理及导出命令见[使用手册](../use.md)。
 
 ## 1. 前置四路实测归因结论（你必须针对性解决的真实声学病灶）
 协调会话已对 `Studio GT`、`GT Mel -> PC-NSF 复合成`、`最新 ACO 60512 (candidate.wav)` 与 `专业民族唱法真声参考（向安怡）` 完成了同尺度 **30 ms 微观波形 + 2–8.5 kHz 窄带频谱 + 声门锁相调制** 对照实测，结论明确：
@@ -80,34 +70,14 @@
 
 ---
 
-## 4. 执行顺序与验收门禁（严禁跳步或偷懒）
-1. **落盘 Spec 与待办**：先在 `H:\Chaosinger\v3\docs\SPEC_V3.md` 和 `H:\Chaosinger\v3\TODO.md` 写入本规范与拆解清单。
-2. **构建完整 `H:\Chaosinger\v3` 代码库**：迁入并重构 `basics/`, `preprocessing/`, `modules/`, `training/`, `inference/`, `deployment/`, `scripts/`, `configs/`, `test/`（保持 `H:\Chaosinger\v2` 零改动）。
-3. **本地全套测试门禁通过**：在`H:\Chaosinger\v3\test\`下跑通新状态/质量门控、真实双轨标注、阶段隔离/权重继承、口腔极性、动态/宏观/微观波形梯度（小fixture下真实冻结声码器与8步终点对`mel`/`flow`的有限非零梯度）、唯一768d严格参数分流，以及三图真实跨2GiB external data/CPU/CUDA ORT。取消5060的正式规模训练步要求，云端再做真实大模型训练资源门禁。
-4. **同步云端与预处理增量扩展**：连接云端同步 `/root/autodl-tmp/Chaosinger-v3`，生成或增量构建包含新动态特征、起音特征与口腔动作极性标注的 `v3` 训练缓存（带 SHA 校验与断点续跑），跑通云端预检后再汇报并进入正式训练。
-# 增量修订：双轨数据、两阶段训练与云端训练边界（2026-12-08）
-
-本节是用户最新拍板，对本文早期规范中冲突的部分具有优先权。保持已确认的
-768d、12头、FFN4、8/4/12/8层且全部独立的唯一结构；参考表规模下实算
-VAR 588,776,525 + ACO 605,877,784 = 1,194,654,309参数，约1.195B。
-不因本次文字中的“1.05B”恢复参数共享、缩小FFN或第二档位。
-
-## A. 取消本机5060训练兼容
-
-训练面向云端RTX5090 32GB或多卡；删除`configs/local.yaml`及为8GB小微批
-训练所设默认折衷。保留768d、BF16 SDPA与有实际吞吐收益的选择性梯度检查点；
-合理配置云端批大小、数据加载及CUDA验证。本机只负责代码、标注、单元测试、
-导出及ORT校验，不再要求本机跑正式规模模型的训练步。历史已完成的本机GPU
-工程证据保留，但不再作为云端长训显存或吞吐的证明。
-
 ## B. 双轨数据及自动标注
 
 - 完整标注根目录严格写为`data/full_label`，条目`label_mode: full_label`。
-- 纯音频根目录严格写为`data/no_label`，条目`label_mode: auto_vocal2midi2`。
+- 纯音频根目录严格写为`data/no_label`，条目`label_mode: no_label`。
 - 支持一键扫描注册两根下的`<dataset_name>`，显式记录语言、歌手、阶段和质量。
   空目录预检须报告命中数量；训练阶段空集必须阻断，不能悄悄回用v2数据。
 - 自动标注参考Xiantaidu/Vocal2Midi 2.0混合管线：Slicer按气口静音切为
-  0.25–12秒乐句；Qwen3-ASR-1.7B-dml识别歌词，并兼容pinyinASR、romajiASR、
+  最长 36 秒的乐句（默认配置）；Qwen3-ASR-1.7B-dml识别歌词，并兼容pinyinASR、romajiASR、
   kashi-g2p；TiFA的spectrogram/prepare/model/score/select及Viterbi生成词音素
   边界；GAME的encoder/segmenter/estimator/dur2bd/bd2dur在44.1kHz/10ms网格
   生成离散音符，按单调词音对齐和元音起拍合同关联。禁止把GAME音符当连续F0。
@@ -127,7 +97,7 @@ VAR 588,776,525 + ACO 605,877,784 = 1,194,654,309参数，约1.195B。
 
 `configs/dataset.yaml`逐条声明`stages`与`quality_tier`，预处理与训练均支持
 `--stage pretrain|finetune`或`training.dataset_stage`。预训练可包含两轨；
-精调只命中显式允许的高质量数据。阶段选择不能改变底层录音、静默复制目录或
+精调仅使用允许该阶段的 full_label 数据（standard 或 high）。阶段选择不能改变底层录音、静默复制目录或
 导致验证组泄漏。
 
 1. Pretrain：VAR从零训练并验收，随后使用验收VAR训练ACO底模。
@@ -187,21 +157,6 @@ VAR 588,776,525 + ACO 605,877,784 = 1,194,654,309参数，约1.195B。
    - 验证 `D` 节：圆唇/双唇闭合扣减使 `/u/`、`/m/` 相比同下颌位开口元音 `/a/` 具有显著更低的 `jaw_lip_aperture`；验证音量变化不引发开口度伪漂移；验证 `mouth_opening` 乐谱别名映射。
    - 验证 `E` 节：`AP`/`SP` 跨 `zh/ja/en/nan` 共享同一全局 ID；`merged_phoneme_groups` 传递闭包多对一共享同一 ID 且稠密无空洞；词典不存在的非法合并音素立即报错；`vocabulary_size(vocab) < len(vocab)` 时 `VarianceSinger` / `AcousticSinger` 构造、预训练->精调 `--tables-dir` 继承、`transfer.py` 热启动、原生乐谱推理与 `VAR/ACO` ONNX 导出/ORT 校验全链路通过。
 
-
-## F. 用户后续确认：原始数据迁移与误删恢复边界（2026-12-08）
-
-本节仅调整数据存放，不恢复v2模型/状态兼容。按用户“之前v2的数据集移进v3的full lebel”及“云端也是”的明确指令：本地15个原始来源目录整体移动到`data/full_lebel/<原目录名>`，原内部层级、WAV和完整CSV保持；这是先前v2只读要求中仅限这些原始数据目录的显式例外，v2源码、配置、旧训练缓存和权重不改。18条既有语言/身份/歌曲分组来源规则在v3重新登记。当前仅登记`pretrain/standard`；未单独选定高质量精调子集前，不能把全量数据静默标为finetune。
-
-云端误删后，隐藏回收站中的旧v2已同文件系统原位恢复；其旧二值缓存仍属于v2。原始语料从本地新位置逐文件SHA同步到独立云端v3，不使用旧19维缓存代替新特征。v3只准备独立环境及输入模型；有卡资源、完整数据预检及本次D/E新门禁通过前不启动正式训练。
-
-
-### 本次实现门禁记录（2026-12-08）
-
-D/E实现及后续Myun显式双声道mean接线已完成：本地全套376项，373成功、3明确跳过、0失败/错误；正式导出三图、当前源码重放及真实标注回执绑定通过。词表按唯一ID计数，多对一键、全局AP/SP、完整元数据与strict transfer贯通。原始数据迁移例外不扩展为对v2源码/权重的修改，冻结190份源码复核改变0。云端15份原始目录已补齐，34195文件/26626 WAV/32364141797字节在传完后独立全量SHA通过；两端注册摘要相同，pretrain18条/finetune0条且空精调阻断。旧v2的数据与权重计数、字节数同恢复记录。环境准备不等于有卡训练资源已验收，正式训练保持未启动。
-
-当前云端资源只读实测为无卡0.5核/2GiB；基础环境、两张分析图和b9453原生库通过，RMVPE的PT/显式ONNX加载均SIGKILL，已保留失败且停止无卡重试。正式默认与模型数学实现未因该占位资源降配；有卡后再验RMVPE/大ASR/全量特征/训练/GPU-ORT。数据盘本次完成后约14.93GB剩余，完整特征与检查点仍需容量预检。
-
----
 
 ## G. 2026-12-09 六项预处理、跨句滑窗、增量缓存、训练增强与 VR 高频分离升级规范
 
@@ -335,7 +290,7 @@ D/E实现及后续Myun显式双声道mean接线已完成：本地全套376项，
    - 在 ACO/VAR 验证汇总 JSON 与 TensorBoard 中，按每条样本有声帧 RMS 的 `Soft (<= p25)` 与 `Loud (>= p75)` 分层汇报：`lf_cycle_coh`（`<2 kHz` 周期相干度）、`pvr_2_4p5k_db`、`pvr_4p5_10k_db`、`h1_h2_soft_to_loud_delta_db` 与 `sf_soft_to_loud_delta_db`，并与同批 GT 对照，形成“去气躁 + 强弱非线性重构”的硬核可审计验收门槛。
 
 ### H.4 执行范围与验收门禁
-- 同步落地至 `H:\Chaosinger\v3` 与 `H:\Chaosinger\v3-flash`（若云端可连接则一并同步，不可连接时记录明确状态），并补充单元测试覆盖：
+- 同步落地至 `v3` 与 `v3-flash`（若云端可连接则一并同步，不可连接时记录明确状态），并补充单元测试覆盖：
   1. `lf_cycle_coherence`、`glottal_tilt` 与双频段自适应 `interharmonic_valley_loss` 的数值有限性、纯静音/padding 零梯度及 VJP 反传；
   2. `state_coupling_diff` 与起音/收尾 150 ms 加权在只读前文滑窗 `loss_frame_mask` 下严格零泄漏；
   3. 32 维契约哈希、现有二进制缓存与 ONNX 导出契约 100% 向后兼容；

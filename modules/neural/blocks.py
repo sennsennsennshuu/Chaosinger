@@ -26,7 +26,12 @@ class RMSNorm(nn.Module):
         if torch.onnx.is_in_onnx_export():
             scale = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
             return (x.float() * scale).to(x.dtype) * self.weight.to(x.dtype)
-        # 与原实现一样按输入精度使用增益；混精度下 dtype 一致才能命中原生融合。
+        # CUDA 自动混精会把 rms_norm 的输入和增益重新提升到 FP32，即使二者
+        # 都已是半精度。只在本次归一化中关闭自动转换，保留原生算子内部的
+        # 高精度归约，并让输出和反向传播遵循输入精度；后续投影仍沿用外层策略。
+        if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16) and torch.is_autocast_enabled():
+            with torch.autocast('cuda', enabled=False):
+                return F.rms_norm(x, (self.weight.shape[0],), self.weight.to(x.dtype), 1e-6)
         return F.rms_norm(x, (self.weight.shape[0],), self.weight.to(x.dtype), 1e-6)
 
 

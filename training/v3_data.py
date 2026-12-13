@@ -215,7 +215,7 @@ class V3Dataset(Dataset):
             raise ValueError(f'样本 {entry["uid"]} 缺少正式训练字段：{sorted(missing)}')
         # 原始音符 ID 和各条测量 mask 必须穿过 collate，不能因 padding 或断句丢失。
         optional = ('note_id', 'token_mask', 'phone_mask', 'note_mask', 'audio_frame_mask',
-                    'f0_mask', 'macro_mask', 'macro_weight', 'oral_polarity_mask',
+                    'f0_mask', 'voiced_mask', 'macro_mask', 'macro_weight', 'oral_polarity_mask',
                     'oral_polarity_weight', 'sample_rate', 'hop_size')
         names = set(required) | (set(optional) & arrays.keys())
         result = {name: torch.from_numpy(np.array(arrays[name], copy=True)) for name in names
@@ -269,6 +269,8 @@ def dynamic_range_sample_weight(arrays, *, sample_rate=44100, hop=512, maximum=2
     labels, quality = arrays['physical_targets'], arrays['physical_weights']
     valid = np.asarray(arrays['frame_mask'], dtype=bool) & np.asarray(arrays['voiced'], dtype=bool)
     valid &= np.asarray(arrays.get('audio_frame_mask', arrays['frame_mask']), dtype=bool)
+    # 清浊未知帧不参与有声 RMS 分位数。旧内存夹具无独立清浊掩码时沿用帧掩码。
+    valid &= np.asarray(arrays.get('voiced_mask', arrays['frame_mask']), dtype=bool)
     valid &= np.asarray(quality[:, index]) > 0
     seconds = float(np.asarray(arrays['frame_mask'], dtype=bool).sum()) * hop / sample_rate
     values = np.asarray(labels[:, index])[valid]

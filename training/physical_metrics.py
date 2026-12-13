@@ -116,6 +116,33 @@ def _same(value, shape, name):
         raise ValueError(f'{name} 必须严格同形 {tuple(shape)}，禁止广播')
 
 
+def _observation_mask(batch, name):
+    """兼容未单列观测范围的缓存；显式提供的掩码不得广播或隐式转型。"""
+    frame = batch['frame_mask']
+    value = batch.get(name, frame)
+    if (not isinstance(value, torch.Tensor) or value.dtype != torch.bool
+            or value.shape != frame.shape or value.device != frame.device):
+        raise ValueError(f'{name} 必须与 frame_mask 同设备同形 bool[B,T]')
+    return value
+
+
+def _metric_frame_mask(batch):
+    """强弱两张看板共用有清浊标注的真实音频范围，F0 缺测不取消响度观测。"""
+    mask = loss_frame_mask(batch)
+    if mask.ndim != 2:
+        raise ValueError('frame_mask 必须是 bool [B,T]')
+    return mask & _observation_mask(batch, 'audio_frame_mask') & _observation_mask(batch, 'voiced_mask')
+
+
+def _complete_hops(waveform, mask, hop):
+    """缓存保留原始尾数，只允许舍弃最后不足一个 hop 的样点。"""
+    samples = mask.shape[1] * hop
+    if (not isinstance(waveform, torch.Tensor) or waveform.ndim != 2
+            or waveform.shape[0] != mask.shape[0] or not samples <= waveform.shape[1] < samples + hop):
+        raise ValueError('H 缓存音频长度与完整 hop 帧数不同')
+    return waveform[:, :samples]
+
+
 def _rms(target, mask, hop):
     """每帧恰好一个真实 hop；先剔除无效样点，NaN padding 不进归约。"""
     _same(target, (mask.shape[0], mask.shape[1] * hop), 'GT waveform')
@@ -316,13 +343,7 @@ def state_physical_metrics(output, batch) -> dict:
     [B,T,32]。逐轴质量只用于可用性（>0），均值单位仍是实际有效帧。GT voiced
     优先使用 batch 独立轨迹；缺失时只能使用有 GT 权重的解码 voiced 轴。
     """
-    mask = _tensor(loss_frame_mask(batch), 'loss_frame_mask', boolean=True)
-    if mask.ndim != 2:
-        raise ValueError('frame_mask 必须是 bool [B,T]')
-    if 'audio_frame_mask' in batch:
-        audio = _tensor(batch['audio_frame_mask'], 'audio_frame_mask', boolean=True)
-        _same(audio, mask.shape, 'audio_frame_mask')
-        mask &= audio
+    mask = _tensor(_metric_frame_mask(batch), 'metric_frame_mask', boolean=True)
     target, weight = _tensor(batch['state_target'], 'state_target'), _tensor(batch['state_weight'], 'state_weight')
     _same(target, (*mask.shape, STATE_DIM), 'state_target')
     _same(weight, target.shape, 'state_weight')
@@ -342,7 +363,8 @@ def state_physical_metrics(output, batch) -> dict:
         _same(truth_voiced, mask.shape, 'voiced')
     else:
         index = STATE_INDEX['voiced']
-        truth_voiced = (expected['voiced'] >= .5) & (weight[..., index] > 0) & axis_mask[..., index]
+        truth_voiced = (torch.isfinite(expected['voiced']) & (expected['voiced'] >= .5)
+                        & (weight[..., index] > 0) & axis_mask[..., index])
     # padding、只读前文、清音以及显式未知轴均先退出，再校验质量权重。
     # 无关区可含 NaN；实际计分轴的非有限/负质量仍应暴露为输入错误。
     scored = mask & truth_voiced
@@ -351,11 +373,9 @@ def state_physical_metrics(output, batch) -> dict:
         raise ValueError('有效有声轴 state_weight 必须有限且非负')
     supported = (weight > 0) & quality_visible
     if 'waveform' in batch:
-        waveform = _tensor(batch['waveform'], 'waveform')
-        if waveform.ndim != 2 or waveform.shape[0] != mask.shape[0]:
-            raise ValueError('GT waveform 必须为 [B,T*hop]')
-        inferred_hop = waveform.shape[1] // mask.shape[1] if mask.shape[1] else 512
-        hop = _batch_integer(batch, 'hop_size', inferred_hop)
+        # v3 固定 512；短句余样可能比帧数多，按总长整除会改变每个 hop 的边界。
+        hop = _batch_integer(batch, 'hop_size', 512)
+        waveform = _tensor(_complete_hops(batch['waveform'], mask, hop), 'waveform')
         rms, rms_valid = _rms(waveform, mask, hop)
         source = 'target_waveform_hop_rms'
     else:

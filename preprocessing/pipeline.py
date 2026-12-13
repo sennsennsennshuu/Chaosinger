@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 from basics.phonemes import (resolve_phoneme_key, build_vocabulary, PHONEME_METADATA_FIELDS, phoneme_metadata)
+from preprocessing import dataset_registry
 from preprocessing.adapters import dataset_paths, iter_dataset
 from preprocessing.dataset_config import claim_csv_source
 from preprocessing.dataset_registry import (scan_registry, select_registered, validate_stage,
@@ -142,28 +143,13 @@ def _standardize_auto_result(report, source, output_dir):
     return active, stable, origins
 
 
-def _resolve_prelabeled_no_label(source):
-    """no_label 轨道若自带完整 raw 标注（transcriptions.csv + wavs），直接复用而不触发自动标注。"""
-    root = Path(source['root'])
-    candidates = []
-    tr = source.get('transcriptions')
-    ad = source.get('audio_dir')
-    if isinstance(tr, str) and isinstance(ad, str) and ('/' in tr or '\\' in tr):
-        candidates.append((tr, ad))
-    candidates.append(('raw/transcriptions.csv', 'raw/wavs'))
-    for csv_rel, wav_rel in candidates:
-        if (root / csv_rel).is_file() and (root / wav_rel).is_dir():
-            return {**source, 'transcriptions': csv_rel, 'audio_dir': wav_rel}
-    return None
-
-
 def _collect_catalogue(sources, output_dir, *, auto_labeler=None, tables=None, policy=None):
     """完整/自动CSV共用适配器；自动样本从原录音组划分，绝不按hash切片重分。"""
     catalogue, claims, audio_claims, reports = [], {}, {}, {}
     for source in sources:
         active, origins = source, None
         if source['label_mode'] == 'auto_vocal2midi2':
-            prelabeled = _resolve_prelabeled_no_label(source)
+            prelabeled = dataset_registry.resolve_prelabeled_no_label(source)
             if prelabeled is not None:
                 active = prelabeled
             else:
@@ -416,12 +402,17 @@ def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir=
         raise EmptyStageError('阶段注册条目存在，但 CSV/自动标注没有任何有效录音，禁止发布空缓存',
             {**registry, 'dataset_stage': stage, 'selected_count': 0, 'auto_reports': auto_reports})
     # 所有标签（包括零时长标签）都要属于显式词典，不能因未造帧而漏过拼写错误。
+    # 与对齐阶段使用同一套规范键。句级语言只给裸音素提供默认值，
+    # 显式 ja/ka 或 ja:ka 必须查日语词典，不能按整串去查主语种。
+    legal = set(policy['global_phonemes'])
+    legal.update(f'{language}:{phone}' for language, phones in policy['phonemes_by_language'].items()
+                 for phone in phones)
     for record in catalogue:
         lang = record['language']
-        legal = set(policy['phonemes_by_language'].get(lang, ())) | set(policy['global_phonemes'])
         if lang not in policy['phonemes_by_language']:
             raise ValueError('来源 language 未配置显式词典: ' + lang)
-        bad = sorted({e['label'] for e in record['metadata']['phone_events']} - legal)
+        bad = sorted({event['label'] for event in record['metadata']['phone_events']
+                      if resolve_phoneme_key(lang, event['label'], policy['global_phonemes']) not in legal})
         if bad:
             raise ValueError(f'原始/自动标注音素不在对应语种合法词典中: {lang}:{bad}')
     if tables is None:

@@ -196,9 +196,23 @@ def _validate_reader_binding(document, fixture_binding=None):
                 or dict(fixture_binding) != document['binding']):
             raise ValueError('fixture_binding 只接受显式 test_only 测试绑定，不能绕过正式版本门禁')
         return {}
-    current, identities = _producer_snapshot((document['binding'].get('models', {}).get('rmvpe') or {}).get('model'),
-        ((document['binding'].get('models',{}).get('vr') or {}).get('files',{}).get('checkpoint') or {}).get('path','checkpoints/vr/model.pt'))
+    # 模型身份损坏时在解析路径前拒绝，不能借用默认模型，也不向调用者泄漏嵌套访问异常。
+    try:
+        models = document['binding']['models']
+        pitch_model = models['rmvpe']['model']
+        vr_checkpoint = models['vr']['files']['checkpoint']['path']
+    except (KeyError, TypeError) as error:
+        raise ValueError('v3 缓存与当前 producer 不匹配：缺少 RMVPE/VR 模型绑定') from error
+    if not all(isinstance(name, str) and name for name in (pitch_model, vr_checkpoint)):
+        raise ValueError('v3 缓存与当前 producer 不匹配：模型路径必须是非空字符串')
+    current, identities = _producer_snapshot(pitch_model, vr_checkpoint)
+    # 仅冻结读取允许经核对的历史生产版本。写入、增量以及原清单的哈希校验仍用实际身份。
+    from preprocessing.cache_compatibility import is_dec10_reader_pair
+    previous = document['binding'].get('producer')
+    compatible = is_dec10_reader_pair(previous, current['producer'])
     for section, expected in current.items():
+        if section == 'producer' and compatible:
+            continue
         if document['binding'].get(section) != expected:
             raise ValueError(f'v3 缓存与当前 producer 不匹配：{section}；请重新标注或选择当前版本缓存')
     inference = document['binding'].get('rmvpe_inference')
@@ -230,6 +244,10 @@ def _validate_reader_binding(document, fixture_binding=None):
         for name, expected in files.items():
             path = input_path(name)
             before = _file_identity(path)
+            # 自动标注收据还会单独绑定注册器，必须先和旧清单中的同名 SHA 一致。
+            # 这里只核对本次代码变更的注册器，其他脚本、模型和字典仍逐字节核验。
+            if compatible and name == 'preprocessing/dataset_registry.py' and expected == previous[name]:
+                expected = current['producer'][name]
             if path.is_symlink() or path.is_junction() or sha256_file(path) != expected:
                 raise ValueError('自动标注缓存与当前 producer 不匹配: ' + name)
             if _file_identity(path) != before:

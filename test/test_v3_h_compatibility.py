@@ -39,6 +39,13 @@ class HCompatibilityTests(unittest.TestCase):
         payload['config_hash'] = fingerprint(payload['config'])
         return payload
 
+    def test_damaged_cache_model_binding_rejected_before_loading_models(self):
+        from preprocessing.v3_cache import _validate_reader_binding
+        # 损坏的模型引用不得改用当前默认权重，也不应到深层才触发属性访问异常。
+        for models in (None, [], {}, {'vr': {}, 'rmvpe': {'model': 'invalid'}}):
+            with self.subTest(models=models), self.assertRaisesRegex(ValueError, 'producer'):
+                _validate_reader_binding({'binding': {'models': models}})
+
     def test_h_preserves_exact_state_contract_and_onnx_interface(self):
         self.assertEqual(STATE_DIM, 32)
         self.assertEqual(ONNX_INTERFACE, 'chaosinger.v3.onnx.v1')

@@ -187,6 +187,21 @@ def _read_config(path):
     return document, source
 
 
+def resolve_prelabeled_no_label(source):
+    """扫描和二值化共用相同的 raw 标注判定，避免先加载不需要的 TiFA 资源。"""
+    from preprocessing.adapters import dataset_paths
+
+    # 没有指定子目录时只识别约定的 raw/ 布局。根目录的 CSV 可能是旧报告，
+    # 不能用它覆盖自动标注。显式指定子目录后也不能偷偷借用另一个 raw/。
+    csv_name = source.get('transcriptions', 'transcriptions.csv')
+    if '/' in csv_name or '\\' in csv_name:
+        candidate = source
+    else:
+        candidate = {**source, 'transcriptions': 'raw/transcriptions.csv', 'audio_dir': 'raw/wavs'}
+    csv_path, audio_dir = dataset_paths(candidate)
+    return candidate if csv_path.is_file() and audio_dir.is_dir() else None
+
+
 def scan_registry(config_path='configs/dataset.yaml'):
     """扫描两根直接子目录，并合并显式 YAML 条目或子目录 dataset.yaml 元数据。
 
@@ -211,6 +226,9 @@ def scan_registry(config_path='configs/dataset.yaml'):
                 _plain_tree(metadata)
                 if not isinstance(metadata, dict):
                     raise ValueError('dataset.yaml 必须是显式注册元数据映射')
+                # 子目录和主配置使用同一套公开别名；仅规范轨道名称，仍须逐项
+                # 核对真实扫描根和目录名，不允许借别名把无标签数据登记为精调来源。
+                metadata['label_mode'] = _norm_label_mode(metadata.get('label_mode'))
                 for key, expected in (('dataset_name', child.name), ('label_mode', mode)):
                     if metadata.get(key) != expected:
                         raise ValueError('子目录 dataset.yaml 与扫描根/名称不一致')
@@ -264,6 +282,9 @@ def scan_registry(config_path='configs/dataset.yaml'):
     external = {'zh': 'ds-zh-pinyin-lite.txt', 'ja': 'japanese_dict_full.txt', 'en': 'ds_cmudict-07b.txt'}
     for source in entries:
         if source['label_mode'] != 'auto_vocal2midi2':
+            continue
+        # 只有真正需要自动标注的来源才扩展词表。混合注册时其余自动来源仍逐一核验。
+        if resolve_prelabeled_no_label(source) is not None:
             continue
         options = source['auto_labeling']
         tifa = Path(options.get('tifa_model_dir',

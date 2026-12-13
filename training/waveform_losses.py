@@ -68,6 +68,18 @@ def _clean_audio(waveform, sample_mask):
     return clean if clean.dtype == torch.float64 else clean.float()
 
 
+def _paired_audio(predicted, target):
+    """两侧共用分析精度，保留预测 VJP，标签在转换前断开梯度。
+
+    F0 格点和谷底插值权重由同一条轨迹生成，必须与两侧幅度谱同精度。
+    任一侧为 FP64 时保留双精度，否则统一用 FP32，避免半精度 FFT。
+    """
+    if not predicted.is_floating_point() or not target.is_floating_point():
+        raise ValueError('预测和 GT 波形必须为浮点张量')
+    dtype = torch.float64 if torch.float64 in (predicted.dtype, target.dtype) else torch.float32
+    return predicted.to(dtype), target.detach().to(dtype)
+
+
 def _harmonic_context(waveform, f0, voiced, frame_mask, sample_rate, hop, *, is_target=False):
     """先校验原始有声载荷，再由 GT 轨迹定义分析时轴；不清洗也不建立 FFT 图。
 
@@ -170,9 +182,10 @@ def lf_cycle_coherence(waveform, f0, voiced, frame_mask, *, sample_rate=44100, h
 
 def lf_cycle_coherence_loss(predicted, target, f0, voiced, frame_mask, *, sample_rate=44100, hop=512):
     """只惩罚低于同窗 GT 的周期相关度；不强加 0.99 或其它绝对目标。"""
+    predicted, target = _paired_audio(predicted, target)
     p, _, supported = _cycle_statistics(predicted, f0, voiced, frame_mask,
         sample_rate=sample_rate, hop=hop, size=4096, envelope=False)
-    y, valid, _ = _cycle_statistics(target.detach(), f0, voiced, frame_mask,
+    y, valid, _ = _cycle_statistics(target, f0, voiced, frame_mask,
         sample_rate=sample_rate, hop=hop, size=4096, envelope=False, is_target=True)
     excess = (y - p).clamp_min(0)
     # 预测为静音不能靠自己的零方差标记逃过 GT 监督；静音 GT 则无周期真值。
@@ -189,6 +202,19 @@ def hf_glottal_modulation(waveform, f0, voiced, frame_mask, *, sample_rate=44100
         sample_rate=sample_rate, hop=hop, size=4096, envelope=True)
     count = valid.sum(-1).clamp_min(1)
     return (corr * valid).sum(-1) / count, valid.any(-1)
+
+
+def _hf_modulation_loss(predicted, target, f0, voiced, frame_mask, sample_rate, hop):
+    """先逐窗取误差再求均值，避免两段相反的调制错误在句级统计中抵消。
+
+    有完整支持的预测静音按零相关与可测 GT 比较，不能自行退出监督。
+    GT 包络无方差时没有可比的相关度，和低频周期项一样排除该窗。
+    """
+    p, _, supported = _cycle_statistics(predicted, f0, voiced, frame_mask,
+        sample_rate=sample_rate, hop=hop, size=4096, envelope=True)
+    y, valid, _ = _cycle_statistics(target, f0, voiced, frame_mask,
+        sample_rate=sample_rate, hop=hop, size=4096, envelope=True, is_target=True)
+    return weighted_mean((p - y).abs(), supported & valid)
 
 
 def _spectral_analysis(waveform, f0, voiced, frame_mask, sample_rate, hop, size, *, is_target=False):
@@ -281,10 +307,11 @@ def harmonic_spectral_statistics(waveform, f0, voiced, frame_mask, *, sample_rat
 
 def _spectral_pair_losses(predicted, target, f0, voiced, frame_mask, sample_rate, hop):
     """H.1 两类目标共用 2048/4096 谱，GT 干净度只作无梯度系数。"""
+    predicted, target = _paired_audio(predicted, target)
     tilt_terms, valley_terms = [], []
     for size in (2048, 4096):
         p, fundamental, ps = _spectral_analysis(predicted, f0, voiced, frame_mask, sample_rate, hop, size)
-        y, _, ys = _spectral_analysis(target.detach(), f0, voiced, frame_mask, sample_rate, hop, size,
+        y, _, ys = _spectral_analysis(target, f0, voiced, frame_mask, sample_rate, hop, size,
                                     is_target=True)
         yp, ybands = _spectral_statistics(y, fundamental, ys, sample_rate, size)
         pp, pbands = _spectral_statistics(p, fundamental, ps, sample_rate, size)
@@ -322,18 +349,17 @@ def waveform_objectives(predicted,target,f0,voiced,frame_mask,*,sample_rate=4410
     _harmonic_context(predicted, f0, voiced, frame_mask, sample_rate, hop)
     _harmonic_context(target, f0, voiced, frame_mask, sample_rate, hop, is_target=True)
     sample_mask=frame_mask.repeat_interleave(hop,1)
-    harmonic_predicted, harmonic_target = predicted, target.detach()
-    predicted = _clean_audio(predicted, sample_mask)
-    target = _clean_audio(target.detach(), sample_mask)
+    harmonic_predicted, harmonic_target = _paired_audio(predicted, target)
+    predicted = _clean_audio(harmonic_predicted, sample_mask)
+    target = _clean_audio(harmonic_target, sample_mask)
     p,y=macro_envelopes(predicted,hop//4),macro_envelopes(target,hop//4)
     visible=frame_mask.repeat_interleave(4,1)
     macro=weighted_mean((p-y).abs(),visible)
     derivative=weighted_mean(((p[:,1:]-p[:,:-1])-(y[:,1:]-y[:,:-1])).abs(),visible[:,1:]&visible[:,:-1])
-    pm,pv=hf_glottal_modulation(harmonic_predicted,f0,voiced,frame_mask,sample_rate=sample_rate,hop=hop)
-    ym,yv=hf_glottal_modulation(harmonic_target,f0,voiced,frame_mask,sample_rate=sample_rate,hop=hop)
+    hf_mod = _hf_modulation_loss(harmonic_predicted, harmonic_target, f0, voiced, frame_mask, sample_rate, hop)
     tilt, valley = _spectral_pair_losses(harmonic_predicted, harmonic_target, f0, voiced, frame_mask, sample_rate, hop)
     return {'wave_stft':multiresolution_stft(predicted,target,sample_mask),
         'wave_valley':valley,
-        'wave_macro':macro,'wave_macro_delta':derivative,'wave_hf_mod':weighted_mean((pm-ym).abs(),pv&yv),
+        'wave_macro':macro,'wave_macro_delta':derivative,'wave_hf_mod':hf_mod,
         'lf_cycle_coherence':lf_cycle_coherence_loss(harmonic_predicted,harmonic_target,f0,voiced,frame_mask,
             sample_rate=sample_rate,hop=hop), 'glottal_tilt':tilt}

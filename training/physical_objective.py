@@ -33,6 +33,32 @@ def _audio_supervision_mask(batch):
     return mask & audio
 
 
+def _aligned(value, reference, name, *, boolean=False):
+    """在 where 之前检查时轴，防止前窗的单帧或单音素被复制到整句。"""
+    if (not isinstance(value, torch.Tensor) or value.shape != reference.shape
+            or value.device != reference.device or (boolean and value.dtype != torch.bool)):
+        kind = '布尔掩码' if boolean else '张量'
+        raise ValueError(f'{name} 必须为同形同设备的{kind}，禁止广播')
+    return value
+
+
+def _variance_weights(batch, mask):
+    """先排除 G 前窗、音频缺口及显式未知轴，再用原始质量合成音高和差分。"""
+    quality = batch['state_weight']
+    support = mask[..., None]
+    if 'state_mask' in batch:
+        support = support & _aligned(batch['state_mask'], quality, 'state_mask', boolean=True)
+    # where 产生独立张量，以下按轴清零不会改写缓存或同批验证使用的原始质量。
+    weight = torch.where(support, quality, 0.)
+    if 'f0_mask' in batch:
+        missing = ~_aligned(batch['f0_mask'], mask, 'f0_mask', boolean=True)
+        # 这些标签都由实测 F0 派生。清浊、周期性和非音高起音量有各自的质量。
+        for group in ('pitch', 'vibrato'):
+            weight[..., STATE_SLICES[group]].masked_fill_(missing[..., None], 0.)
+        weight[..., STATE_INDEX['onset_glide_cents']].masked_fill_(missing, 0.)
+    return weight
+
+
 def _weighted(values, weight):
     """按真正有效权重归一；全未知时返回有图的零，不人为增加监督帧。"""
     weight = torch.broadcast_to(weight.to(values.dtype), values.shape)
@@ -42,14 +68,20 @@ def _weighted(values, weight):
     if not torch.isfinite(values[visible]).all():
         raise FloatingPointError('有效监督位置出现非有限预测或损失')
     safe = torch.where(visible, values, torch.zeros_like(values))
-    return (safe * weight).sum() / weight.sum().clamp_min(1e-8)
+    # 总质量不足 1 时先放大权重，避免极小质量使乘积下溢或反传倒数溢出。
+    # 大于等于 1 时仍先求和再除，避免逐项舍入。两段除数之积等于真实总质量，
+    # 仅全未知时用 1 兜底，此时权重和梯度均严格为零。
+    mass = weight.sum()
+    small = torch.where((mass > 0.) & (mass < 1.), mass, 1.)
+    return (safe * (weight / small)).sum() / mass.clamp_min(1.)
 
 
 def _error(prediction, target, weight, *, local_scale=None):
     """在误差算子之前屏蔽未知值，保证 padding/未知标签梯度严格为零。"""
     if prediction.shape != target.shape:
         raise ValueError('预测与真实目标形状不同，禁止隐式广播标签')
-    weight = torch.broadcast_to(weight.to(prediction.dtype), prediction.shape)
+    # 质量随 FP32 误差累计；先转到模型半精度会把小正质量舍入成未知。
+    weight = torch.broadcast_to(weight.float(), prediction.shape)
     if not torch.isfinite(weight).all() or (weight < 0).any():
         raise ValueError('监督质量权重必须有限且非负')
     visible = weight > 0
@@ -66,7 +98,7 @@ def _error(prediction, target, weight, *, local_scale=None):
         if not torch.isfinite(local_scale).all() or (local_scale < 0).any():
             raise ValueError('局部损失倍率必须有限且非负')
         error = error * local_scale
-    return _weighted(error, weight.float())
+    return _weighted(error, weight)
 
 
 # H.2 只监督这 11 维的同步变化；使用契约具名索引，不能混入 dyn_velocity 等轴。
@@ -121,16 +153,17 @@ def _glide_edge_scale(batch, mask, loss):
             or ((phase[valid] < 0.) | (phase[valid] > 1.)).any()
             or (duration[valid] <= 0.).any()):
         raise ValueError('有效有声音符需有限的 [0,1] 相位及正时长')
-    # 前窗、休止和未知谱面在乘法之前净化；长音中段裁剪仍使用原始相位和时长。
+    # 前窗、休止和未知谱面在除法之前净化；长音中段裁剪仍使用原始相位和时长。
     phase = torch.where(valid, phase, 0.).float()
-    duration = torch.where(valid, duration, 0.).float()
-    distance = torch.minimum(phase, 1. - phase) * duration
-    # 只容纳 FP32 边界舍入，不把窗口取整为帧而额外扩张 150ms。
-    edge = valid & (distance <= seconds + 1.e-7)
+    duration = torch.where(valid, duration, 1.).float()
+    # 在缓存相位域直接比较两端。若先做 (1-phase)*duration，长音会把接近 1
+    # 的相位舍入误差放大，恰好在收尾 150ms 的帧可能落到窗外。
+    extent = (seconds + 1.e-7) / duration
+    edge = valid & ((phase <= extent) | (phase >= 1. - extent))
     return torch.where(edge, factor, scale)
 
 
-def _pitch_trajectory_loss(state, target, weight, batch, loss):
+def _pitch_trajectory_loss(state, target, weight, batch, loss, *, f0_continuous=None):
     """base+transition 共同构成去颤音音高；不对任意分解各自追加滑腔压力。
 
     两轴编码半径分别是 1200/2400 cents，必须先按契约还原再相加。
@@ -138,6 +171,10 @@ def _pitch_trajectory_loss(state, target, weight, batch, loss):
     监督。共同质量取两轴最小值，任一分量未知时不制造合成标签。
     """
     axes = (STATE_INDEX['base_cents'], STATE_INDEX['transition_cents'])
+    # 必须在最小值归并前检查两轴；min(+Inf, 有限质量) 会吞掉损坏的输入。
+    quality = weight[..., STATE_SLICES['pitch']]
+    if not torch.isfinite(quality).all() or (quality < 0).any():
+        raise ValueError('音高各轴监督质量权重必须有限且非负')
     joint_weight = torch.minimum(weight[..., axes[0]], weight[..., axes[1]])
     visible = joint_weight > 0
     fields = [STATE_FIELDS[index] for index in axes]
@@ -147,14 +184,30 @@ def _pitch_trajectory_loss(state, target, weight, batch, loss):
         parts = []
         for index, field in zip(axes, fields):
             safe = torch.where(visible, value[..., index], 0.).float()
-            parts.append(((safe + 1.) * (.5 * (field.upper - field.lower)) + field.lower) / unit)
+            # 先化简契约的仿射变换。两轴中心均为零，倍率恰为 1 和 2，
+            # 避免先加 1 再减去大偏移，导致等量反向音分无法精确抵消。
+            radius = .5 * (field.upper - field.lower)
+            center = .5 * (field.upper + field.lower)
+            parts.append(safe * (radius / unit) + center / unit)
         return parts[0] + parts[1]
 
     f0, vibrato = STATE_INDEX['f0'], STATE_INDEX['vibrato_cents']
-    p = torch.stack((state[..., f0], trajectory(state), state[..., vibrato]), -1)
-    y = torch.stack((target[..., f0], trajectory(target), target[..., vibrato]), -1)
-    w = torch.stack((weight[..., f0], joint_weight, weight[..., vibrato]), -1)
     edge = _glide_edge_scale(batch, visible, loss)
+    predicted_f0, f0_weight = state[..., f0], weight[..., f0]
+    if f0_continuous is not None:
+        # 模型导出的 F0 已按预测清浊硬置零。训练用门控前的 Hz，避免漏判清音
+        # 时只有常数损失、音高头得不到梯度。无谱面或休止处不能把占位 MIDI
+        # 换算出的频率当作实唱音高。仅传状态的旧调用仍沿用契约编码。
+        hz = _aligned(f0_continuous, predicted_f0, 'f0_continuous')
+        if 'note_rest' in batch:
+            pitched = batch.get('note_mask', batch['frame_mask']) & ~batch['note_rest']
+            f0_weight = torch.where(pitched, f0_weight, 0.)
+        hz = torch.where(f0_weight > 0, hz, 0.).float()
+        field = STATE_FIELDS[f0]
+        predicted_f0 = 2. * (hz - field.lower) / (field.upper - field.lower) - 1.
+    p = torch.stack((predicted_f0, trajectory(state), state[..., vibrato]), -1)
+    y = torch.stack((target[..., f0], trajectory(target), target[..., vibrato]), -1)
+    w = torch.stack((f0_weight, joint_weight, weight[..., vibrato]), -1)
     scale = torch.stack((torch.ones_like(edge), edge, torch.ones_like(edge)), -1)
     return _error(p, y, w, local_scale=scale)
 
@@ -224,25 +277,25 @@ def supervised_objectives(output, batch, config, step=0):
             or batch['state_target'].shape != state.shape or batch['state_weight'].shape != state.shape):
         raise ValueError('训练需要同形 [B,T,32] v3 状态及 bool 时轴，拒绝旧状态混载')
     target = batch['state_target']
-    # 前窗、padding 及音频缺口的标签/质量都允许未知；不能用 NaN*0 清理。
-    # VAR 全部状态轴（含 H.2 差分与滑腔）都是音频派生标签，统一受此交集约束。
-    weight = torch.where(mask[..., None], batch['state_weight'], 0.)
     groups = {'voicing': slice(4, 6), 'periodicity': slice(6, 7),
         'vibrato': STATE_SLICES['vibrato'], 'glottal': STATE_SLICES['egg'], 'hf_energy': slice(10, 18),
         'onset': STATE_SLICES['onset'], 'dynamics': STATE_SLICES['dynamics'],
         'oral_projection': STATE_SLICES['oral_projection']}
     terms = {}
     if config.task == 'variance':
+        weight = _variance_weights(batch, mask)
         terms = {name: _error(state[..., selection], target[..., selection], weight[..., selection])
                  for name, selection in groups.items()}
-        terms['pitch'] = _pitch_trajectory_loss(state, target, weight, batch, config.loss)
+        terms['pitch'] = _pitch_trajectory_loss(state, target, weight, batch, config.loss,
+                                                 f0_continuous=output.get('f0_continuous'))
         terms['state_coupling_diff'] = state_coupling_difference_loss(state, target, weight)
         oral = STATE_SLICES['oral_projection']
         terms['oral_trajectory'] = oral_trajectory_loss(state[..., oral], target[..., oral], weight[..., oral])
         if 'voiced_logits' in output:
             index = STATE_INDEX['voiced']
             visible = weight[..., index] > 0
-            logits = torch.where(visible, output['voiced_logits'], torch.zeros_like(output['voiced_logits'])).float()
+            logits = _aligned(output['voiced_logits'], mask, 'voiced_logits')
+            logits = torch.where(visible, logits, 0.).float()
             expected = torch.where(visible, target[..., index], torch.zeros_like(target[..., index])).float()
             # 直接解码这一轴，不能对完整 NaN 状态填中性值后制造其它轴的真值。
             expected = (expected + 1.) * .5
@@ -251,12 +304,15 @@ def supervised_objectives(output, batch, config, step=0):
         if 'oral_polarity_logits' in output:
             logits = output['oral_polarity_logits']
             labels = batch['oral_polarity']
-            oral_weight = torch.where(mask[..., None], batch['oral_polarity_weight'], 0.)
-            if 'oral_polarity_mask' in batch:
-                oral_weight = torch.where(batch['oral_polarity_mask'], oral_weight, 0.)
-            visible = oral_weight > 0
             if logits.shape != (*labels.shape, 3) or labels.shape != (*mask.shape, 4):
                 raise ValueError('极性 logits 必须为 [B,T,4,3]')
+            oral_weight = _aligned(batch['oral_polarity_weight'], labels, 'oral_polarity_weight')
+            oral_support = mask[..., None]
+            if 'oral_polarity_mask' in batch:
+                oral_support = oral_support & _aligned(batch['oral_polarity_mask'], labels,
+                                                        'oral_polarity_mask', boolean=True)
+            oral_weight = torch.where(oral_support, oral_weight, 0.)
+            visible = oral_weight > 0
             if (not torch.isfinite(labels[visible]).all() or not torch.isin(labels[visible],
                     labels.new_tensor([-1, 0, 1])).all()):
                 raise ValueError('有效极性标签只允许 -1/0/+1')
@@ -266,8 +322,9 @@ def supervised_objectives(output, batch, config, step=0):
             terms['oral_polarity'] = _weighted(ce, oral_weight)
         if 'log_duration' in output:
             duration_mask = loss_token_mask(batch)
-            terms['duration'] = _error(output['log_duration'], torch.log1p(torch.where(duration_mask, batch['token_durations'], 0.).float()),
-                                       duration_mask.float())
+            durations = _aligned(batch['token_durations'], duration_mask, 'token_durations')
+            expected = torch.log1p(torch.where(duration_mask, durations, 0.).float())
+            terms['duration'] = _error(output['log_duration'], expected, duration_mask.float())
     elif config.task == 'acoustic':
         acoustic_mask = mask
         terms['mel'] = _error(output['mel'], batch['mel'], acoustic_mask[..., None])

@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
+from basics.config import Config
+from training.waveform_training import (
+    choose_validation_windows, choose_windows, coupled_waveform_objectives,
+)
 from training.waveform_losses import (
     glottal_tilt_loss, harmonic_spectral_statistics, hf_glottal_modulation,
     interharmonic_valley_loss, lf_cycle_coherence, lf_cycle_coherence_loss,
@@ -350,6 +355,114 @@ class HWaveformTests(unittest.TestCase):
         corr.sum().backward()
         self.assertTrue(torch.isfinite(predicted.grad).all())
         self.assertEqual(predicted.grad[~sample_mask].count_nonzero().item(), 0)
+
+    def test_hf_errors_cannot_cancel_between_disconnected_voiced_windows(self):
+        # 每段恰好容纳一个完整 4096 点分析窗。互换正、负相关的两段后，
+        # 整句相关度均值相同，但两个窗都应产生误差，间隔帧不得收到梯度。
+        time = self.time[:, :4096]
+        carrier = self.tone(7000)[:, :4096]
+        a, b = [(1 + .5 * torch.sin(2 * math.pi * rate * time)) * carrier
+                for rate in (220, 110)]
+        gap = torch.zeros_like(time[:, :self.hop])
+        mask = self.mask[:, :17].clone()
+        mask[:, 8] = False
+        target = torch.cat((a, gap, b), 1)
+        predicted = torch.cat((b, gap, a), 1).requires_grad_()
+        value = self.losses(predicted, target, self.f0[:, :17], mask, mask)['wave_hf_mod']
+        isolated = self.losses(b, a, self.f0[:, :8], mask[:, :8], mask[:, :8])['wave_hf_mod']
+        self.assertGreater(isolated.item(), 1.9)
+        torch.testing.assert_close(value, isolated)
+        value.backward()
+        self.assertTrue(torch.isfinite(predicted.grad).all())
+        self.assertGreater(predicted.grad[:, :4096].abs().sum().item(), 0.)
+        self.assertGreater(predicted.grad[:, -4096:].abs().sum().item(), 0.)
+        self.assertEqual(predicted.grad[:, 4096:-4096].count_nonzero().item(), 0)
+
+    def test_hf_only_gt_can_disable_a_silent_window(self):
+        target = (1 + .5 * torch.sin(2 * math.pi * 220 * self.time)) * self.tone(7000)
+        silent = torch.zeros_like(target)
+        self.assertGreater(self.losses(silent, target)['wave_hf_mod'].item(), .99)
+        self.assertEqual(self.losses(target, silent)['wave_hf_mod'].item(), 0.)
+
+    def test_mixed_precision_pair_matches_common_precision_values_and_vjp(self):
+        # 波形标签通常来自 FP32 缓存，FP64 数值检查不能在谷底插值处报错。
+        for ptype, ytype in ((torch.float64, torch.float32), (torch.float32, torch.float64)):
+            with self.subTest(prediction=ptype, target=ytype):
+                target = (self.tone(220) + .01 * self.noise()).to(ytype).requires_grad_()
+                prediction = (target.detach() + .08 * self.noise()).to(ptype).requires_grad_()
+                reference = prediction.detach().double().requires_grad_()
+                expected = self.losses(reference, target.detach().double())
+                actual = self.losses(prediction, target)
+                for name in expected:
+                    torch.testing.assert_close(actual[name], expected[name])
+                for name, function in (('wave_valley', interharmonic_valley_loss),
+                                       ('glottal_tilt', glottal_tilt_loss),
+                                       ('lf_cycle_coherence', lf_cycle_coherence_loss)):
+                    direct = function(prediction, target, self.f0, self.mask, self.mask)
+                    torch.testing.assert_close(direct, expected[name])
+                sum(expected.values()).backward()
+                sum(actual.values()).backward()
+                torch.testing.assert_close(prediction.grad, reference.grad.to(ptype))
+                self.assertIsNone(target.grad)
+
+    def test_window_plan_rejects_audio_outside_phrase_even_for_short_fallback(self):
+        # 原始乐句内部孔洞和全空乐句都不能通过短句回退产生监督窗。
+        config = Config(task='acoustic')
+        phrase = torch.ones(1, 160, dtype=torch.bool)
+        phrase[:, 60:80] = False
+        for allowed in (phrase, torch.zeros_like(self.mask)):
+            for selector in (choose_windows, choose_validation_windows):
+                with self.subTest(selector=selector.__name__, frames=allowed.size(1)):
+                    with self.assertRaisesRegex(ValueError, '原始乐句'):
+                        selector(torch.ones_like(allowed), config, 1, samples=1, phrase_mask=allowed)
+        self.assertEqual(choose_validation_windows(~self.mask, config, 1, samples=1,
+                                                   phrase_mask=~self.mask), [])
+
+    def test_zero_total_keeps_vjp_without_reading_padding_or_overflowing_fp16(self):
+        # 即使所有标签都有限，一句 1000 帧的常规负 Mel 在 FP16 求和也会溢出。
+        # 未启动的损失分支应给计算图返回精确零，不能把填充或溢出引入总损失。
+        config = Config(task='acoustic')
+        config.loss.waveform = config.loss.flow_endpoint = 0.
+        for mel in (torch.tensor([[[.4], [float('nan')]]]),
+                    torch.full((1, 1000, 128), -5., dtype=torch.float16)):
+            with self.subTest(dtype=mel.dtype):
+                mel.requires_grad_()
+                batch = {'frame_mask': torch.isfinite(mel).all(-1)}
+                losses = coupled_waveform_objectives(None, {'mel': mel}, batch, config, None, 0)
+                self.assertEqual(losses['total'].item(), 0.)
+                losses['total'].backward()
+                self.assertEqual(mel.grad.count_nonzero().item(), 0)
+
+    def test_validation_support_only_counts_rendered_waveform_windows(self):
+        # 两条短句都执行 Flow，只有被波形分支实际渲染的前缀才应计入支持量。
+        config = Config(task='acoustic')
+        config.training.waveform_samples = 1
+        config.training.flow_endpoint_samples = 2
+        config.loss.waveform_start_step = config.loss.flow_endpoint_start_step = 0
+        config.loss.waveform_warmup_steps = config.loss.flow_endpoint_warmup_steps = 1
+        mask = self.mask.expand(2, -1)
+        mel = torch.zeros(2, self.frames, 4)
+        state = torch.zeros(2, self.frames, 32)
+        batch = dict(frame_mask=mask, voiced=mask, f0=self.f0.float().expand(2, -1),
+            mel=mel, waveform=self.tone(220).float().expand(2, -1),
+            state_target=state, state_weight=torch.ones_like(state))
+        model = SimpleNamespace(wave_source=None, flow=SimpleNamespace(
+            endpoint=lambda coarse, *args, **kwargs: coarse))
+        vocoder = SimpleNamespace(generator=SimpleNamespace(upp=self.hop,
+            source_phase=lambda f0: f0.repeat_interleave(self.hop, 1)[:, None]))
+        for count in (1, 0):
+            config.loss.waveform = float(count)
+            output = dict(mel=mel, coarse_normalized_mel=mel, flow_hidden=mel, code=state,
+                source_filter=state[..., :12], f0=batch['f0'], voiced=mask)
+            with self.subTest(rendered=count), patch('training.waveform_training.render_acoustic_waveform',
+                    return_value=batch['waveform'][:1]) as render:
+                coupled_waveform_objectives(model, output, batch, config, vocoder, 7,
+                                            collect_endpoints=True)
+                self.assertEqual(len(output['_validation_endpoints']), 2)
+                self.assertEqual(render.call_count, count)
+                self.assertEqual(output['_validation_waveform_support'], {
+                    'selected_phrases': count, 'samples': count * self.frames * self.hop,
+                    'short_windows': count})
 
     def test_invalid_shape_and_mask_dtype_are_rejected(self):
         signal = self.tone(220)

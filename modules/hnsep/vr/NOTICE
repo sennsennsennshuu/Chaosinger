@@ -1,0 +1,10 @@
+VR 谐波／非周期分离迁入说明
+
+Copyright 2023 Team OpenVPI
+本目录 nets.py、layers.py 及加载方式迁自 OpenVPI DiffSinger 的 modules/hnsep/vr。
+适用原始 Apache License 2.0，完整许可见同目录 LICENSE。
+DiffSinger 原始鸣谢：Vocal Remover (tsurumeso/vocal-remover)
+以及 yxlllc/vocal-remover 对谐波／非周期分离的贡献。
+
+修改说明：保留原始参数名与数学网络；BaseNet 使用标准 forward 入口；
+加载器新增 UTF-8 配置校验、安全纯权重加载和冻结推理，不含旧工程路径。

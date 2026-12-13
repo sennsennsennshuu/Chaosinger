@@ -61,6 +61,9 @@ class HSamplingTests(unittest.TestCase):
         arrays['physical_weights'][:300, index] = 0.
         self.assertEqual(dynamic_range_sample_weight(arrays), 1.)
         self.assertEqual(dynamic_range_sample_weight(dynamic_fixture(30., 25., active=False)), 1.)
+        unknown = dynamic_fixture(30., 25.)
+        unknown['voiced_mask'] = np.zeros_like(unknown['voiced'])
+        self.assertEqual(dynamic_range_sample_weight(unknown), 1.)
         arrays['physical_weights'][0, index] = 1.
         with self.assertRaisesRegex(ValueError, 'NaN/Inf'):
             dynamic_range_sample_weight(arrays)
@@ -129,6 +132,9 @@ class HSamplingTests(unittest.TestCase):
                 self.assertEqual(train.sampling_weights, (1.,) * len(train))
                 self.assertIsNone(valid.sampling_weights)
                 self.assertEqual(train[0]['state'].shape[-1], STATE_DIM)
+                # 保留缓存独立的清浊有效性，供 H 验证分层使用；不可从 voiced 猜测未知帧。
+                np.testing.assert_array_equal(valid[0]['voiced_mask'].numpy(),
+                    reader[valid.entries[0]['uid']]['voiced_mask'])
             finally:
                 reader.close()
             trainer = fixture_trainer(config, manifest, engineering=True)

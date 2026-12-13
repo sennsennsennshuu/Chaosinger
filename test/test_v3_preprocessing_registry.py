@@ -67,6 +67,57 @@ class TestV3PreprocessingRegistry(unittest.TestCase):
         self.save()
         return entry
 
+    def test_inline_languages_use_the_declared_phone_dictionary(self):
+        # 不依赖外部模型，实际读入 CSV 并走正式的语种、音素字典和对齐流程。
+        root = self.full / 'mixed'
+        (root / 'wavs').mkdir(parents=True)
+        sf.write(root / 'wavs/line.wav', np.zeros(44100, np.float32), 44100)
+        japanese = self.root / 'ja.txt'
+        japanese.write_text('ka\tka\n', encoding='utf-8')
+        self.config['dictionaries']['ja'] = self.rel(japanese)
+        self.config['datasets'] = [dict(dataset_name='mixed', label_mode='full_label',
+            speaker='voice', language='en')]
+        def prepare_line(phone):
+            with (root / 'transcriptions.csv').open('w', encoding='utf-8', newline='') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(['name', 'ph_seq', 'ph_dur', 'ph_num', 'note_seq', 'note_dur'])
+                writer.writerow(['line', f'a {phone}', '0.5 0.5', '2', 'A3', '1.0'])
+            with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+                prepare_registered(self.save(), stage='pretrain', output_dir=self.rel(self.root / 'out'))
+                return prepare.call_args
+        for phone in ('ja/ka', 'ja:ka'):
+            with self.subTest(phone=phone):
+                call = prepare_line(phone)
+                align = call.args[0][0]['alignment']
+                tables = call.kwargs['tables']
+                self.assertEqual(int(align['language_id']), tables['languages']['en'])
+                self.assertEqual(align['tokens'].tolist(),
+                    [tables['vocabulary'][key] for key in ('en:a', 'ja:ka')])
+        for phone in ('ja/a', 'xx/ka', 'ja/SP', 'ka'):
+            with self.subTest(phone=phone), self.assertRaises(ValueError):
+                prepare_line(phone)
+
+    def test_prelabeled_no_label_does_not_require_tifa_dictionaries(self):
+        # 模拟用户只安装训练侧依赖的情形。自带标注仍属于 no_label，不能流入精调。
+        root = self.no / 'singer/raw'
+        (root / 'wavs').mkdir(parents=True)
+        sf.write(root / 'wavs/line.wav', np.zeros(44100, np.float32), 44100)
+        (root / 'transcriptions.csv').write_text(
+            'name,ph_seq,ph_dur,ph_num,note_seq,note_dur\nline,a,1.0,1,A3,1.0\n', encoding='utf-8')
+        self.config['datasets'] = [dict(raw_data_dir=self.rel(root), label_mode='no_label',
+            speaker='singer', language='en')]
+        self.config['auto_labeling'] = {'tifa_model_dir': 'checkpoints/vocal2midi2/missing_tifa_test'}
+        with mock.patch('preprocessing.pipeline.prepare_cache', return_value={'schema_version': 3}) as prepare:
+            prepare_registered(self.save(), stage='pretrain', output_dir=self.rel(self.root / 'out'),
+                auto_labeler=mock.Mock(side_effect=AssertionError('已有标注不得启动自动标注')))
+        record = prepare.call_args.args[0][0]
+        self.assertEqual((record['label_mode'], record['stages']), ('auto_vocal2midi2', ['pretrain']))
+        self.assertEqual(record['source_record']['source_csv'], self.rel(root / 'transcriptions.csv'))
+        # 仅剩音频就必须恢复对自动标注依赖的严格检查。
+        (root / 'transcriptions.csv').unlink()
+        with self.assertRaisesRegex(ValueError, '词典'):
+            scan_registry(self.save())
+
     def test_empty_roots_report_zero_and_stage_blocked(self):
         report = scan_registry(self.save())
         self.assertEqual(report['counts_by_mode'], {'full_label': 0, 'auto_vocal2midi2': 0})

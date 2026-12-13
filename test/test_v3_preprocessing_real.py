@@ -155,7 +155,7 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         for name in PITCH_OUTPUTS:
             np.testing.assert_allclose(whole['pitch'][name], chunks['pitch'][name], rtol=3e-4, atol=2e-3)
 
-    @mock.patch('preprocessing.pipeline._resolve_prelabeled_no_label', return_value=None)
+    @mock.patch('preprocessing.dataset_registry.resolve_prelabeled_no_label', return_value=None)
     def test_real_dual_tracks_via_formal_registered_pipeline(self, _prelabeled):
         # 密封原音夹具保留审计 CSV；本项明确走真实 ASR，不借现成标注捷径。
         # 正式双轨入口仅引用统一 helper 的日文 full 与中文 auto 副本，不额外复制原 WAV。

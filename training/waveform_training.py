@@ -93,7 +93,11 @@ def choose_windows(frame_mask, config, step, *, samples, rank=0, sample_sequence
     maximum = math.floor(config.training.waveform_max_seconds / dt)
     if minimum < 1 or maximum < minimum:
         raise ValueError('波形中心窗的帧数上下限无效')
-    candidates = [(index, first, last) for index, row in enumerate(frame_mask.detach().cpu().tolist())
+    # 在短句回退之前逐帧校验，乐句内部孔洞和只读前文都不能成为有效音频。
+    rows = frame_mask.detach().cpu()
+    if phrase_mask is not None and (rows & ~phrase_mask.detach().cpu()).any():
+        raise ValueError('有效音频不能越出原始乐句或覆盖其内部孔洞')
+    candidates = [(index, first, last) for index, row in enumerate(rows.tolist())
         for first, last in _runs(row) if last - first >= minimum]
     if not candidates:
         raise NoWaveformWindowError('当前批次没有0.5s连续有效波形窗；不能静默跳过coupled监督')
@@ -166,11 +170,14 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
     plan = selector(visible_mask, config, step, samples=count, rank=rank,
         sample_sequence=sample_sequence, phrase_mask=loss_frame_mask(batch))
     if collect_endpoints:
+        # 共享计划可能还包含只参与 Flow 的句子。统计与实际渲染使用同一前缀，
+        # 避免关闭波形分支或 K_flow 更大时虚报验证样点和短窗数量。
+        wave_plan = plan[:wave_samples] if wave_enabled else []
         output['_validation_waveform_support'] = {
-            'selected_phrases': len(plan), 'samples': sum(end-start for _, start, end in plan)
+            'selected_phrases': len(wave_plan), 'samples': sum(end-start for _, start, end in wave_plan)
                 * config.audio['hop_size'],
             'short_windows': sum((end-start)*config.audio['hop_size']/config.audio['sample_rate']
-                < config.training.waveform_min_seconds for _, start, end in plan)}
+                < config.training.waveform_min_seconds for _, start, end in wave_plan)}
         if not plan:
             return {}, 0, 0
     # 一次取回所有选中乐句的真实右边界；frame_mask 中的前窗和内部孔洞原样保留。
@@ -297,4 +304,7 @@ def coupled_waveform_objectives(model, output, batch, config, vocoder, step, *, 
             for name, value in terms.items()}
     elif error is not None:
         raise error
-    return {'total': sum(terms.values(), output['mel'].sum() * 0), **terms}
+    # 空切片求和保留到 Mel 的零梯度连接，避免整句 FP16 求和溢出、
+    # 无效填充含 NaN 时再乘零污染所有分支（包括尚未渐入的空目标）。
+    zero = output['mel'].unsqueeze(0)[:0].sum()
+    return {'total': sum(terms.values(), zero), **terms}

@@ -1,6 +1,6 @@
 # Chaosinger v3 操作指令
 
-本文档是 Chaosinger v3 的唯一正式操作手册。所有命令必须在 `v3` 项目根目录执行，所有输入参数与输出路径一律使用项目内相对路径（Windows 主环境使用 `./env/Scripts/python.exe`，CUDA ORT 独立验证环境使用 `./env-ort/Scripts/python.exe`，Linux 云端使用 `./env/bin/python`）。完整架构规范见 [docs/SPEC_V3.md](docs/SPEC_V3.md)，整体说明见 [README.md](README.md)，实时任务状态见 [TODO.md](TODO.md)。
+本文档是 Chaosinger v3 的唯一正式操作手册。所有命令必须在 `v3` 项目根目录执行，所有输入参数与输出路径一律使用项目内相对路径（Windows 主环境使用 `./env/Scripts/python.exe`，CUDA ORT 独立验证环境使用 `./env-ort/Scripts/python.exe`，Linux 云端使用 `./env/bin/python`）。完整架构规范见 [docs/SPEC_V3.md](docs/SPEC_V3.md)，整体说明见 [README.md](README.md)。
 
 ## 1. 版本契约、模型规格与目录边界
 
@@ -83,10 +83,9 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 | `--label-mode` | 必填，`full_label` 或 `no_label`。 |
 | `--dataset-name` | 可重复，仅登记指定子目录；省略时批量处理该轨全部待登记目录。 |
 | `--speaker` / `--speaker-template` | 二选一：固定训练身份名，或含 `{dataset_name}` 的显式身份模板。 |
-| `--language` | 显式语种（`zh`、`ja`、`en`），也可由 `--metadata-template` 提供。 |
+| `--language` | 显式语种（须有词典；已标注可用 `ko`、`nan` 等，纯音频另受自动标注语种限制），也可由 `--metadata-template` 提供。 |
 | `--metadata-template` | 复用 `configs/dataset.yaml` 中 `registration_templates` 下的身份、语种与歌曲分组规则。 |
-| `--stage` | 可重复，`pretrain` 或 `finetune`（默认 `pretrain`）。 |
-| `--stage`（默认） | `full_label` 默认参与 `pretrain` 与 `finetune`；`no_label` 仅允许 `pretrain`。 |
+| `--stage` | 可重复； `full_label` 默认参与 `pretrain` 与 `finetune`；`no_label` 仅允许 `pretrain`。 |
 | `--apply` | 校验通过后原子替换 YAML；省略时仅输出 JSON 预览结果。 |
 
 ### 3.3 生成预训练与精调二值特征缓存

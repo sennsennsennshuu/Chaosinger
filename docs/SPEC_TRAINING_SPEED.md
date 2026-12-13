@@ -1,7 +1,7 @@
 # Chaosinger v3 / v3-flash 训练提速优化 Spec
 
 ## 0. 目标与作用范围
-- **作用范围**：同步落地至 `H:\Chaosinger\v3`（768d）与 `H:\Chaosinger\v3-flash`（384d），本地门禁全部通过后再同步至云端。
+- **作用范围**：同步落地至 `v3`（768d）与 `v3-flash`（384d），本地门禁全部通过后再同步至云端。
 - **硬约束**：
   1. 严格保持 `schema_version: 3`、32 维物理状态契约、ONNX 导出接口（`chaosinger.v3.onnx.v1`）与断点严格续训语义（`strict resume`）不变。
   2. 不削弱模型容量、不引入近似注意力、不恢复 `source_only` 波形梯度截断。

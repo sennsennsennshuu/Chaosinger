@@ -12,7 +12,8 @@ from unittest.mock import patch
 import torch
 
 from basics.config import Config, PROJECT_ROOT
-from training.physical_validation import render_validation_phrase, load_validation_acoustic
+from training.physical_validation import (render_validation_phrase, load_validation_acoustic,
+                                          validation_physical_metrics)
 from training.runner import _capture_rng
 from training.waveform_training import sampling_seed, choose_windows, NoWaveformWindowError
 from utils.checkpoint import CheckpointError
@@ -20,6 +21,89 @@ from test.test_v3_training_integration import make_cache, small_config, fixture_
 
 
 class HValidationTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_real_flow_replay_and_vocoder_are_independent_of_cache_and_padding(self):
+        from modules.neural.acoustic_waveform import FrozenVocoder
+        from modules.neural.split import AcousticSinger
+        from test.test_v3_coupled_endpoint import example
+        from training.waveform_training import coupled_waveform_objectives
+
+        # 固定小型 ACO 初始化，经过真实八步终点和冻结 PC-NSF；恒零终点
+        # 无法揭示非零 step 下抽窗种子与乐句噪声种子的差别。
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(1317)
+            config = small_config(Path('test'), 'acoustic')
+            config.loss.waveform = 0.
+            model = AcousticSinger(config, 8, 1, 1).eval()
+            vocoder = FrozenVocoder(Path(config.vocoder_checkpoint)).cpu()
+            batch = example(config, frames=61)
+            output = model(batch)
+            coupled_waveform_objectives(model, output, batch, config, vocoder,
+                step=13, sample_sequence=7, collect_endpoints=True)
+        self.assertIn(0, output['_validation_endpoints'])
+
+        def render(data, inputs):
+            return render_validation_phrase(model, data, inputs, config, vocoder, step=13, sequence=7)
+
+        reference = render(output, batch)
+        self.assertGreater(float(reference.abs().max()), 0.)
+        uncached = {k: v for k, v in output.items() if k != '_validation_endpoints'}
+        with self.subTest(replay=True):
+            torch.testing.assert_close(render(uncached, batch), reference, atol=0., rtol=0.)
+
+        # MiniNSF 会读取下一帧 F0 做线性扫频，尾部即便补零也不应改变最后一帧。
+        padded = dict(output)
+        for key in ('f0', 'voiced', 'mel', 'source_filter', 'coarse_normalized_mel', 'flow_hidden', 'code'):
+            padding = (0, 5) if output[key].ndim == 2 else (0, 0, 0, 5)
+            padded[key] = torch.nn.functional.pad(output[key], padding)
+        inputs = {**batch, 'frame_mask': torch.nn.functional.pad(batch['frame_mask'], (0, 5))}
+        for cached, value in ((True, 0.), (True, float('nan')), (False, float('nan'))):
+            if not cached:
+                del padded['_validation_endpoints']
+            padded['f0'][:, 61:] = value
+            with self.subTest(cached=cached, padding=value):
+                actual = render(padded, inputs)
+                expected = torch.nn.functional.pad(reference, (0, 5 * config.audio['hop_size']))
+                torch.testing.assert_close(actual, expected, atol=0., rtol=0.)
+
+        # 单帧清音无 F0 观测，不能把累加相位污染到后续所有有声帧。
+        # 同样的非有限值若来自真正计分的有声帧，必须明确报错。
+        pitch, voiced = output['f0'].clone(), output['voiced'].clone()
+        pitch[:, 8], voiced[:, 8] = 0., False
+        silent = render({**output, 'f0': pitch, 'voiced': voiced}, batch)
+        pitch[:, 8] = float('nan')
+        actual = render({**output, 'f0': pitch, 'voiced': voiced}, batch)
+        torch.testing.assert_close(actual, silent, atol=0., rtol=0.)
+        with self.assertRaises(FloatingPointError):
+            render({**output, 'f0': pitch}, batch)
+        for key in ('f0', 'voiced'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                render({**output, key: output[key][:, :1]}, batch)
+
+    def test_gt_masks_keep_strata_and_spectral_support_distinct(self):
+        from test.test_v3_h_metrics import state_case, harmonic_case
+        config = Config(task='variance')
+        output, batch, _ = state_case(frames=48)
+        batch['waveform'], batch['f0'], _, _ = harmonic_case(frames=48)
+        for key, section in (('loss_frame_mask', slice(0, 3)), ('audio_frame_mask', slice(20, 22)),
+                             ('voiced_mask', slice(44, 48)), ('f0_mask', slice(32, 34))):
+            batch[key] = batch['frame_mask'].clone()
+            batch[key][:, section] = False
+        # 清浊未知不能进入强弱分层；仅音高未知的有声帧仍有可信响度，
+        # 但所有覆盖该段的 GT 谐波窗都应退出，不能只剔除窗中心。
+        result = validation_physical_metrics(None, output, batch, config, None)
+        waves, states = result['waveform'], result['state']
+        self.assertEqual(waves['counts']['all'], 39)
+        self.assertEqual(waves['samples'][0]['counts'], states['samples'][0]['counts'])
+        self.assertEqual(waves['samples'][0]['thresholds'], states['samples'][0]['thresholds'])
+        # 三段连续有声支持长度 17、10、10，4096 点整窗各扣除 7 帧。
+        self.assertEqual(waves['metric_counts']['gt']['all']['lf_cycle_coh'], 16)
+        for key in ('voiced_mask', 'f0_mask'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validation_physical_metrics(None, output, {**batch, key: batch[key][:, :1]}, config, None)
+        with self.assertRaisesRegex(ValueError, 'sample_rate'):
+            validation_physical_metrics(None, output, {**batch, 'sample_rate': 22050}, config, None)
+
     def test_tensorboard_mirror_keeps_physical_metrics_visible(self):
         from tensorboard.compat.proto.event_pb2 import Event
         from training.tensorboard_view import filter_acoustic_event

@@ -287,6 +287,38 @@ class WaveformPhysicalMetricsTests(MetricsCase):
 
 
 class StatePhysicalMetricsTests(MetricsCase):
+    def test_partial_last_hop_never_moves_rms_quartiles(self):
+        output, batch, _ = state_case()
+        expected = state_physical_metrics(output, batch)
+        # 旧缓存保留不满一帧的录音尾数。余样长度恰好整除帧数时，
+        # 按总长反推 hop 会悄悄移动每一帧的切点，强弱分层也随之漂移。
+        tail = batch['waveform'].new_full((1, 32), 10.)
+        batch['waveform'] = torch.cat((batch['waveform'], tail), dim=1)
+        for declared in (True, False):
+            if not declared:
+                del batch['hop_size']
+            with self.subTest(declared=declared):
+                self.assertEqual(state_physical_metrics(output, batch), expected)
+        # 允许的只是最后一个不完整 hop，多出完整一帧仍是时轴错误。
+        batch['waveform'] = torch.cat((batch['waveform'], tail.repeat(1, 15)), dim=1)
+        with self.assertRaises(ValueError):
+            state_physical_metrics(output, batch)
+
+    def test_unknown_voicing_cannot_enter_rms_or_axis_counts(self):
+        output, batch, _ = state_case()
+        batch['voiced_mask'] = batch['frame_mask'].clone()
+        batch['voiced_mask'][:, :2] = False
+        batch['state_weight'][:, :2] = float('nan')
+        expected = state_physical_metrics(output, {**batch, 'voiced': batch['voiced_mask']})
+        self.assertEqual(state_physical_metrics(output, batch), expected)
+        # 未传独立清浊轨迹时，正无穷也会通过 >= 0.5，不能让它成为有声真值。
+        del batch['voiced']
+        batch['state_target'][:, 2, STATE_INDEX['voiced']] = float('inf')
+        result = state_physical_metrics(output, batch)
+        self.assertEqual(result['counts']['all'], 5)
+        self.assertEqual(result['paired_counts']['all']['dyn_sf_ring'], 5)
+        self.assert_json(result)
+
     def test_real_collate_batch_has_per_sentence_thresholds_and_no_padding_leak(self):
         from training.v3_data import collate_v3
 

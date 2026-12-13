@@ -9,8 +9,9 @@ import torch
 
 from basics.config import PROJECT_ROOT, ModelConfig, config_from_dict, project_path
 from basics.contract import require_contract
-from training.context import loss_frame_mask
 from training import waveform_training
+from training.physical_metrics import (_batch_integer, _complete_hops, _metric_frame_mask,
+    _observation_mask, state_physical_metrics, waveform_physical_metrics)
 from utils.checkpoint import CheckpointError, read_checkpoint, resolve_checkpoint_reference
 
 
@@ -65,26 +66,47 @@ def render_validation_phrase(model, output, batch, config, vocoder, *, step=0, s
     验证 B=1，前文/SP/音频孔洞不渲染也不计分；32 帧上下文永不跨越这些边界。
     GT 强弱分位由完整有效目标句决定，不由随机抽中的短窗重新定义。
     """
-    if batch['frame_mask'].shape[0] != 1:
-        raise ValueError('H 物理验证需要逐句 B=1，以保持每句独立分位数')
     visible = waveform_training.audio_visible_mask(batch)
-    frames = batch['frame_mask'].shape[1]
-    generator = torch.Generator(device=output['mel'].device).manual_seed(
-        waveform_training.sampling_seed(config, step, sample_sequence=sequence))
+    if visible.shape[0] != 1:
+        raise ValueError('H 物理验证需要逐句 B=1，以保持每句独立分位数')
+    hop = config.audio['hop_size']
+    wave = output['mel'].new_zeros((1, visible.shape[1] * hop), dtype=torch.float32)
+    runs = list(waveform_training._runs(visible[0]))
+    if not runs:
+        return wave
+    # 必须在与掩码做逐元素运算之前检查，避免一帧条件被广播到整句。
+    pitch, voicing = output['f0'], output['voiced']
+    if (not isinstance(pitch, torch.Tensor) or not pitch.is_floating_point()
+            or not isinstance(voicing, torch.Tensor) or voicing.dtype != torch.bool
+            or pitch.shape != visible.shape or voicing.shape != visible.shape
+            or pitch.device != visible.device or voicing.device != visible.device):
+        raise ValueError('H 渲染需要与 frame_mask 同形同设备的浮点 f0 和 bool voiced')
+    voiced = voicing & visible
+    # 与 coupled 的 B=1 路径共用最后一个真实谱面位置和乐句种子。
+    # 仅裁尾部 padding，前文、内部孔洞及有谱无音频的尾段仍保留原位置。
+    frames = int(batch['frame_mask'][0].nonzero()[-1, 0]) + 1
+    score = batch['frame_mask'][:, :frames]
+    # MiniNSF 先向下一帧线性扫频再累加相位。清音和谱面孔洞取零，
+    # 有谱无录音处保留有限的有声 F0，避免跨孔洞传播 NaN 或截断扫频。
+    f0 = pitch[:, :frames].float()
+    finite = torch.isfinite(f0)
+    if (voiced[:, :frames] & ~finite).any():
+        raise FloatingPointError('H 渲染有效有声帧的预测 F0 含 NaN/Inf')
+    f0 = torch.where(score & voicing[:, :frames] & finite, f0, 0.)
     endpoint = output.get('_validation_endpoints', {}).get(0)
     if endpoint is None:
-        coarse = output['coarse_normalized_mel']
+        coarse = output['coarse_normalized_mel'][:, :frames]
+        generator = torch.Generator(device=coarse.device).manual_seed(
+            waveform_training.sampling_seed(config, step, sample_sequence=sequence, phrase_index=0))
         noise = torch.randn(coarse.shape, dtype=coarse.dtype, device=coarse.device, generator=generator)
-        endpoint = model.flow.endpoint(coarse, output['flow_hidden'], output['code'],
-            batch['frame_mask'], noise, steps=config.model.flow_steps)
+        endpoint = model.flow.endpoint(coarse, output['flow_hidden'][:, :frames],
+            output['code'][:, :frames], score, noise, steps=config.model.flow_steps)
     mel = endpoint.float() * config.model.mel_std + config.model.mel_mean
-    hop = config.audio['hop_size']
     # MiniNSF 的激励位于前两级上采样网格(64)，最终波形仍为 hop=512；
     # 相位和噪声切片须使用实际 source_hop，不能误当最终音频采样数。
     source_hop = vocoder.generator.upp
     if type(source_hop) is not int or source_hop < 1 or getattr(model.wave_source, 'hop', hop) != hop:
         raise ValueError('H 验证声码器采样网格不一致')
-    f0, voiced = output['f0'].float(), output['voiced'] & visible
     # 终点缓存只能节约计算，不能移动声码器噪声。声源使用稳定独立随机流，
     # 无论上方是否消费了 Mel 噪声，固定 step/sequence 都得到相同激励。
     source_seed = (waveform_training.sampling_seed(config, step, sample_sequence=sequence)
@@ -93,9 +115,8 @@ def render_validation_phrase(model, output, batch, config, vocoder, *, step=0, s
     source_noise = torch.randn((1, 1, frames * source_hop), device=mel.device,
         dtype=torch.float32, generator=source_generator)
     phase = vocoder.generator.source_phase(f0)
-    wave = mel.new_zeros((1, frames * hop), dtype=torch.float32)
     chunk = max(1, round(config.training.waveform_max_seconds * config.audio['sample_rate'] / hop))
-    for first, last in waveform_training._runs(visible[0].detach().cpu().tolist()):
+    for first, last in runs:
         for start in range(first, last, chunk):
             end = min(last, start + chunk)
             a, b = waveform_training.window_context(visible[0], start, end)
@@ -112,7 +133,19 @@ def render_validation_phrase(model, output, batch, config, vocoder, *, step=0, s
 def validation_physical_metrics(model, output, batch, config, vocoder, *, acoustic=None,
                                 step=0, sequence=0):
     """始终报告 GT 与可观测状态；有声学链时才报告真实预测波形。"""
-    from training.physical_metrics import waveform_physical_metrics, state_physical_metrics
+    mask = _metric_frame_mask(batch)
+    for key in ('sample_rate', 'hop_size'):
+        if _batch_integer(batch, key, config.audio[key]) != config.audio[key]:
+            raise ValueError(f'H 缓存 {key} 与验证音频网格不同')
+    hop = config.audio['hop_size']
+    target = _complete_hops(batch['waveform'], mask, hop)
+    # 独立清浊可靠时，即使 F0 缺测仍参与 RMS 分层。仅拒绝覆盖缺测
+    # 音高的 GT 周期和谐波窗，预测端保持自身的音高与清浊支持域。
+    pitch = batch['f0']
+    if pitch.shape != mask.shape:
+        raise ValueError('f0 必须与 frame_mask 同形，禁止广播')
+    if 'f0_mask' in batch:
+        pitch = pitch.masked_fill(~_observation_mask(batch, 'f0_mask'), 0.)
     predicted, generated = None, output
     if config.task == 'acoustic':
         predicted = render_validation_phrase(model, output, batch, config, vocoder,
@@ -123,14 +156,8 @@ def validation_physical_metrics(model, output, batch, config, vocoder, *, acoust
         generated = acoustic(conditioned)
         predicted = render_validation_phrase(acoustic, generated, batch, acoustic.config,
             vocoder, step=step, sequence=sequence)
-    mask = loss_frame_mask(batch) & batch.get('audio_frame_mask', batch['frame_mask'])
-    hop = config.audio['hop_size']
-    samples = mask.shape[1] * hop
-    if not samples <= batch['waveform'].shape[1] < samples + hop:
-        raise ValueError('H 缓存音频长度与完整 hop 帧数不同')
-    # 旧缓存允许录音末尾不足一个 hop 的余数；只统计完整帧，不补零扩充 GT。
-    metrics_batch = {**batch, 'waveform': batch['waveform'][:, :samples]}
-    waveform = waveform_physical_metrics(predicted, metrics_batch['waveform'], batch['f0'], batch['voiced'],
+    metrics_batch = {**batch, 'waveform': target, 'hop_size': hop}
+    waveform = waveform_physical_metrics(predicted, target, pitch, batch['voiced'],
         mask, sample_rate=config.audio['sample_rate'], hop=hop,
         predicted_f0=generated.get('f0'), predicted_voiced=generated.get('voiced'))
     return {'waveform': waveform, 'state': state_physical_metrics(output, metrics_batch),

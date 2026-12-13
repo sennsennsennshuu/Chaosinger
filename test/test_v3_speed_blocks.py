@@ -492,6 +492,30 @@ class OnnxSpeedTests(CpuCase):
 
 @unittest.skipUnless(os.environ.get('CHAOSINGER_V3_SPEED_CUDA') == '1', 'CUDA 数值门禁由主代理显式调度')
 class CudaSpeedOperatorTests(CpuCase):
+    def test_cuda_rmsnorm_preserves_outer_autocast_with_learned_gain(self):
+        """投影产生的低精度激活与非单位增益一起进入归一化；离开后仍须自动混精。"""
+        self.assertTrue(torch.cuda.is_available())
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                norm = RMSNorm(32).cuda()
+                with torch.no_grad():
+                    norm.weight.normal_(1., .3)
+                x = torch.randn(2, 11, 32, device='cuda', requires_grad=True)
+                projection = nn.Linear(32, 32).cuda()
+                with torch.autocast('cuda', dtype=dtype):
+                    hidden = projection(x)
+                    actual = norm(hidden)
+                    self.assertEqual(hidden.dtype, dtype)
+                    self.assertEqual(actual.dtype, dtype)
+                    self.assertEqual(projection(x).dtype, dtype)
+                expected = old_rms(hidden, norm.weight)
+                tolerance = 2 * torch.finfo(dtype).eps
+                torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+                actual.float().square().mean().backward()
+                for grad in (norm.weight.grad, projection.weight.grad, x.grad):
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertGreater(grad.abs().sum().item(), 0.)
+
     def test_cuda_rmsnorm_original_values_gradients_and_dtype(self):
         self.assertTrue(torch.cuda.is_available())
         for dtype in (torch.float32, torch.float16, torch.bfloat16):

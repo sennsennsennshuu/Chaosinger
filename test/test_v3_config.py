@@ -155,10 +155,15 @@ class V3ConfigTests(unittest.TestCase):
             load_config(self.write_yaml('anchor.yaml', 'schema_version: 3\nmodel: &loop {unused: *loop}\n'))
 
     def test_overlay_preserves_task_width_lr_and_retention(self):
+        # 公开包不分发本机的 cloud.yaml，用同样的配置入口测试叠加与路径去重。
+        overlay = 'configs/cloud.yaml'
+        if not Path(overlay).is_file():
+            overlay = self.write_yaml('cloud_overlay.yaml',
+                'training:\n  devices: auto\n  validation_device: cuda\n  teacher_device: cuda\n')
         for name in ('variance', 'acoustic'):
             self.assertFalse(Path('configs/local.yaml').exists())
             base = load_config(f'configs/{name}.yaml')
-            cloud = load_config(f'configs/{name}.yaml', overlays=['configs/cloud.yaml'])
+            cloud = load_config(f'configs/{name}.yaml', overlays=[overlay])
             with self.subTest(name=name):
                 self.assertEqual(base.model, cloud.model)
                 self.assertEqual(base.task, cloud.task)
@@ -169,9 +174,9 @@ class V3ConfigTests(unittest.TestCase):
                 self.assertEqual(cloud.training.validation_device, 'cuda')
                 self.assertEqual(cloud.training.teacher_device, 'cuda')
         with self.assertRaises(ValueError):
-            load_config(overlays=['configs/cloud.yaml', 'configs/./cloud.yaml'])
+            load_config(overlays=[overlay, overlay.replace('/', '/./', 1)])
         with self.assertRaises(ValueError):
-            load_config(overlays='configs/cloud.yaml')
+            load_config(overlays=overlay)
 
     def test_data_sources_preserve_original_rules_as_readonly_inputs(self):
         from preprocessing.dataset_config import _normalize
@@ -189,61 +194,41 @@ class V3ConfigTests(unittest.TestCase):
                 patch.object(Path, 'mkdir', side_effect=readonly):
             current, _ = _read_config(path)
             declared = deepcopy(current['datasets'])
+            # 固定双轨示例保证空模板也会实际覆盖路径、别名、身份及阶段的转换。
+            # 本机注册数量由使用者维护，不把个人歌手表硬编码进公开测试。
+            examples = [
+                {'label_mode': 'full_label', 'raw_data_dir': 'data/full_label/Example/main/raw',
+                 'speaker': 'voice', 'spk_id': 0, 'language': 'ja', 'test_prefixes': ['song_01']},
+                {'label_mode': 'no_label', 'raw_data_dir': 'data/no_label/Other/raw',
+                 'speaker': 'voice', 'spk_id': 0, 'language': 'zh'}]
             resolved = [_registration_entry(row, current.get('registration_templates', {}),
                                             current['data_roots']) for row in declared]
-            sources = [_normalize({key: value for key, value in row.items()
-                                   if key not in IDENTITY_FIELDS}) for row in resolved]
-            automatic = _registration_entry(
-                {'raw_data_dir': 'data/no_label/alias_probe', 'label_mode': 'no_label',
-                 'speaker': 'alias_probe', 'spk_id': 18, 'language': 'zh'},
-                {}, current['data_roots'])
+            probes = [_registration_entry(row, {}, current['data_roots']) for row in examples]
 
         self.assertEqual(current['schema_version'], 3)
         self.assertEqual(current['data_roots'],
                          {'full_label': 'data/full_label', 'auto_vocal2midi2': 'data/no_label'})
-        # 固定用户显式指定的19条身份/语言关系，不能由目录名猜测或恢复旧18条模板。
-        expected = {
-            'opencpop/raw': ('opencpop', 0, 'zh'),
-            'Myun_mellow/raw': ('Myun_mellow', 1, 'zh'),
-            'Myun_normal/raw': ('Myun_normal', 2, 'ja'),
-            'Myun_soft/raw': ('Myun_soft', 3, 'ja'),
-            'Myun_power/raw': ('Myun_power', 4, 'ja'),
-            'bgy/raw': ('Myun_normal', 2, 'ja'),
-            'extraction/向安怡/raw': ('XiangAnyi', 5, 'zh'),
-            'itako/raw': ('itako', 6, 'ja'),
-            'karasu/raw': ('karasu', 7, 'ja'),
-            'kiritan/raw': ('kiritan', 8, 'ja'),
-            'PJS/raw': ('PJS', 9, 'ja'),
-            'Amaboshi_CipherDB2/raw': ('Amaboshi_CipherDB2', 10, 'ja'),
-            'ONIKU_KURUMI_UTAGOE_DB/raw': ('ONIKU_KURUMI', 11, 'ja'),
-            'Project-AIdol-Public-English-Dataset-latest/raw': ('Project-AIdol', 12, 'en'),
-            'Gtsingers/Chinese': ('Gtsingers_zh', 13, 'zh'),
-            'Gtsingers/English': ('Gtsingers_en', 14, 'en'),
-            'Gtsingers/Japanese': ('Gtsingers_ja', 15, 'ja'),
-            'std/zh/raw': ('std_zh', 16, 'zh'),
-            'std/ja/raw': ('std_ja', 17, 'ja'),
-            'ppopCS/raw': ('ppopCS', 18, 'zh'),
-            'CSD/english/raw': ('CSD_en', 19, 'en'),
-            'CSD/korean/raw': ('CSD_ko', 20, 'ko'),
-            'ACV-001/tw/raw': ('ACV001_tw', 21, 'nan'),
-        }
-        self.assertEqual(len(resolved), 23)
-        self.assertEqual(len({row['name'] for row in resolved}), 23)
-        self.assertEqual(
-            {row['raw_data_dir']: (row['speaker'], row['spk_id'], row['language'])
-             for row in current['datasets']},
-            {'data/full_label/' + name: rule for name, rule in expected.items()})
-        for raw, row, source in zip(current['datasets'], resolved, sources):
-            with self.subTest(source=row['name']):
-                self.assertEqual((row['label_mode'], row['stages'], row['quality_tier']),
-                                 ('full_label', ['pretrain', 'finetune'], 'standard'))
-                for field in ('speaker', 'spk_id', 'language'):
-                    self.assertEqual(source[field], raw[field])
-                self.assertEqual(source['test_prefixes'], raw.get('test_prefixes', []))
-                # 转录表和音频仍归属同一原始目录，不能另选CSV或重定位时轴输入。
-                for field, suffix in (('transcriptions', 'transcriptions.csv'), ('audio_dir', 'wavs')):
-                    self.assertEqual((Path(source['root']) / source[field]).as_posix(),
-                                     (Path(raw['raw_data_dir']) / suffix).as_posix())
+        self.assertEqual(len({row.get('name', row['dataset_name']) for row in resolved}), len(declared))
+        for raw, row in zip([*declared, *examples], [*resolved, *probes], strict=True):
+            with self.subTest(source=row.get('name', row['dataset_name'])):
+                for field in ('speaker', 'spk_id', 'language', 'test_prefixes', 'quality_tier', 'stages'):
+                    if field in raw:
+                        self.assertEqual(row[field], raw[field])
+                if 'label_mode' in raw:
+                    expected = 'auto_vocal2midi2' if raw['label_mode'] == 'no_label' else raw['label_mode']
+                    self.assertEqual(row['label_mode'], expected)
+                # 精简写法的子目录不能在注册时丢失。完整写法另有显式的相对路径字段。
+                if 'raw_data_dir' in raw and 'dataset_name' not in raw:
+                    source = _normalize({key: value for key, value in row.items()
+                        if key not in IDENTITY_FIELDS | {'auto_labeling', 'metadata_template',
+                            'analysis', 'preprocessing', 'source_identity'}})
+                    for field, suffix in (('transcriptions', 'transcriptions.csv'), ('audio_dir', 'wavs')):
+                        if field not in raw:
+                            self.assertEqual((Path(source['root']) / source[field]).as_posix(),
+                                             (Path(raw['raw_data_dir']) / suffix).as_posix())
+        full, automatic = probes
+        self.assertEqual((full['label_mode'], full['stages'], full['quality_tier']),
+                         ('full_label', ['pretrain', 'finetune'], 'standard'))
 
         policy = current['_phoneme_policy']
         self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan'})
@@ -260,9 +245,9 @@ class V3ConfigTests(unittest.TestCase):
         # no_label仅是自动标注别名；默认只供预训练，精调仍必须拒绝该轨道。
         self.assertEqual((automatic['label_mode'], automatic['stages'], automatic['quality_tier']),
                          ('auto_vocal2midi2', ['pretrain'], 'standard'))
-        registry = {**current, 'datasets': [*resolved, automatic]}
-        for stage, expected_rows in (('pretrain', [*resolved, automatic]), ('finetune', resolved)):
-            self.assertEqual(select_registered(registry, stage=stage), expected_rows)
+        registry = {**current, 'datasets': probes}
+        self.assertEqual(select_registered(registry, stage='pretrain'), [full, automatic])
+        self.assertEqual(select_registered(registry, stage='finetune'), [full])
         with self.assertRaisesRegex(ValueError, 'full_label'):
             validate_sample_identity({**automatic, 'stages': ['pretrain', 'finetune']})
         self.assertEqual(current['datasets'], declared)
