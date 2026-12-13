@@ -19,7 +19,7 @@ from training.waveform_losses import waveform_objectives, weighted_mean
 
 
 def _runs(mask):
-    """只复制小型 bool 时轴，保留原始位置而不压缩内部缺失帧。"""
+    """枚举 CPU bool 时轴上的连续有效区间，右端点不包含在区间内。"""
     values = mask.detach().cpu().tolist() if isinstance(mask, torch.Tensor) else mask
     start = None
     for index, value in enumerate([*values, False]):
@@ -55,12 +55,7 @@ def audio_visible_mask(batch):
 
 
 def sampling_seed(config, step, *, rank=0, sample_sequence=0, phrase_index=None):
-    """保留 v3 既有首句 seed；新增句按稳定计划序号派生独立局部流。
-
-    v3 基线按单窗 randint 寻址，且首句噪声没有 flash 的原始批索引偏移。
-    因此本端 phrase_index 表示无放回计划内的序号：默认 K=1 仍从原 seed
-    开始，增加 K 只扩展计划和独立噪声流，不移动前缀乐句的随机位置。
-    """
+    """已提交 microbatch 可随严格断点恢复；局部生成器不推进全局随机流。"""
     for name, value in (('step', step), ('rank', rank), ('sample_sequence', sample_sequence)):
         if type(value) is not int or value < 0:
             raise ValueError(f'{name} 必须为非负整数')
@@ -69,47 +64,72 @@ def sampling_seed(config, step, *, rank=0, sample_sequence=0, phrase_index=None)
 
 
 def window_context(frame_mask_row, start, end):
-    """声码器 halo 限制在目标句有效 run 内，禁止跨孔洞或读取前文/SP。"""
+    """声码器上下文只在所选连续 valid run 内延伸，绝不跨内部孔洞。"""
     for first, last in _runs(frame_mask_row):
         if first <= start < end <= last:
             return max(first, start - CONTEXT_FRAMES), min(last, end + CONTEXT_FRAMES)
-    raise ValueError('声码器裁窗跨越无效帧或只读边界')
+    raise ValueError('声码器中心窗跨越无效帧或越界')
+
+
+def _safe_window_runs(frame_mask, phrase_mask):
+    """训练和验证共用有效中心区间。短句只能放宽长度，不能放宽内部上下文。"""
+    # 两个小 bool 时轴各复制一次，避免在窗口枚举中逐位置同步 GPU。
+    rows = frame_mask.detach().cpu().tolist()
+    phrases = rows if phrase_mask is None else phrase_mask.detach().cpu().tolist()
+    for index, (row, phrase) in enumerate(zip(rows, phrases)):
+        # 只看首尾会漏掉内部孔洞，全空乐句也可能被短句回退误选。
+        if any(valid and not allowed for valid, allowed in zip(row, phrase)):
+            raise ValueError('有效音频不能越出原始乐句或覆盖其内部孔洞')
+        bounds = [position for position, value in enumerate(phrase) if value]
+        if not bounds:
+            continue
+        natural_first, natural_last = bounds[0], bounds[-1] + 1
+        intervals = []
+        for first, last in _runs(row):
+            safe_first = first + (CONTEXT_FRAMES if first > natural_first else 0)
+            safe_last = last - (CONTEXT_FRAMES if last < natural_last else 0)
+            if safe_first < safe_last:
+                intervals.append((safe_first, safe_last))
+        if intervals:
+            yield index, intervals
 
 
 def choose_windows(frame_mask, config, step, *, samples, rank=0, sample_sequence=0, phrase_mask=None):
-    """在原 v3 抽窗序列上扩展不同乐句的无放回计划，默认单句逐位兼容。
+    """按不同乐句无放回抽样，内部缺失边界预留 32 帧安全 halo。
 
-    首次候选 randint、长度 randint、起点 randint 的调用次序完全不变。
-    每选完一句只删除其所有候选区间；增加 K 不重排已有计划前缀。
+    phrase_mask 保留原始乐句范围，区分音频缺失与自然句首句尾/padding。内部
+    边界两侧各向有效 run 内缩 32 帧后才判断中心窗长度；自然边缘不额外侵蚀。
+    先生成完整候选排列，较小 K 始终是较大 K 的计划前缀。
     """
     _positive_samples(samples, 'samples')
     if frame_mask.ndim != 2 or frame_mask.dtype != torch.bool:
         raise ValueError('coupled 采样要求 [B,T] bool 有效帧掩码')
-    if phrase_mask is not None and (phrase_mask.shape != frame_mask.shape
-            or phrase_mask.dtype != torch.bool or phrase_mask.device != frame_mask.device):
+    if phrase_mask is not None and (phrase_mask.shape != frame_mask.shape or phrase_mask.dtype != torch.bool
+            or phrase_mask.device != frame_mask.device):
         raise ValueError('原始乐句 mask 必须与音频有效 mask 同设备同形')
     dt = config.audio['hop_size'] / config.audio['sample_rate']
     minimum = math.ceil(config.training.waveform_min_seconds / dt)
     maximum = math.floor(config.training.waveform_max_seconds / dt)
     if minimum < 1 or maximum < minimum:
         raise ValueError('波形中心窗的帧数上下限无效')
-    # 在短句回退之前逐帧校验，乐句内部孔洞和只读前文都不能成为有效音频。
-    rows = frame_mask.detach().cpu()
-    if phrase_mask is not None and (rows & ~phrase_mask.detach().cpu()).any():
-        raise ValueError('有效音频不能越出原始乐句或覆盖其内部孔洞')
-    candidates = [(index, first, last) for index, row in enumerate(rows.tolist())
-        for first, last in _runs(row) if last - first >= minimum]
+    seed = sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence)
+    candidates = []
+    for index, runs in _safe_window_runs(frame_mask, phrase_mask):
+        intervals = [(first, last) for first, last in runs if last - first >= minimum]
+        if intervals:
+            candidates.append((index, intervals))
     if not candidates:
-        raise NoWaveformWindowError('当前批次没有0.5s连续有效波形窗；不能静默跳过coupled监督')
-    generator = torch.Generator().manual_seed(
-        sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence))
+        raise NoWaveformWindowError('当前批次没有0.5s连续有效波形窗（内部缺失边界须保留32帧context halo）；不能静默跳过coupled监督')
+    generator = torch.Generator().manual_seed(seed)
+    order = torch.randperm(len(candidates), generator=generator).tolist()
     windows = []
-    while candidates and len(windows) < samples:
-        index, first, last = candidates[int(torch.randint(len(candidates), (1,), generator=generator))]
+    for candidate in order[:min(samples, len(candidates))]:
+        index, intervals = candidates[candidate]
+        interval = int(torch.randint(len(intervals), (1,), generator=generator))
+        first, last = intervals[interval]
         length = int(torch.randint(minimum, min(maximum, last - first) + 1, (1,), generator=generator))
         start = int(torch.randint(first, last - length + 1, (1,), generator=generator))
         windows.append((index, start, start + length))
-        candidates = [candidate for candidate in candidates if candidate[0] != index]
     return windows
 
 
@@ -124,11 +144,9 @@ def choose_validation_windows(frame_mask, config, step, *, samples, rank=0,
         # 非法掩码、预算或随机种子等其它 ValueError 不能被当成短句吞掉。
         pass
     candidates = []
-    for index, row in enumerate(frame_mask.detach().cpu().tolist()):
-        intervals = list(_runs(row))
-        if intervals:
-            first, last = max(intervals, key=lambda bounds: bounds[1] - bounds[0])
-            candidates.append((index, first, last))
+    for index, intervals in _safe_window_runs(frame_mask, phrase_mask):
+        first, last = max(intervals, key=lambda bounds: bounds[1] - bounds[0])
+        candidates.append((index, first, last))
     if not candidates:
         return []
     generator = torch.Generator().manual_seed(
@@ -142,7 +160,7 @@ def choose_validation_windows(frame_mask, config, step, *, samples, rank=0,
 
 
 def choose_window(frame_mask, config, step, *, rank=0, sample_sequence=0, phrase_mask=None):
-    """保留既有单窗公开接口；训练和预览复用相同计划的首句。"""
+    """单窗预览复用训练计划；保留原始乐句边界与可恢复微批寻址。"""
     return choose_windows(frame_mask, config, step, samples=1, rank=rank,
         sample_sequence=sample_sequence, phrase_mask=phrase_mask)[0]
 
@@ -196,9 +214,9 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
     coarse = padded_rows(output['coarse_normalized_mel'])
     hidden, code, mask = padded_rows(output['flow_hidden']), padded_rows(output['code']), padded_rows(batch['frame_mask'])
     generators, noises = [], []
-    for phrase_position, ((index, _, _), frames) in enumerate(zip(plan, lengths)):
+    for (index, _, _), frames in zip(plan, lengths):
         generator = torch.Generator(device=coarse.device).manual_seed(
-            sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence, phrase_index=phrase_position))
+            sampling_seed(config, step, rank=rank, sample_sequence=sample_sequence, phrase_index=index))
         # 必须先以旧 B=1 的原句形状抽样，再补零；直接抽 [K,T_max,M] 会改变
         # 短句的随机数及同一个生成器随后 source_noise 的流位置。
         shape = output['coarse_normalized_mel'][index:index + 1, :frames].shape

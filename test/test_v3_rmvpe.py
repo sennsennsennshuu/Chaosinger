@@ -40,8 +40,7 @@ def sha(path):
 class RMVPETests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # 原音只来自统一密封副本；默认 strict，显式 frozen 才容许外部源更新。
-        cls._fixture = prepare_original_fixtures()
+        prepare_original_fixtures()
         cls.addClassCleanup(verify_original_fixtures)
         cls._failed=False
         cls._pt_results=[]
@@ -57,7 +56,7 @@ class RMVPETests(unittest.TestCase):
         cls.load_seconds=time.monotonic()-started
         torch.testing.assert_close(initial_rng,torch.get_rng_state(),rtol=0,atol=0)
         # 全套门禁共用中/日两个单声道副本；不再借助 v2 索引定位原录音。
-        receipt = cls._fixture
+        receipt = prepare_original_fixtures()
         cls.recordings = []
         for role, seconds in (('asr_ja', 1.6), ('asr_zh', 1.9)):
             original = next(item for item in receipt['items'] if item['role'] == role)
@@ -79,14 +78,7 @@ class RMVPETests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            fixture = verify_original_fixtures()
-            # 回执明确区分实际只读测试副本与正在由其它会话更新的外部源。
-            fixture_binding = {
-                'fixture_mode': fixture['fixture_mode'], 'input_scope': 'immutable_test_copies',
-                'scope': fixture['scope'], 'origin_sha256': fixture['origin_sha256'],
-                'external_source_updates': fixture['external_source_updates'],
-                'input_copies_unchanged': True,
-            }
+            verify_original_fixtures()
             if cls._failed or not cls._pt_results or not cls._comparisons:
                 return
             for path,(digest,size,mtime) in cls._before.items():
@@ -94,7 +86,7 @@ class RMVPETests(unittest.TestCase):
                     raise AssertionError('RMVPE原模型被修改')
             equal=all(value['passed'] for value in cls._comparisons)
             binding=cls.pt.binding
-            equivalent={'schema_version':3,'passed':equal,**fixture_binding,
+            equivalent={'schema_version':3,'passed':equal,
                 'pt_sha256':cls._before[DEFAULT_PT][0],'onnx_sha256':cls._before[DEFAULT_ONNX][0],
                 'threshold':cls.pt.threshold,'source_files':binding['source_files'],
                 'frame_alignment':ALIGNMENT,'same_resample_mel_padding':True,
@@ -119,8 +111,7 @@ class RMVPETests(unittest.TestCase):
                              'voiced_equal':True,'f0_max_cents':error,'binding':onnx.binding}
             implementation=source_files()
             implementation['test/test_v3_rmvpe.py']=sha('test/test_v3_rmvpe.py')
-            implementation['test/test_v3_original_fixture.py']=sha('test/test_v3_original_fixture.py')
-            receipt={'schema_version':3,'passed':True,'real_model_inference':True,**fixture_binding,
+            receipt={'schema_version':3,'passed':True,'real_model_inference':True,
                 'source_files':implementation,'model_files':{name:value[0] for name,value in cls._before.items()},
                 'allowed_production_backends':['pt','onnx'] if equal else ['pt'],
                 'default_production_backend':'pt','pt':{'passed':True,'device':'cpu',
@@ -130,7 +121,7 @@ class RMVPETests(unittest.TestCase):
                     'equivalence_receipt':gate_path.as_posix(),'equivalence_receipt_sha256':sha(gate_path),
                     'cases':cls._comparisons,'production_binding_execution':onnx_result},
                 'source_audio_files':{value['path']:value['source_sha256'] for value in cls.recordings},
-                'original_models_unchanged':True,'measurement_scope':'RMVPE训练F0/voiced；pitch.onnx仅可作独立periodicity/oral gating'}
+                'original_models_unchanged':True,'scope':'RMVPE训练F0/voiced；pitch.onnx仅可作独立periodicity/oral gating'}
             Path('artifacts/v3_gates/rmvpe.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
         finally:
             torch.set_num_threads(cls._old_threads)

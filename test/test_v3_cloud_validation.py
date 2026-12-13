@@ -19,6 +19,7 @@ MODULES = (
     'test.test_v3_preprocessing_registry', 'test.test_v3_cache_stage',
     'test.test_v3_cache_incremental', 'test.test_v3_cache_preparation_incremental',
     'test.test_v3_neighbors', 'test.test_v3_flexible_slicing', 'test.test_v3_loudness',
+    'test.test_v3_binary_data_dir', 'test.test_v3_vocal_runtime_setup',
     'test.test_v3_state_jitter', 'test.test_v3_vr_separator',
     'test.test_v3_cloud_sync', 'test.test_v3_cloud_unpack', 'test.test_v3_cloud_vr_assets',
 )

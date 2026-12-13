@@ -1,4 +1,4 @@
-"""v3三图真实导出/CPU ORT回归；小结构只用于工程单元测试，不冒充768d正式验收。"""
+"""v3三图真实导出/CPU ORT回归；小结构只用于工程单元测试，不冒充384d正式验收。"""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -29,7 +29,7 @@ from test.test_v3_runtime import ort_interpreter
 
 
 def fixture_config(task):
-    """不生成yaml，不经过正式768d配置解析器，不能从CLI选择该小结构。"""
+    """不生成yaml，不经过正式384d配置解析器，不能从CLI选择该小结构。"""
     config=Config(task=task)
     config.model=ModelConfig(hidden_size=32,num_heads=2,encoder_layers=1,state_layers=1,
         phonator_layers=1,flow_layers=1,ffn_multiplier=4,kernel_size=3,
@@ -296,9 +296,9 @@ class ProductionStructureTests(unittest.TestCase):
     def test_torch_free_runtime_digest_is_exact_shared_contract(self):
         self.assertEqual(CONTRACT_SHA256_V1,contract_hash())
 
-    def test_unique_768_independent_layers_exact_meta_counts(self):
+    def test_unique_384_independent_layers_exact_meta_counts(self):
         """meta只核对真实最终结构/别名，不把该检查冒充GPU前后向或大文件导出。"""
-        for task,cls,expected in (('variance',VarianceSinger,588776525),('acoustic',AcousticSinger,605877784)):
+        for task,cls,expected in (('variance',VarianceSinger,124830029),('acoustic',AcousticSinger,129226648)):
             config=load_config(f'configs/{task}.yaml')
             with torch.device('meta'):
                 model=cls(config,500,20,3)

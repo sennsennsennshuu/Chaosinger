@@ -1,4 +1,4 @@
-"""唯一v3根检查点格式门禁；注入loader隔离小fixture，不放松正式768d结构检查。"""
+"""唯一v3根检查点格式门禁；注入loader隔离小fixture，不放松正式384d结构检查。"""
 from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
@@ -37,7 +37,7 @@ class CheckpointRootTests(unittest.TestCase):
 
     def test_valid_root_hash_contract_and_tables_accepted_before_model_build(self):
         observed=self.read(self.payload)
-        self.assertEqual(observed['resolved_config'].model.hidden_size,768)
+        self.assertEqual(observed['resolved_config'].model.hidden_size,384)
         self.assertEqual(observed['vocabulary'],{'<pad>':0,'AP':1,'SP':2,'zh:a':3})
 
     def test_missing_or_inconsistent_phoneme_metadata_is_rejected(self):

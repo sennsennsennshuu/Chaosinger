@@ -20,8 +20,8 @@ class TrainingCliTests(unittest.TestCase):
             config = run.call_args.args[0]
             self.assertEqual(config.task, 'acoustic')
             self.assertEqual(config.training.dataset_stage, 'finetune')
-            self.assertEqual(config.training.learning_rate, 3.e-5)
-            self.assertEqual(config.training.warmup_steps, 500)
+            self.assertEqual(config.training.learning_rate, 5.e-5)
+            self.assertEqual(config.training.warmup_steps, 400)
             self.assertTrue(config.training.output_dir.endswith('/acoustic/finetune'))
             self.assertFalse(config.training.init_use_ema)
             self.assertEqual(config.training.target_speakers, ['Myun_normal'])

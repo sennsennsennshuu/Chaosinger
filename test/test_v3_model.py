@@ -1,4 +1,4 @@
-"""v3模型专项门禁；小fixture仅验证边界，正式GPU门禁显式使用完整768d。
+"""v3模型专项门禁；小fixture仅验证边界，正式GPU门禁显式使用完整384d。
 
 运行：env/Scripts/python.exe -B -m unittest test.test_v3_model -v
 正式GPU：env/Scripts/python.exe -B test/test_v3_model.py --formal-cuda
@@ -9,12 +9,15 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 import gc
+import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 # 直接运行测试时仅加入当前项目根；路径始终从相对的test目录解析。
 sys.path.insert(0, str(Path('.').resolve()))
@@ -22,6 +25,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from basics.config import load_config
 from basics.contract import (CONTRACT_BUFFER, STATE_DIM, STATE_FIELDS, STATE_INDEX,
     STATE_NAMES, attach_contract, contract, decode_state, encode_state, neutral_state_values,
     require_contract, validate_state)
@@ -37,17 +41,18 @@ FORMAL_CUDA = False
 
 
 def fixture_config(formal=False):
-    """小规格只存在此内部fixture，唯一正式结构不允许从这里降规格。"""
-    m = NS(hidden_size=768 if formal else 32, num_heads=12 if formal else 4,
-        encoder_layers=8 if formal else 1, state_layers=4 if formal else 1,
-        phonator_layers=12 if formal else 2, flow_layers=8 if formal else 1,
-        ffn_multiplier=4, kernel_size=15 if formal else 3,
-        dropout=.10 if formal else 0., drop_path_rate=.10 if formal else 0.,
-        state_stride=4 if formal else 2, gradient_checkpointing=True,
+    """正式结构直接读取真实 YAML；小规格仅用于内部边界测试，不设配置降档。"""
+    if formal:
+        return load_config()
+    m = NS(hidden_size=32, num_heads=4,
+        encoder_layers=1, state_layers=1, phonator_layers=2, flow_layers=1,
+        ffn_multiplier=4, kernel_size=3, dropout=0., drop_path_rate=0.,
+        state_stride=2, gradient_checkpointing=True,
         pitch_limit_cents=1200., mel_mean=-5., mel_std=3., flow_steps=8,
-        reflow_t0=.4, voicing_threshold=.5)
+        reflow_t0=.4, voicing_threshold=.5,
+        source_filter_revision=3, source_filter_residual_limit=.25)
     return NS(schema_version=3, model=m,
-              audio={'sample_rate':44100, 'hop_size':512, 'num_mels':128 if formal else 16})
+              audio={'sample_rate':44100, 'hop_size':512, 'num_mels':16})
 
 
 def fixture_batch(device='cpu', frames=32, batch_size=2):
@@ -76,6 +81,18 @@ def record(name, data):
     directory = Path('artifacts/v3_gates')
     directory.mkdir(parents=True, exist_ok=True)
     (directory / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def formal_model_source_files():
+    """绑定正式模型的真实数学源码、三份配置和门禁自身，键始终为项目相对路径。
+
+    门禁前后分别取完整快照；执行期间若修改、新增或移除受控源码，禁止签发
+    passed 回执。只绑定本次模型证据所依赖的文件，不受其它 worker 无关文档影响。
+    """
+    names = sorted({path.as_posix() for folder in ('basics', 'modules')
+                    for path in Path(folder).rglob('*.py')} | {
+        'configs/base.yaml', 'configs/variance.yaml', 'configs/acoustic.yaml', 'test/test_v3_model.py'})
+    return {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in names}
 
 
 class ModelContractTests(unittest.TestCase):
@@ -357,40 +374,91 @@ class ModelContractTests(unittest.TestCase):
                 if isinstance(module,nn.Linear):
                     self.assertIsInstance(module,AdamWLinear)
 
-    def test_official_768_meta_count_independent_ffn4(self):
-        counts={}
-        for cls,expected in ((VarianceSinger,588776525),(AcousticSinger,605877784)):
-            with torch.device('meta'):
-                model=cls(fixture_config(formal=True),500,20,3)
-            count=sum(parameter.numel() for parameter in model.parameters())
-            self.assertEqual(count,expected)
-            self.assertTrue(all(parameter.device.type=='meta' for parameter in model.parameters()))
-            # 每次SwiGLU调用均持有独立参数，不能以跨层别名掩盖模型规模。
-            blocks=[module for module in model.modules() if isinstance(module,SequenceBlock)]
-            self.assertEqual(len(blocks),32)
-            self.assertEqual(len({id(module.ff1.expand.weight) for module in blocks}),32)
-            self.assertTrue(all(module.ff1.expand.out_features==768*4*2 for module in blocks))
-            counts[cls.__name__]=count
-        record('model_parameter_counts.json',{'schema_version':3,'width':768,
-            'vocabulary':500,'speakers':20,'languages':3,'ffn_multiplier':4,
-            'independent_layers':True,'parameters':counts,'total':sum(counts.values()),
-            'target_policy':'用户已接受全部层独立；以精确参数量为准，不再强凑515-535M',
-            'analyzer_metadata_dimensions':119,'supervised_dimensions':117})
+    def test_official_384_meta_count_independent_ffn4(self):
+        # 两套表都实例化同一份正式数学源码；meta 只省去存储，不替换层或调整计数。
+        scenarios = (
+            ('reference', (500, 20, 3), (124830029, 129226648)),
+            ('production', (169, 24, 4), (124704845, 129101464)),
+        )
+        results = {}
+        for scenario, sizes, expected_counts in scenarios:
+            counts = {}
+            for (task, cls), expected in zip(
+                    (('variance', VarianceSinger), ('acoustic', AcousticSinger)), expected_counts, strict=True):
+                with self.subTest(tables=scenario, task=task):
+                    config = load_config(f'configs/{task}.yaml')
+                    with torch.device('meta'):
+                        model = cls(config, *sizes)
+                    count = sum(parameter.numel() for parameter in model.parameters())
+                    self.assertEqual(count, expected)
+                    self.assertEqual(sum(p.numel() * p.element_size() for p in model.parameters()), 4 * expected)
+                    self.assertTrue(all(parameter.device.type == 'meta' for parameter in model.parameters()))
+                    blocks = [module for module in model.modules() if isinstance(module, SequenceBlock)]
+                    self.assertEqual(len(blocks), 27)
+                    # 逐层 Parameter 身份必须互异，不能以权重别名隐藏共享或暗减 FFN。
+                    parameter_ids = [id(parameter) for block in blocks for parameter in block.parameters()]
+                    self.assertEqual(len(parameter_ids), len(set(parameter_ids)), '禁止跨层共享参数')
+                    ffn_parameter_ids = [id(parameter) for block in blocks
+                                         for feedforward in (block.ff1, block.ff2)
+                                         for parameter in feedforward.parameters()]
+                    self.assertEqual(len(ffn_parameter_ids), len(set(ffn_parameter_ids)), '两个 FFN 也必须独立')
+                    for block in blocks:
+                        for feedforward in (block.ff1, block.ff2):
+                            self.assertEqual((feedforward.expand.in_features, feedforward.expand.out_features,
+                                              feedforward.project.in_features, feedforward.project.out_features),
+                                             (384, 3072, 1536, 384))
+                        self.assertAlmostEqual(block.residual_init_scale, 1. / math.sqrt(2. * 27))
+                    np.testing.assert_allclose([block.drop_path.probability for block in blocks],
+                                               np.linspace(0., .1, 27))
+                    counts[cls.__name__] = count
+            results[scenario] = {'vocabulary': sizes[0], 'speakers': sizes[1], 'languages': sizes[2],
+                                 'parameters': counts, 'total': sum(counts.values())}
+        reference = results['reference']
+        record('model_parameter_counts.json', {'schema_version': 3, 'width': 384,
+            'num_heads': 6, 'encoder_layers': 6, 'state_layers': 3, 'phonator_layers': 12, 'flow_layers': 6,
+            'vocabulary': 500, 'speakers': 20, 'languages': 3, 'ffn_multiplier': 4,
+            'independent_layers': True, 'layer_count': 27, 'parameters': reference['parameters'],
+            'total': reference['total'], 'table_scenarios': results,
+            'target_policy': '按真实独立层与身份表精确计数，不增删参数凑数',
+            'analyzer_metadata_dimensions': 119, 'supervised_dimensions': 117})
 
-    def test_official_768_cuda_bf16_forward_backward(self):
+    def test_formal_source_snapshot_detects_bound_source_changes(self):
+        # 仅验证验签格式及源码漂移检测；不写正式 CUDA 回执，也不执行 GPU 运算。
+        snapshot = formal_model_source_files()
+        required = {'basics/config.py', 'modules/neural/split.py', 'modules/neural/blocks.py',
+                    'configs/base.yaml', 'configs/variance.yaml', 'configs/acoustic.yaml',
+                    'test/test_v3_model.py'}
+        self.assertTrue(required <= snapshot.keys())
+        self.assertTrue(all(not Path(name).is_absolute() and len(digest) == 64
+                            for name, digest in snapshot.items()))
+        # 模拟门禁期间配置被改动，只替换读取结果，绝不修改共享工作区的真实文件。
+        original_read = Path.read_bytes
+        def changed_read(path):
+            data = original_read(path)
+            return data + b'\n# changed during gate\n' if path.as_posix() == 'configs/base.yaml' else data
+        with patch.object(Path, 'read_bytes', changed_read):
+            modified = formal_model_source_files()
+        self.assertNotEqual(snapshot['configs/base.yaml'], modified['configs/base.yaml'])
+        self.assertEqual({name for name in snapshot if snapshot[name] != modified[name]}, {'configs/base.yaml'})
+
+    def test_official_384_cuda_bf16_forward_backward(self):
         if not FORMAL_CUDA:
-            self.skipTest('需要--formal-cuda显式运行完整768d GPU门禁')
+            self.skipTest('需要--formal-cuda显式运行完整384d GPU门禁')
         self.assertTrue(torch.cuda.is_available())
-        config=fixture_config(formal=True)
+        source_files=formal_model_source_files()
+        model_config=load_config().to_dict()['model']
         batch=fixture_batch(device='cuda',frames=16,batch_size=1)
         results={}
-        for cls in (VarianceSinger,AcousticSinger):
+        for task, cls, expected in (('variance', VarianceSinger, 124830029),
+                                    ('acoustic', AcousticSinger, 129226648)):
+            config=load_config(f'configs/{task}.yaml')
+            self.assertEqual(config.to_dict()['model'],model_config)
             gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
             started=time.perf_counter()
             model=cls(config,500,20,3).to('cuda').train()
-            self.assertEqual(model.config.model.hidden_size,768)
+            self.assertEqual(model.config.model.hidden_size,384)
             with torch.autocast('cuda',dtype=torch.bfloat16):
                 if cls is VarianceSinger:
                     output=model(batch)
@@ -398,17 +466,19 @@ class ModelContractTests(unittest.TestCase):
                     loss=loss+output['oral_polarity_logits'].square().mean()+output['voiced_logits'].square().mean()
                 else:
                     output=model(batch,torch.full((1,16),440.,device='cuda'),batch['frame_mask'],fixture_state(batch))
-                    # 真实8步端点使全部32层均参与前后向；不以coarse-only代替Flow验收。
+                    # 真实8步端点使全部27层均参与前后向；不以coarse-only代替Flow验收。
                     endpoint=model.flow.endpoint(output['normalized_mel'],output['flow_hidden'],output['code'],
                         batch['frame_mask'],torch.randn_like(output['normalized_mel']),steps=8)
                     loss=endpoint.square().mean()+output['macro_env'].square().mean()+output['source_filter'].sum()
+            self.assertTrue(torch.isfinite(loss).item())
             loss.backward()
             torch.cuda.synchronize()
             missing=[name for name,value in model.named_parameters() if value.requires_grad and value.grad is None]
             self.assertEqual(missing,[])
             self.assertTrue(all(torch.isfinite(value.grad).all() for value in model.parameters()))
             count=sum(value.numel() for value in model.parameters())
-            results[cls.__name__]={'parameters':count,'width':768,'batch_size':1,'frames':16,
+            self.assertEqual(count,expected)
+            results[cls.__name__]={'parameters':count,'width':384,'num_heads':6,'layers':27,'batch_size':1,'frames':16,
                 'autocast':'bfloat16','gradient_checkpointing':True,'all_parameters_have_finite_gradients':True,
                 'peak_allocated_bytes':torch.cuda.max_memory_allocated(),
                 'peak_reserved_bytes':torch.cuda.max_memory_reserved(),'seconds':time.perf_counter()-started}
@@ -417,14 +487,18 @@ class ModelContractTests(unittest.TestCase):
                 del endpoint
             gc.collect()
             torch.cuda.empty_cache()
-        record('model_768_cuda_gate.json',{'device':torch.cuda.get_device_name(0),
+        self.assertEqual(set(results),{'VarianceSinger','AcousticSinger'})
+        self.assertEqual(formal_model_source_files(),source_files,'正式门禁期间受控源码发生变化，拒绝签收')
+        # 只有真实 CUDA 两模型前后向全部通过且源码快照不变，才签发 passed=true。
+        record('model_384_cuda_gate.json',{'schema_version':3,'passed':True,
+            'source_files':source_files,'model_config':model_config,'device':torch.cuda.get_device_name(0),
             'torch':torch.__version__,'results':results,'training_steps':0,
-            'scope':'完整768d工程前后向，不替代正式长训或听感验收'})
+            'scope':'完整384d工程前后向，不替代正式长训或听感验收'})
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('--formal-cuda',action='store_true')
+    parser.add_argument('--formal-cuda',action='store_true',help='显式运行完整384d BF16 CUDA前后向门禁，由主代理协调执行')
     args,remaining=parser.parse_known_args()
     # 运行时设置全局开关，方法内部检查；禁止用装饰器提前捕获False。
     FORMAL_CUDA=args.formal_cuda

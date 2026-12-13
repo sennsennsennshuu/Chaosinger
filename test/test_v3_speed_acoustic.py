@@ -151,10 +151,9 @@ def _serial_golden(model, output, batch, config, vocoder, step, *, rank, sample_
         coarse = row(output['coarse_normalized_mel'])
         hidden, code, mask = row(output['flow_hidden']), row(output['code']), row(batch['frame_mask'])
         supervised = row(visible_mask)
-        # v3 旧首句不含原批索引偏移；扩展 K 按计划序号派生，不能套用 flash 的 index。
         # 每句噪声独立寻址；改变另一个损失的采样数不会推进本句噪声流。
         generator = torch.Generator(device=coarse.device).manual_seed(
-            (config.training.seed + rank + 32452843 * sample_sequence + 1009 * step + 15485863 * position))
+            (config.training.seed + rank + 32452843 * sample_sequence + 1009 * step + 15485863 * index))
         noise = torch.randn(coarse.shape, device=coarse.device, dtype=coarse.dtype, generator=generator)
         endpoint = model.flow.endpoint(coarse, hidden, code, mask, noise, steps=config.model.flow_steps)
         endpoint_mel = endpoint.float() * config.model.mel_std + config.model.mel_mean

@@ -1,4 +1,5 @@
-# VAR 正式主力档；完整观测与音符局部颤音从零联合学习。
+# VAR 唯一正式 384d：继承 base 的 6-3-12-6 独立层与预训练日程。
+# 完整观测与音符局部颤音从零联合学习，元音时轴和 32 维物理状态保持原合同。
 base_config: [configs/base.yaml]
 task: variance
 training:

@@ -59,6 +59,22 @@ class PreflightTests(unittest.TestCase):
                 preflight.main(['--finalize'])
             run.assert_not_called()
 
+    def test_flash_formal_cuda_rejects_old_width_or_changed_source_receipt(self):
+        """门禁不会仅因文件名为384就接受旧模型，也不能忽略回执绑定源码改变。"""
+        config = vars(preflight.load_config('configs/acoustic.yaml').model)
+        model = {'schema_version': 3, 'passed': True, 'model_config': {**config, 'hidden_size': 768},
+                 'source_files': {self.source.as_posix(): file_sha256(self.source)}}
+        coupled = {'schema_version': 3, 'passed': True, 'model_config': config,
+                   'source_files': {self.source.as_posix(): file_sha256(self.source)}}
+        with patch.object(preflight, 'read_json', side_effect=[model, coupled]):
+            with self.assertRaisesRegex(RuntimeError, '384d'):
+                preflight.collect_formal_cuda()
+        model['model_config'] = config
+        self.source.write_text('# 当前实现已改变\n', encoding='utf-8')
+        with patch.object(preflight, 'read_json', side_effect=[model, coupled]):
+            with self.assertRaisesRegex(RuntimeError, '文件改变'):
+                preflight.collect_formal_cuda()
+
     def test_finalize_cannot_skip_new_D_E_behavior_gates(self):
         # 不把skipped或仅写摘要视作新合同验收；每个专项模块都必须有真成功项。
         document = {'successes': [

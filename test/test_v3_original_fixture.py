@@ -1,4 +1,4 @@
-"""v3 共用三条原录音 test_only 夹具；仅准备文件，绝不加载模型。
+"""v3-flash 共用三条原录音 test_only 夹具；仅准备文件，绝不加载模型。
 
 所有真实门禁统一调用本模块，不能各自新增 WAV、副本或读取 v2 缓存。固定来源为
 中文 opencpop、日文 Amaboshi 与 Myun 双声道各一条。原 WAV 逐字节复制，配套
@@ -22,10 +22,10 @@ import soundfile as sf
 
 from basics.config import PROJECT_ROOT
 
-FIXTURE_ROOT = Path('artifacts/v3/test_only/original_recordings')
-SOURCE_ROOT = Path('data/full_label')
+FIXTURE_ROOT = Path('artifacts/v3_flash/test_only/original_recordings')
+SOURCE_ROOT = Path('../v3/data/full_label')
 # 密封历史回执与原行CSV逐字节固定；frozen只改变外部源检查策略，不能改这些基线。
-ORIGIN_SHA256 = "23326c557747ba21c0943afe086bb17a6b46b6f91912f7904671ec43a2bc1a03"
+ORIGIN_SHA256 = "483a58451bddd50361e6ef86c5eec4207a1842bd67d83a63b535372dc5d7d65a"
 SEALED_CSV_SHA256 = {
     "asr_zh": "ba1688527cd6602fb3615e0c45a5f1289a10a53d02589d50be3c5bf21b351593",
     "asr_ja": "0428819abaee4fc357ddd3e62b698fba4999caec60226a1aad05d56666a0967f",
@@ -45,12 +45,12 @@ def fixture_mode():
 # 固定白名单是全套门禁共享的总预算；禁止运行时自动挑选或回退到其它语料。
 ORIGINALS = (
     {'role': 'asr_zh', 'dataset_name': 'opencpop', 'speaker': 'opencpop', 'language': 'zh',
-     'name': '2009000340', 'track': 'no_label', 'channels': 1, 'channel_policy': 'reject'},
+     'name': '2009000340', 'track': 'no_lebel', 'channels': 1, 'channel_policy': 'reject'},
     {'role': 'asr_ja', 'dataset_name': 'Amaboshi_CipherDB2', 'speaker': 'Amaboshi_CipherDB2',
-     'language': 'ja', 'name': 'carnation_no_kawarini_0005', 'track': 'full_label',
+     'language': 'ja', 'name': 'carnation_no_kawarini_0005', 'track': 'full_lebel',
      'channels': 1, 'channel_policy': 'reject'},
     {'role': 'myun_stereo', 'dataset_name': 'Myun_soft', 'speaker': 'Myun_soft', 'language': 'ja',
-     'name': '5GIRAFFE BLUES_33', 'track': 'full_label', 'channels': 2, 'channel_policy': 'mean'},
+     'name': '5GIRAFFE BLUES_33', 'track': 'full_lebel', 'channels': 2, 'channel_policy': 'mean'},
 )
 
 
@@ -178,7 +178,7 @@ def verify_original_fixtures():
 def prepare_original_fixtures():
     """一次性准备三条完整原音和对应原 CSV 行；不运行 ASR/RMVPE/ORT/训练。"""
     if Path.cwd().resolve() != PROJECT_ROOT:
-        raise RuntimeError('请从 v3 工作根调用统一原音夹具')
+        raise RuntimeError('请从 v3-flash 工作根调用统一原音夹具')
     # 根目录也不能是外部 junction，避免相对路径写操作被重定向到旧工程。
     current = Path('.')
     for part in FIXTURE_ROOT.parts:
@@ -189,35 +189,7 @@ def prepare_original_fixtures():
     with FileLock(str(FIXTURE_ROOT / '.prepare.lock'), timeout=30):
         if (FIXTURE_ROOT / 'origin.json').exists():
             return verify_original_fixtures()
-        # 首次准备只能从flash已封存的副本导入，禁止重新读取正在更新的原WAV/CSV。
-        historical = Path("../v3-flash/artifacts/v3_flash/test_only/original_recordings")
-        origin = historical / "origin.json"
-        if _sha(origin) != "483a58451bddd50361e6ef86c5eec4207a1842bd67d83a63b535372dc5d7d65a":
-            raise ValueError("flash历史origin不符，拒绝取用实时数据替代")
-        document = json.loads(origin.read_text(encoding="utf-8"))
-        by_role = {item["role"]: item for item in document["items"]}
-        adapted = []
-        for original in ORIGINALS:
-            item = deepcopy(by_role[original["role"]])
-            source_copy = Path("../v3-flash") / item["copied_audio"]
-            source_csv = source_copy.parent.parent / "transcriptions.csv"
-            if (_sha(source_copy) != item["source_identity"]["sha256"]
-                    or _sha(source_csv) != SEALED_CSV_SHA256[item["role"]]):
-                raise ValueError("flash历史WAV/CSV副本不符，拒绝导入")
-            copied = FIXTURE_ROOT / original["track"] / original["dataset_name"] / "raw/wavs" / source_copy.name
-            _write(copied, source_copy.read_bytes())
-            _write(copied.parent.parent / "transcriptions.csv", source_csv.read_bytes())
-            item.update(original)
-            item["source_audio"] = (SOURCE_ROOT / original["dataset_name"] / "raw/wavs" / source_copy.name).as_posix()
-            item["source_csv"] = (SOURCE_ROOT / original["dataset_name"] / "raw/transcriptions.csv").as_posix()
-            item["copied_audio"] = copied.as_posix()
-            adapted.append(item)
-        document.update(fixture_root=FIXTURE_ROOT.as_posix(), items=adapted)
-        payload = (json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        if hashlib.sha256(payload).hexdigest() != ORIGIN_SHA256:
-            raise ValueError("历史源根适配改变了密封来源内容")
-        _write(FIXTURE_ROOT / "origin.json", payload)
-        return verify_original_fixtures()
+        raise FileNotFoundError("flash密封origin缺失；本轮禁止从正在更新的实时源重建夹具")
 
 
 def original_item(role):

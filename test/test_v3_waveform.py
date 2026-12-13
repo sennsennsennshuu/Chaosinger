@@ -56,5 +56,36 @@ class WaveformTests(unittest.TestCase):
             self.assertGreater(parameter.grad.abs().sum().item(),0)
         self.assertFalse(any(p.requires_grad or p.grad is not None for p in vocoder.parameters()))
 
+    def test_window_phase_reuses_full_phrase_clock_and_default_render_is_unchanged(self):
+        """用真实PC-NSF比较整句与带足量上下文的短窗，不靠不同初相的包络凑数。"""
+        torch.set_num_threads(2)
+        torch.manual_seed(812)
+        vocoder=FrozenVocoder(Path('checkpoints/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.ckpt'))
+        source=SourceFilter()
+        frames, first, last = 128, 20, 108
+        mel=torch.randn(1,frames,128)*.03-5
+        parameters=torch.randn(1,frames,12)*.02
+        f0=torch.linspace(210.,235.,frames).reshape(1,-1)
+        visible=torch.ones_like(f0,dtype=torch.bool)
+        noise=torch.randn(1,1,frames*vocoder.generator.upp)
+        phase=vocoder.generator.source_phase(f0)
+        with torch.no_grad():
+            full=render_acoustic_waveform(vocoder,source,parameters,mel,f0,visible,visible,noise)
+            explicit=render_acoustic_waveform(vocoder,source,parameters,mel,f0,visible,visible,noise,phase=phase)
+            self.assertTrue(torch.equal(full,explicit))
+            sliced_phase=phase[...,first*vocoder.generator.upp:last*vocoder.generator.upp]
+            local=render_acoustic_waveform(vocoder,source,parameters[:,first:last],mel[:,first:last],
+                f0[:,first:last],visible[:,first:last],visible[:,first:last],
+                noise[...,first*vocoder.generator.upp:last*vocoder.generator.upp],phase=sliced_phase)
+        # 两侧各避开32帧卷积上下文，中央区域的载波/噪声与整句逐值对齐。
+        hop=source.hop
+        torch.testing.assert_close(local[:,32*hop:-32*hop],
+            full[:,(first+32)*hop:(last-32)*hop],rtol=2e-4,atol=2e-5)
+        local_phase=vocoder.generator.source_phase(f0[:,first:last])
+        self.assertGreater((torch.sin(2*torch.pi*local_phase)-
+                            torch.sin(2*torch.pi*sliced_phase)).abs().max().item(),.1)
+        with self.assertRaisesRegex(ValueError,'显式相位'):
+            render_acoustic_waveform(vocoder,source,parameters,mel,f0,visible,visible,noise,phase=phase.float())
+
 
 if __name__=='__main__':unittest.main()

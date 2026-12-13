@@ -30,7 +30,8 @@ from training.physical_objective import supervised_objectives
 from training.physical_validation import load_validation_acoustic, validation_physical_metrics
 from training.waveform_training import choose_validation_windows
 from training.context import loss_frame_mask
-from training.waveform_training import coupled_waveform_objectives, choose_window, audio_visible_mask, window_context
+from training.waveform_training import (coupled_waveform_objectives, choose_window,
+    audio_visible_mask, window_context, sampling_seed)
 from training.transfer import configure_stage, resolve_resume_provenance, initialize_transfer
 from training.optimizers import build_optimizer, learning_rate_for_update, validate_optimizer_state
 from utils.checkpoint import (CheckpointManager, CheckpointError, restore_rng_state, cpu_tree,
@@ -47,8 +48,7 @@ def source_identity():
         for path in (PROJECT_ROOT / directory).rglob('*'):
             if path.is_file() and '__pycache__' not in path.parts and path.suffix in ('.py', '.yaml', '.ps1'):
                 relative = path.relative_to(PROJECT_ROOT).as_posix()
-                if relative != 'configs/cloud.yaml':
-                    files[relative] = file_sha256(path)
+                files[relative] = file_sha256(path)
     # 合并组合法性由真实词典决定；词典内容变化必须使本地门禁失效。
     # 只纳入项目词典文本，不枚举 checkpoints 或其它外部模型资产。
     for path in (PROJECT_ROOT / 'dictionaries').rglob('*.txt'):
@@ -151,7 +151,7 @@ class _TrainingGraph(nn.Module):
             output = getattr(self.owner, '_model_forward', self.model.forward)(batch)
         except Exception as caught:
             error = caught
-        # 先同步前向错误，避免其它 rank 进入 coupled collective 后无限等待。
+        # 后续 coupled 包含计数 collective，先传播模型错误，防止单 rank 提前退出。
         self.owner._agree(error, '模型训练前向')
         self.last_output = output
         return self.owner._objectives(self.model, output, batch)
@@ -243,10 +243,11 @@ class Trainer:
                 raise ValueError('新 v3 入口尚未实现这些选项，必须显式关闭：' + ','.join(unsupported or ['finetune/freezing 参数']))
             if t.flow_endpoint_execution != 'direct_trimmed':
                 raise ValueError('当前入口仅实现 direct_trimmed 的完整句八步终点')
-            # 默认仍为单句；显式多句预算由采样器按当前可用条数安全裁剪。
-            for name in ('waveform_samples', 'flow_endpoint_samples'):
-                if type(getattr(t, name)) is not int or getattr(t, name) < 1:
-                    raise ValueError(name + ' 必须为正整数')
+            # 工程夹具同样检查类型，不能让 bool/浮点数绕过正式配置的正整数契约。
+            for name in ('waveform_samples', 'flow_endpoint_samples', 'ema_update_every'):
+                value = getattr(t, name)
+                if type(value) is not int or value < 1:
+                    raise ValueError(f'training.{name} 必须为正整数')
             if t.precision not in ('bf16', 'fp32'):
                 raise ValueError('新 v3 入口只支持 bf16/fp32；未实现 FP16 GradScaler')
             if type(t.devices) is int and t.devices != self.world_size:
@@ -502,7 +503,6 @@ class Trainer:
         error = None
         try:
             if self.config.task == 'acoustic':
-                # 只读前窗仍参与积分，但无真实音频或非目标帧不进入监督。
                 visible = audio_visible_mask(batch)
                 target = torch.where(visible[..., None], batch['mel'], torch.zeros_like(batch['mel']))
                 normalized = (target.float() - self.config.model.mel_mean) / self.config.model.mel_std
@@ -512,6 +512,7 @@ class Trainer:
         except Exception as caught:
             error = caught
         if distributed:
+            # 进入 coupled collective 前先对齐物理/Flow 本地错误；验证只在 rank0 执行。
             self._agree(error, '物理与Flow本地目标')
         elif error is not None:
             raise error
@@ -667,7 +668,7 @@ class Trainer:
         if (self.monitor is None or self.config.task != 'acoustic' or not t.val_with_vocoder
                 or index >= t.num_valid_plots or self.step % t.tensorboard_media_interval):
             return
-        visible = loss_frame_mask(batch) & batch.get('audio_frame_mask', batch['frame_mask'])
+        visible = audio_visible_mask(batch)
         plan = choose_validation_windows(visible, self.config, self.step, samples=1, rank=self.rank,
             sample_sequence=self.microbatch, phrase_mask=loss_frame_mask(batch))
         if not plan:
@@ -676,7 +677,8 @@ class Trainer:
         frames = int(torch.nonzero(batch['frame_mask'][i], as_tuple=False)[-1, 0]) + 1
         a, b = window_context(visible[i], start, end)
         generator = torch.Generator(device=output['mel'].device).manual_seed(
-            t.seed + 1009 * self.step + self.rank)
+            sampling_seed(self.config, self.step, rank=self.rank,
+                sample_sequence=self.microbatch, phrase_index=i))
         coarse = output['coarse_normalized_mel'][i:i+1, :frames]
         noise = torch.randn(coarse.shape, device=coarse.device, dtype=coarse.dtype, generator=generator)
         endpoint = model.flow.endpoint(coarse, output['flow_hidden'][i:i+1, :frames],
@@ -685,14 +687,15 @@ class Trainer:
         source_noise = torch.randn((1, 1, (b-a) * vocoder.generator.upp),
             device=coarse.device, generator=generator)
         hop = self.config.audio['hop_size']
-        # 预览与 H 整句物理看板使用同一整句声门时钟，不能在裁窗处重新积分。
+        # 整句相位只积分一次，两个预览渲染读取同一切片，保留真实时钟和梯度合同。
         phase = vocoder.generator.source_phase(output['f0'][i:i+1].float())
         phase = phase[:, :, a * vocoder.generator.upp:b * vocoder.generator.upp]
+        voiced = output['voiced'][i:i+1, a:b] & visible[i:i+1, a:b]
         def render(mel):
             with torch.autocast(device_type=coarse.device.type, enabled=False):
                 wave = render_acoustic_waveform(vocoder, model.wave_source,
                     output['source_filter'][i:i+1, a:b].float(), mel[:, a:b].float(),
-                    output['f0'][i:i+1, a:b].float(), output['voiced'][i:i+1, a:b],
+                    output['f0'][i:i+1, a:b].float(), voiced,
                     visible[i:i+1, a:b], source_noise, phase=phase)
             return wave[:, (start-a)*hop:(end-a)*hop]
         refined, auxiliary = render(endpoint), render(output['coarse_mel'][i:i+1, :frames])

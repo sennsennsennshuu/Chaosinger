@@ -1,5 +1,6 @@
-# 唯一正式 768d，全层独立 FFN4；任务入口仅 variance/acoustic。
-# 基准 vocab=500/speakers=20/languages=3：VAR 588,776,525，ACO 605,877,784，总 1,194,654,309。
+# 唯一正式 384d / 6 头 / 6-3-12-6 层，全层独立 FFN4；任务入口仅 variance/acoustic。
+# 基准 vocab=500/speakers=20/languages=3：VAR 124,830,029，ACO 129,226,648，总 254,056,677。
+# 生产 vocab=169/speakers=24/languages=4：VAR 124,704,845，ACO 129,101,464。
 # 原始数据和冻结声码器只读，所有新缓存、检查点和导出统一写入 artifacts。
 schema_version: 3
 dataset_config: configs/dataset.yaml
@@ -28,20 +29,23 @@ analysis:
   supervised_observation_dim: 117
 
 model:
-  hidden_size: 768
-  num_heads: 12
+  hidden_size: 384
+  num_heads: 6
   ffn_multiplier: 4
-  encoder_layers: 8
-  state_layers: 4
+  encoder_layers: 6
+  state_layers: 3
+  state_stride: 4
   phonator_layers: 12
-  flow_layers: 8
+  flow_layers: 6
   kernel_size: 15
   dropout: 0.10
   drop_path_rate: 0.10
+  # 5090 正式 48/50000 预算实测前保持全开；可选 false/flow_only。
   gradient_checkpointing: true
   source_filter_revision: 3
   source_filter_residual_limit: 0.25
   flow_steps: 8
+  reflow_t0: 0.4
 
 loss:
   objective_version: 3
@@ -76,7 +80,7 @@ training:
   dynamic_range_oversample_max: 2.0
   # VAR 可选接入验收过的同阶段 ACO 才能获得预测波形物理指标。
   validation_acoustic_checkpoint: null
-  # 训练提速：EMA驻留设备、冻结缓存首读验签与可选编译。
+  # 提速开关不改变物理合同、损失曝光和未包装模型的断点键名。
   ema_device: auto
   ema_update_every: 1
   cache_verify_mode: once
@@ -97,23 +101,30 @@ training:
   # D：只在训练附加轻量增益分支，原始 Mel/Flow/波形目标继续完整计算。
   oral_gain_probability: 0.25
   oral_gain_max_db: 3.0
-  pretrain_learning_rate: 0.00008
-  pretrain_warmup_steps: 4000
-  finetune_learning_rate: 0.00003
-  finetune_warmup_steps: 500
+  pretrain_learning_rate: 0.00015
+  pretrain_warmup_steps: 2500
+  finetune_learning_rate: 0.00005
+  finetune_warmup_steps: 400
   init_checkpoint: null
   init_use_ema: true
   target_speakers: []
-  # 唯一云端规格：5090 32GB起步；无本机8GB微批兼容档。
-  max_batch_frames: 6000
-  max_batch_size: 6
+  # 默认同时使用 50,000 帧和 48 句预算；不以缩减层数代替显存管理。
+  max_batch_frames: 50000
+  max_batch_size: 48
+  device: cuda
+  devices: auto
+  distributed_backend: auto
   num_workers: 4
+  min_workers: 0
+  max_workers: 8
+  prefetch_factor: 2
+  pin_memory: true
   validation_device: cuda
   teacher_device: cuda
   adaptive_resources: false
   gpu_prefetch: false
-  learning_rate: 0.00008
-  warmup_steps: 4000
+  learning_rate: 0.00015
+  warmup_steps: 2500
   max_steps: 100000
   precision: bf16
   # 20k 前沿固定 100k 参考缓降，此后每 5k 乘 0.8；延长终点不重排 LR。
@@ -126,16 +137,17 @@ training:
   optimizer_cls: modules.optimizer.muon.Muon_AdamW
   muon_args: {weight_decay: 0.1, momentum: 0.95, nesterov: true, ns_steps: 5}
   adamw_args: {weight_decay: 0.0, fused: true}
-  prepared_dir: artifacts/data
+  prepared_dir: artifacts/data/pretrain
   output_dir: artifacts/checkpoints/variance/pretrain
   # 永久点与最近提交取并集，重叠点只保存同一份文件。
   permanent_ckpt_start: 10000
   permanent_ckpt_interval: 10000
   keep_checkpoints: 5
-  waveform_samples: 1
+  # 两条不同有效乐句分别承担 coupled 波形与八步终点监督；B=1 时安全裁剪。
+  waveform_samples: 2
   waveform_min_seconds: 0.5
   waveform_max_seconds: 1.0
-  flow_endpoint_samples: 1
+  flow_endpoint_samples: 2
 
 # G：最长36秒原句 + 最多4秒前窗与0.30秒SP，训练帧预算仍独立校验。
 data:

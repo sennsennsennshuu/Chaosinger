@@ -1,6 +1,6 @@
 """真实原录音/原CSV -> artifacts门禁双根 -> RMVPE/ORT -> 双data回归。
 
-只读取共享helper固定的三条完整原录音；两条原谱用于特征门禁，中文用于真实ASR，
+只显式读取已获授权的两条来源以构造可审计门禁；正式 data 两根保持空目录，
 不以旧库为默认数据源，不读取旧 features/analysis，不训练、不访问云端。
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ def _real_source_fixture():
     """从共用 helper 取日文与 Myun 原谱，不复制额外 WAV、不读取任何 v2 文件。"""
     receipt = prepare_original_fixtures()
     root = FIXTURE_ROOT
-    full_items = [item for item in receipt['items'] if item['track'] == 'full_label']
+    full_items = [item for item in receipt['items'] if item['track'] == 'full_lebel']
     policy_config = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
     origin = root / 'origin.json'
     entries = []
@@ -66,11 +66,10 @@ def _real_source_fixture():
                       'assumption': '仅保留选定原录音分组，不声称已核验歌曲身份'},
             'source_identity': {'file': origin.as_posix(), 'sha256': sha256_file(origin)}})
     config = {'schema_version': 3, 'test_only': True,
-        'preprocessing': {'vr_device': 'cpu'},
         **{k: policy_config[k] for k in ('dictionaries', 'global_phonemes', 'merged_phoneme_groups',
                                         'stage_label_modes', 'quality_tiers') if k in policy_config},
-        'data_roots': {'full_label': (root / 'full_label').as_posix(),
-                       'auto_vocal2midi2': (root / 'no_label').as_posix()},
+        'data_roots': {'full_label': (root / 'full_lebel').as_posix(),
+                       'auto_vocal2midi2': (root / 'no_lebel').as_posix()},
         'datasets': entries}
     config_file = root / 'datasets.yaml'
     _write_if_changed(config_file, yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode('utf-8'))
@@ -81,6 +80,7 @@ def _real_source_fixture():
               'languages': {name: index for index, name in enumerate(sorted(policy['phonemes_by_language']))}}
     tables.update(vocabulary=vocabulary, **phoneme_metadata(vocabulary, policy['global_phonemes'],
         policy['merged_phoneme_groups'], policy['dictionary_sha256']))
+    # 只读固定副本；实时源由其它会话整理，strict/frozen策略由统一guard负责。
     return config_file.as_posix(), tables, [Path(item['copied_audio']) for item in full_items], full_items
 
 
@@ -91,22 +91,16 @@ def _prepared_real_gate():
     import torch
     torch.set_num_threads(2)
     config, tables, inputs, origins = _real_source_fixture()
-    fixture_before = verify_original_fixtures()
     before = {str(path): (sha256_file(path), path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ctime_ns) for path in inputs}
-    analyzer, rmvpe = V3Analyzer(cpu_threads=2), RMVPEExtractor(device='cpu', cpu_threads=2)
+    analyzer, rmvpe = V3Analyzer(cpu_threads=2), RMVPEExtractor(cpu_threads=2)
     start = time.monotonic()
     result = prepare_registered(config, stage='pretrain', output_dir=GATE_ROOT,
         tables=tables, limit=2, analyzer=analyzer, rmvpe_extractor=rmvpe)
     after = {str(path): (sha256_file(path), path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ctime_ns) for path in inputs}
     if before != after:
-        raise AssertionError('实际测试副本SHA/文件身份发生变化')
-    fixture_after = verify_original_fixtures()
+        raise AssertionError('原始录音文件身份发生变化')
     return {'result': result, 'config': config, 'tables': tables, 'origins': origins,
-        'inputs': before, 'fixture': fixture_after,
-        'historical_source_metadata': [
-            {key: item[key] for key in ('role', 'source_audio', 'source_csv', 'source_identity', 'csv_identity')}
-            for item in fixture_before['items']],
-        'analyzer': analyzer, 'rmvpe': rmvpe, 'elapsed_seconds': time.monotonic() - start}
+        'inputs': before, 'analyzer': analyzer, 'rmvpe': rmvpe, 'elapsed_seconds': time.monotonic() - start}
 
 
 class TestV3PreprocessingRealONNX(unittest.TestCase):
@@ -168,9 +162,8 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         # 固定CPU门禁不覆盖正式GPU配置；沿用新默认llama_runtime定位。
         defaults = {**main_config['auto_labeling'], 'device': 'cpu'}
         document = {'schema_version': 3, 'test_only': True,
-        'preprocessing': {'vr_device': 'cpu'},
-            'data_roots': {'full_label': (root / 'full_label').as_posix(),
-                           'auto_vocal2midi2': (root / 'no_label').as_posix()},
+            'data_roots': {'full_label': (root / 'full_lebel').as_posix(),
+                           'auto_vocal2midi2': (root / 'no_lebel').as_posix()},
             'auto_labeling': defaults,
             **{k: main_config[k] for k in ('dictionaries', 'global_phonemes', 'merged_phoneme_groups',
                                           'stage_label_modes', 'quality_tiers') if k in main_config},
@@ -223,10 +216,7 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         coverage = audit_supervision(result['manifest'])
         _atomic_write(PROJECT_ROOT / out / 'gate_report.json', (canonical_json({
             'schema_version': 3, 'status': 'passed', 'manifest': result['manifest'],
-            'scope': gate['fixture']['scope'], 'fixture_mode': gate['fixture']['fixture_mode'],
-            'input_scope': 'immutable_test_copies', 'input_copies_unchanged': True,
-            'external_source_updates': verify_original_fixtures()['external_source_updates'],
-            'pipeline_scope': 'formal_prepare_registered_true_full_and_auto_tracks_true_rmvpe_onnx_no_training',
+            'scope': 'formal_prepare_registered_true_full_and_auto_tracks_true_rmvpe_onnx_no_training',
             'config': _relative(path), 'auto_report': out + '/auto_labels/opencpop/report.json',
             'auto_binding': auto_report['binding'], 'reader_identity': FrozenFeatureReader(result['manifest'], require_core_support=False).identity,
             'original_full_audio': original, 'original_auto_audio': raw,
@@ -307,13 +297,8 @@ class TestV3PreprocessingRealONNX(unittest.TestCase):
         except ValueError as error:
             core = {'passed': False, 'reason': str(error), 'small_sample_only': True}
         verify_original_fixtures()
-        report = {'schema_version': 3, 'date': '2026-12-09', 'status': 'passed',
-            'scope': gate['fixture']['scope'], 'fixture_mode': gate['fixture']['fixture_mode'],
-            'input_scope': 'immutable_test_copies', 'input_copies_unchanged': True,
-            'external_source_updates': verify_original_fixtures()['external_source_updates'],
-            'historical_source_metadata': gate['historical_source_metadata'],
-            'origin_sha256': gate['fixture']['origin_sha256'],
-            'pipeline_scope': 'explicit_original_audio_copies_under_artifacts_true_rmvpe_onnx_no_training',
+        report = {'schema_version': 3, 'date': '2026-12-08', 'status': 'passed',
+            'scope': 'explicit_original_audio_copies_under_artifacts_true_rmvpe_onnx_no_training',
             'manifest': path, 'reader_identity': FrozenFeatureReader(path, require_core_support=False).identity,
             'inputs_unchanged': True, 'input_file_identities': gate['inputs'], 'origins': gate['origins'],
             'items': summaries, 'resume': resumed, 'supervision_coverage': coverage, 'core_support_gate': core,

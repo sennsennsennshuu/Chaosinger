@@ -29,12 +29,12 @@ class TrainingRealCacheTests(unittest.TestCase):
             owned=FrozenFeatureReader(manifest,verify=True,require_core_support=False)
             self.addCleanup(owned.close)
             return Trainer(config,manifest,engineering=True,feature_reader=owned)
-        # 必须绑定当前 v3 共用原音回执，不能把其它工程/旧缓存伪装成本轮v3真实门禁。
+        # 必须绑定当前 flash 共用原音回执，不能把其它工程/旧缓存伪装成本轮真实门禁。
         source_records=[entry.get('source_record', {}) for entry in reader.entries]
         expected_origin=(FIXTURE_ROOT/'origin.json').as_posix()
         if not source_records or any(
                 (record.get('source_identity') or {}).get('file')!=expected_origin for record in source_records):
-            raise ValueError('真实训练门禁只接受统一 test_only 原音回执绑定的当前 v3 缓存')
+            raise ValueError('真实训练门禁只接受统一 test_only 原音回执绑定的当前 flash 缓存')
         before=file_sha256(PROJECT_ROOT/manifest)
         ROOT.mkdir(parents=True,exist_ok=True)
         temporary=tempfile.TemporaryDirectory(prefix='real_',dir=ROOT)
@@ -65,17 +65,12 @@ class TrainingRealCacheTests(unittest.TestCase):
                 'next_update_bitwise_equal':True,'tables':{key:len(actual['tables'][key]) for key in ('vocabulary','speakers','languages')},
                 'vocab_size':actual['tables']['vocab_size']}
         self.assertEqual(before,file_sha256(PROJECT_ROOT/manifest))
-        fixture_audit = verify_original_fixtures()
+        verify_original_fixtures()
         atomic_json(PROJECT_ROOT/ROOT/'real_report.json',{'schema_version':3,'passed':True,
             'manifest':manifest,'manifest_sha256':before,'reader_identity':reader.identity,
             'num_frames':reader.manifest['num_frames'],'num_items':reader.manifest['num_items'],
             'dataset_stage':reader.manifest['dataset_stage'],'producer_binding':reader.manifest['binding_sha256'],
-            'test_input_copies_modified':False,
-            'fixture_mode':fixture_audit['fixture_mode'],'input_scope':'immutable_test_copies',
-            'scope':fixture_audit['scope'],
-            'external_source_updates':fixture_audit['external_source_updates'],
-            'origin_sha256':fixture_audit['origin_sha256'],
-            'formal_model_training':False,'tasks':reports})
+            'raw_inputs_modified':False,'formal_model_training':False,'tasks':reports})
 
 
 if __name__=='__main__':unittest.main()

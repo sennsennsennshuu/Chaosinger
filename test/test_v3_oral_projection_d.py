@@ -1,7 +1,7 @@
 """SPEC D 专项：相对唇口投影、真实 ACO 增益图及无歧义前端别名。
 
 所有小模型/可控描述子只用于机制与反例门禁，不能冒充真实器官标定或
-正式 1.195B 学习效果。测试不下载模型、不访问云端、不启动正式训练。
+正式 384d 学习效果。测试不下载模型、不访问云端、不启动正式训练。
 """
 from __future__ import annotations
 
@@ -369,6 +369,43 @@ class GainDecouplingDTests(unittest.TestCase):
         out['oral_gain']['mel'].sum().backward()
         self.assertTrue(torch.isfinite(model.mel.weight.grad).all())
 
+    def test_batch_48_gain_checkpoint_preserves_rng_and_gradients(self):
+        """B=48 覆盖 FP32/BF16 SDPA 和增益非重入重算，反向前后 RNG 必须相同。"""
+        from torch.nn import functional as functional
+
+        self.config.model.dropout = self.config.model.drop_path_rate = .1
+        batch = {name: value.repeat(24, *([1] * (value.ndim - 1)))
+            for name, value in self.batch.items()}
+        attention = functional.scaled_dot_product_attention
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                model = AcousticSinger(self.config, 5, 2, 1).train()
+                with patch('torch.nn.functional.scaled_dot_product_attention', wraps=attention) as sdpa:
+                    with torch.autocast('cpu', dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
+                        out = model(batch)
+                        loss = oral_gain_decoupling_loss(out, batch)
+                    self.assertIn('oral_gain', out)
+                    self.assertEqual(tuple(out['oral_gain']['state'].shape), (48, 16, 32))
+                    self.assertEqual(tuple(out['oral_gain']['weight'].shape), (48, 16))
+                    self.assertTrue((out['oral_gain']['weight'] > 0).any())
+                    rng = torch.get_rng_state().clone()
+                    self.assertGreater(loss.item(), 0.)
+                    loss.backward()
+                    # 同时核验 checkpoint 重算后的 Q/K/V 仍使用调用时的 autocast 精度。
+                    self.assertGreater(sdpa.call_count, 0)
+                    self.assertTrue(all(call.args[0].dtype == dtype for call in sdpa.call_args_list))
+                    self.assertTrue(all(call.args[0].shape[0] == 48 for call in sdpa.call_args_list))
+                self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+                gradient = model.mel.weight.grad
+                self.assertIsNotNone(gradient)
+                self.assertTrue(torch.isfinite(gradient).all())
+                self.assertGreater(gradient.abs().sum().item(), 0.)
+                film_gradients = [parameter.grad for name, parameter in model.named_parameters()
+                    if 'modulation' in name and parameter.grad is not None]
+                self.assertTrue(film_gradients)
+                self.assertTrue(all(torch.isfinite(gradient).all() for gradient in film_gradients))
+                self.assertGreater(sum(gradient.abs().sum().item() for gradient in film_gradients), 0.)
+
     def test_eval_has_no_random_gain_no_rng_consumption_and_exact_original_output(self):
         model = AcousticSinger(self.config, 5, 2, 1).eval()
         before = torch.get_rng_state().clone()
@@ -407,16 +444,16 @@ class GainDecouplingDTests(unittest.TestCase):
             self.assertEqual(loss.item(), 0.)
             self.assertTrue(torch.equal(prediction.grad, torch.zeros_like(prediction)))
 
-    def test_formal_config_and_parameter_counts_remain_independent_768_ffn4(self):
+    def test_formal_config_and_parameter_counts_remain_independent_384_ffn4(self):
         config = load_config('configs/acoustic.yaml')
-        self.assertEqual((config.model.hidden_size, config.model.ffn_multiplier), (768, 4))
+        self.assertEqual((config.model.hidden_size, config.model.ffn_multiplier), (384, 4))
         self.assertEqual(config.loss.oral_gain_decoupling, .05)
         self.assertEqual(config.training.oral_gain_probability, .25)
         with torch.device('meta'):
             variance = VarianceSinger(config, 500, 20, 3)
             acoustic = AcousticSinger(config, 500, 20, 3)
-        self.assertEqual(sum(p.numel() for p in variance.parameters()), 588776525)
-        self.assertEqual(sum(p.numel() for p in acoustic.parameters()), 605877784)
+        self.assertEqual(sum(p.numel() for p in variance.parameters()), 124830029)
+        self.assertEqual(sum(p.numel() for p in acoustic.parameters()), 129226648)
 
     def test_invalid_gain_config_is_rejected(self):
         for key, value in (('oral_gain_probability', 1.1), ('oral_gain_probability', -.1),

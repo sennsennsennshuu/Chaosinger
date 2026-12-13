@@ -36,7 +36,7 @@ def math_sources():
 
 
 def replay(task):
-    """用真实768d模型在CPU逐输出比较；随机结构结果不代表已训练权重或音质。"""
+    """用真实384d模型在CPU逐输出比较；随机结构结果不代表已训练权重或音质。"""
     before = math_sources()
     # 包目录来自正式交付回执；新合同可独立导出到新目录，不能重放旧<PAD>图。
     delivery = read_json(PROJECT_ROOT/'artifacts/v3_gates/onnx_production.json')

@@ -18,7 +18,7 @@ from uuid import uuid4
 
 
 # 上传器和独立解包入口共用此用户确认的固定根，禁止调用参数切到旧项目。
-REMOTE_ROOT = '/root/autodl-tmp/Chaosinger-v3'
+REMOTE_ROOT = '/root/autodl-tmp/Chaosinger-v3-flash'
 PROTECTED_PATHS = ('data/full_label', 'checkpoints', 'env')
 UPLOAD_NAME = re.compile(r'artifacts/sync/(?P<source>[0-9a-f]{16})\.(?P<nonce>[0-9a-f]{32})\.tar\.gz')
 # 只列真实旧版门禁的固定路径；不含384d专用回执、任何日志、baseline或图包内manifest。
@@ -244,7 +244,7 @@ def remove_obsolete_flash_state(root, expected):
     所有待删项先形成内容快照；执行前再次检查独立文件身份，避免覆盖其它worker新结果。
     """
     root = Path(root).absolute()
-    configs = {'configs/' + name for name in ('base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml', 'cloud.yaml')}
+    configs = {'configs/' + name for name in ('base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml')}
     acceptance = 'artifacts/v3_gates/local_acceptance.json'
     if not isinstance(expected, dict) or not configs <= expected.keys() or acceptance not in expected:
         raise ValueError('flash清理必须先提供四份配置与新验收回执的完整同步清单')
@@ -266,7 +266,7 @@ def remove_obsolete_flash_state(root, expected):
     # 未授权的额外配置必须在任何删除之前报错，不能删完证据再发现配置不合法。
     allowed = {PurePosixPath(name).name for name in configs}
     actual = {path.name for path in (root / 'configs').glob('*.yaml')}
-    if actual != allowed:
+    if actual - {'cloud.yaml'} != allowed or 'configs/cloud.yaml' in expected:
         raise ValueError('云端configs存在非正式YAML或清单冲突，未删除任何状态：' + str(sorted(actual)))
     obsolete, retained = [], []
     for name in ('configs/cloud.yaml', *LEGACY_FLASH_RECEIPTS):

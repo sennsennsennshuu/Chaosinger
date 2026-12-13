@@ -67,6 +67,114 @@ class TestV3PreprocessingRegistry(unittest.TestCase):
         self.save()
         return entry
 
+    def test_track_defaults_and_stage_modes_select_both_then_full_only(self):
+        """省略注册归属时，完整标签双阶段/标准质量，自动标签仅预训练/标准质量。"""
+        full = self.corpus(name='labelled')
+        auto = self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'])
+        for entry in (full, auto):
+            entry.pop('stages')
+            entry.pop('quality_tier')
+        registry = scan_registry(self.save())
+        self.assertEqual(registry['stage_label_modes'],
+            {'pretrain': ['full_label', 'auto_vocal2midi2'], 'finetune': ['full_label']})
+        self.assertEqual({r['label_mode'] for r in select_registered(registry, stage='pretrain')},
+                         {'full_label', 'auto_vocal2midi2'})
+        fine = select_registered(registry, stage='finetune')
+        self.assertEqual([r['dataset_name'] for r in fine], ['labelled'])
+        rows = {r['dataset_name']: r for r in registry['datasets']}
+        self.assertEqual(rows['labelled']['stages'], ['pretrain', 'finetune'])
+        self.assertEqual(rows['labelled']['quality_tier'], 'standard')
+        self.assertEqual(rows['audio_only']['stages'], ['pretrain'])
+        self.assertEqual(rows['audio_only']['quality_tier'], 'standard')
+
+    def test_sidecar_defaults_follow_label_mode(self):
+        for mode, root in (('full_label', self.full), ('auto_vocal2midi2', self.no)):
+            with self.subTest(mode=mode):
+                child = root / mode
+                child.mkdir()
+                (child / 'dataset.yaml').write_text(yaml.safe_dump({
+                    'dataset_name': mode, 'label_mode': mode, 'speaker': 'explicit', 'language': 'ja'}),
+                    encoding='utf-8')
+        registry = scan_registry(self.save())
+        self.assertEqual(len(select_registered(registry, stage='pretrain')), 2)
+        self.assertEqual([r['dataset_name'] for r in select_registered(registry, stage='finetune')], ['full_label'])
+
+    def test_stage_modes_are_validated_and_bound_into_registry_hash(self):
+        self.corpus(stages=['pretrain'])
+        first = scan_registry(self.save())
+        self.config['stage_label_modes'] = {'pretrain': ['full_label'], 'finetune': ['full_label']}
+        second = scan_registry(self.save())
+        self.assertNotEqual(first['registry_sha256'], second['registry_sha256'])
+        self.assertEqual(second['stage_label_modes']['pretrain'], ['full_label'])
+        invalid = [None, {}, {'pretrain': ['full_label']},
+            {'pretrain': [], 'finetune': ['full_label']},
+            {'pretrain': ['full_label', 'full_label'], 'finetune': ['full_label']},
+            {'pretrain': ['unknown'], 'finetune': ['full_label']},
+            {'pretrain': [['full_label']], 'finetune': ['full_label']},
+            {'pretrain': ['full_label'], 'finetune': ['auto_vocal2midi2']},
+            {'pretrain': ['full_label'], 'finetune': ['full_label', 'auto_vocal2midi2']}]
+        for modes in invalid:
+            with self.subTest(modes=modes):
+                self.config['stage_label_modes'] = modes
+                with self.assertRaisesRegex(ValueError, 'stage_label_modes'):
+                    scan_registry(self.save())
+
+    def test_formal_stage_modes_and_declared_full_registrations(self):
+        from preprocessing.dataset_registry import _read_config, _registration_entry
+        document, _ = _read_config('configs/dataset.yaml')
+        self.assertEqual(document['stage_label_modes'],
+            {'pretrain': ['full_label', 'auto_vocal2midi2'], 'finetune': ['full_label']})
+        resolved = [_registration_entry(r, document.get('registration_templates', {}), document['data_roots'])
+                    for r in document['datasets']]
+        full = [r for r in resolved if r['label_mode'] == 'full_label']
+        # 登记数量随用户新增语料变化；仍逐项核验当前声明没有被丢弃、重复或
+        # 混为无标签轨，并继续检查正式阶段与质量规则，不能只把19换成新常数。
+        declared_full = [r for r in document['datasets'] if r['label_mode'] == 'full_label']
+        self.assertEqual(len(full), len(declared_full))
+        # 发布模板为空时仍用独立示例核验完整标注默认许可，不能把空表当作已注册。
+        probe = _registration_entry({'raw_data_dir': 'data/full_label/Example/raw',
+            'label_mode': 'full_label', 'speaker': 'voice', 'language': 'zh'}, {}, document['data_roots'])
+        self.assertEqual((probe['stages'], probe['quality_tier']), (['pretrain', 'finetune'], 'standard'))
+        # 同一数据集可按语种/歌手分多条注册，唯一性使用正式注册名而非目录名。
+        self.assertEqual(len({r.get('name', r['dataset_name']) for r in full}), len(full))
+        self.assertEqual([(r['speaker'], r['language'], r.get('spk_id')) for r in full],
+            [(r['speaker'], r['language'], r.get('spk_id')) for r in declared_full])
+        for raw, row in zip(declared_full, full, strict=True):
+            self.assertEqual(row['stages'], raw.get('stages', ['pretrain', 'finetune']))
+            self.assertEqual(row['quality_tier'], raw.get('quality_tier', 'standard'))
+        # 用真实空 data 根校验正式策略，禁止通过 test_only 绕过固定轨道顺序。
+        self.config.pop('test_only')
+        self.config['data_roots'] = {'full_label': 'data/full_label', 'auto_vocal2midi2': 'data/no_label'}
+        for modes in ({'pretrain': ['full_label'], 'finetune': ['full_label']},
+                      {'pretrain': ['auto_vocal2midi2', 'full_label'], 'finetune': ['full_label']}):
+            self.config['stage_label_modes'] = modes
+            with self.subTest(modes=modes), self.assertRaisesRegex(ValueError, 'stage_label_modes'):
+                scan_registry(self.save())
+
+    def test_auto_is_rejected_before_selection_including_absent_and_sidecar(self):
+        from preprocessing.dataset_registry import _read_config
+        identity = {'dataset_name': 'unlabelled', 'label_mode': 'auto_vocal2midi2',
+                    'stages': ['pretrain', 'finetune'], 'quality_tier': 'high',
+                    'speaker': 'explicit', 'language': 'ja'}
+        with self.assertRaisesRegex(ValueError, 'full_label'):
+            validate_sample_identity(identity)
+        self.config['datasets'] = [identity]
+        with self.assertRaisesRegex(ValueError, 'full_label'):
+            _read_config(self.save())
+        self.config['datasets'] = []
+        child = self.no / 'unlabelled'
+        child.mkdir()
+        (child / 'dataset.yaml').write_text(yaml.safe_dump(identity), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'full_label'):
+            scan_registry(self.save())
+
+    def test_selection_enforces_modes_in_addition_to_quality_and_stages(self):
+        self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='high')
+        self.config['stage_label_modes'] = {'pretrain': ['full_label'], 'finetune': ['full_label']}
+        registry = scan_registry(self.save())
+        with self.assertRaises(EmptyStageError):
+            select_registered(registry, stage='pretrain')
+
     def test_inline_languages_use_the_declared_phone_dictionary(self):
         # 不依赖外部模型，实际读入 CSV 并走正式的语种、音素字典和对齐流程。
         root = self.full / 'mixed'

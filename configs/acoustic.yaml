@@ -1,4 +1,5 @@
-# ACO 正式主力档；真实八步终点与微观头共同接收冻结声码器 VJP。
+# ACO 唯一正式 384d：继承 base 的 6-3-12-6 独立层与预训练日程。
+# 真实八步终点与微观头共同接收冻结声码器 VJP，source_filter_revision 固定为 3。
 base_config: [configs/base.yaml]
 task: acoustic
 training:

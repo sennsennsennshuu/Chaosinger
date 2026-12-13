@@ -50,6 +50,8 @@ def small_config(output, task='variance'):
     t.max_steps = 6
     t.max_batch_size = 1
     t.max_batch_frames = 4096
+    # 故意保留 B=1；正式默认的 K=2 必须在集成入口安全裁剪，不能退回单条配置。
+    t.waveform_samples = t.flow_endpoint_samples = 2
     t.num_workers = 0
     t.pin_memory = False
     t.tensorboard = False
@@ -175,6 +177,76 @@ class TrainingIntegrationTests(unittest.TestCase):
             self.assertTrue(any(name.startswith(prefix) and not torch.equal(value, expected['ema'][name])
                 for name,value in expected['model'].items() if value.is_floating_point()),prefix)
 
+    def test_multisample_coupled_large_budget_accumulation_resume_is_bitwise_exact(self):
+        """真实小 ACO/PC-NSF 覆盖 K=2、48/50000 预算、跨 epoch 累积和严格恢复。"""
+        from training.waveform_training import choose_windows
+
+        configs = [small_config(self.root / name, 'acoustic')
+            for name in ('multi_aco_baseline', 'multi_aco_resumed')]
+        for config in configs:
+            config.training.variance_checkpoint = self.parent
+            config.training.max_batch_size = 48
+            config.training.max_batch_frames = 50000
+            config.training.oral_gain_probability = 1.
+            config.loss.waveform_start_step = config.loss.flow_endpoint_start_step = 0
+            config.loss.waveform_warmup_steps = config.loss.flow_endpoint_warmup_steps = 1
+        baseline_plan, resumed_plan = [], []
+
+        def recorder(records):
+            def choose(mask, config, step, *, samples, rank=0, sample_sequence=0, phrase_mask=None):
+                plan = choose_windows(mask, config, step, samples=samples, rank=rank,
+                        sample_sequence=sample_sequence, phrase_mask=phrase_mask)
+                self.assertEqual(len(plan), 2)
+                self.assertEqual(len({index for index, _, _ in plan}), 2)
+                records.append((step, rank, sample_sequence, tuple(plan)))
+                return plan
+            return choose
+
+        with patch('training.waveform_training.choose_windows', side_effect=recorder(baseline_plan)):
+            baseline = fixture_trainer(configs[0], self.manifest, engineering=True)
+            baseline.run(steps=3)
+        with patch('training.waveform_training.choose_windows', side_effect=recorder(resumed_plan)):
+            first = fixture_trainer(configs[1], self.manifest, engineering=True)
+            first.run(steps=2)
+            resumed = fixture_trainer(configs[1], self.manifest, engineering=True)
+            self.assertEqual((resumed.step, resumed.microbatch), (2, 4))
+            resumed.run(steps=1)
+        self.assertEqual(len(baseline_plan), 6)
+        self.assertEqual([entry[2] for entry in baseline_plan], list(range(6)))
+        self.assertEqual(baseline_plan, resumed_plan)
+        expected = read_checkpoint(configs[0].training.output_dir + '/latest.json')
+        actual = read_checkpoint(configs[1].training.output_dir + '/latest.json')
+        for key in ('model', 'optimizer', 'ema', 'ema_updates', 'schedule', 'step', 'microbatch', 'rank_states'):
+            tree_equal(self, expected[key], actual[key], key)
+
+    def test_runner_rejects_non_positive_or_non_integer_coupled_counts(self):
+        """工程入口也严格拒绝 bool/浮点数，且失败不能遗留运行目录或独占锁。"""
+        for name in ('waveform_samples', 'flow_endpoint_samples'):
+            for position, value in enumerate((0, -1, True, 1., '2', None)):
+                config = small_config(self.root / f'invalid_{name}_{position}')
+                setattr(config.training, name, value)
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name + '.*正整数'):
+                    fixture_trainer(config, self.manifest, engineering=True)
+                self.assertFalse(Path(config.training.output_dir).exists())
+
+    def test_training_gate_retains_external_data_boolean_contract(self):
+        """序列化覆盖由 preflight 签发；训练端保留 external_data 布尔键的严格校验。"""
+        from training.runner import require_training_gates
+
+        gate_path = self.root / 'serialization_gate.json'
+        names = ('unit', 'waveform_gradient', 'onnx_cpu', 'onnx_cuda', 'external_data', 'rmvpe', 'auto_label')
+        gate = {'schema_version': 3, 'passed': True, 'source_identity': 'fixture_identity',
+            'gates': dict.fromkeys(names, True)}
+        with patch('training.runner.artifact_path', return_value=gate_path), \
+                patch('training.runner.source_identity', return_value='fixture_identity'):
+            atomic_json(gate_path, gate)
+            self.assertEqual(require_training_gates(), gate)
+            for value in (False, None, 1, 'true'):
+                gate['gates']['external_data'] = value
+                atomic_json(gate_path, gate)
+                with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, 'external_data'):
+                    require_training_gates()
+
     def test_save_rejects_uncommitted_accumulation(self):
         c=small_config(self.root/'partial')
         trainer=fixture_trainer(c,self.manifest,engineering=True)
@@ -212,7 +284,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             saved=read_checkpoint(self.parent)
             self.assertEqual((trainer.step,trainer.microbatch,trainer.ema_updates),(0,0,0))
             self.assertEqual(trainer.optimizer.state_dict()['chain']['completed_steps'],0)
-            self.assertEqual((c.training.learning_rate,c.training.warmup_steps),(3e-5,500))
+            self.assertEqual((c.training.learning_rate,c.training.warmup_steps),(5e-5,400))
             torch.testing.assert_close(trainer.model.speaker.weight[1].cpu(),saved['ema']['speaker.weight'][0],rtol=0,atol=0)
             self.assertEqual(trainer.initialization['added_speakers'],['new_singer'])
             self.assertEqual(trainer.sampler.state_dict()['consumed_batches'],0)
@@ -398,6 +470,74 @@ class TrainingIntegrationTests(unittest.TestCase):
 
 
 
+    def test_preview_and_validation_use_audio_mask_phase_and_no_counts_collective(self):
+        """完整谱面 ODE 保留上下文，监督窗/halo 使用 audio mask；验证不进入计数 collective。"""
+        from types import SimpleNamespace
+        from modules.neural.split import AcousticSinger
+        from modules.neural.acoustic_waveform import FrozenVocoder, render_acoustic_waveform
+        from training.waveform_training import coupled_waveform_objectives, audio_visible_mask, choose_window, window_context
+        from test.test_v3_coupled_endpoint import enabled_config, example
+
+        config = enabled_config()
+        config.model.hidden_size, config.model.num_heads = 16, 2
+        config.model.encoder_layers = config.model.state_layers = 1
+        config.model.phonator_layers = config.model.flow_layers = 1
+        config.model.dropout = config.model.drop_path_rate = 0.
+        config.training.tensorboard_media_interval = 1
+        config.training.num_valid_plots = 1
+        config.training.val_with_vocoder = True
+        model = AcousticSinger(config, 8, 1, 1).cpu().eval()
+        vocoder = FrozenVocoder(Path(config.vocoder_checkpoint)).cpu()
+        batch = example(config, frames=240)
+        batch['audio_frame_mask'] = batch['frame_mask'].clone()
+        batch['audio_frame_mask'][:, 92:100] = False
+        batch['audio_frame_mask'][:, 220:] = False
+        # 末尾缺音频但有谱面，完整相位必须保留这一段 F0 扫频边界条件。
+        batch['f0'][:, 220:] = 330.
+        visible = audio_visible_mask(batch)
+        owner = object.__new__(Trainer)
+        owner.config, owner.rank, owner.step, owner.microbatch = config, 0, 5, 11
+        owner.distributed = True
+        previews = []
+        owner.monitor = SimpleNamespace(preview=lambda *args, **kwargs: previews.append(kwargs))
+        with torch.no_grad():
+            output = model(batch)
+        _, start, end = choose_window(visible, config, owner.step,
+            sample_sequence=owner.microbatch, phrase_mask=batch['frame_mask'])
+        first, last = window_context(visible[0], start, end)
+        expected_phase = vocoder.generator.source_phase(output['f0'].float())[:, :,
+            first * vocoder.generator.upp:last * vocoder.generator.upp]
+        phase_calls = []
+
+        def render(*args, **kwargs):
+            torch.testing.assert_close(kwargs['phase'], expected_phase, atol=0, rtol=0)
+            self.assertTrue(args[6].all())
+            self.assertTrue((args[5] <= args[6]).all())
+            phase_calls.append(kwargs['phase'])
+            return render_acoustic_waveform(*args, **kwargs)
+
+        with torch.no_grad(), patch.object(model.flow, 'endpoint', wraps=model.flow.endpoint) as endpoint, \
+                patch('training.runner.render_acoustic_waveform', side_effect=render):
+            owner._preview(model, vocoder, output, batch, 0)
+        # G：末端无音频的 20 帧仍是模型可见谱面，八步积分必须保留完整 240 帧。
+        # 音频 mask 只限制监督窗与声码器 halo，不能拿它裁掉真实模型上下文。
+        torch.testing.assert_close(endpoint.call_args.args[3], batch['frame_mask'], atol=0, rtol=0)
+        self.assertEqual(endpoint.call_args.args[0].shape[1], 240)
+        self.assertTrue(visible[0, first:last].all())
+        self.assertLessEqual(last, 220)
+        self.assertEqual(len(phase_calls), 2)
+        self.assertEqual(len(previews), 1)
+        # 外层验证的 _agree 仍由所有 rank 参与；这里只禁止目标内部额外 collective。
+        owner.vocoder = vocoder
+        with patch('torch.distributed.all_reduce', side_effect=AssertionError('validation called counts collective')), \
+                patch('training.runner.supervised_objectives', return_value={'total': output['mel'].sum() * 0}), \
+                patch('training.runner.coupled_waveform_objectives', wraps=coupled_waveform_objectives) as coupled:
+            with torch.no_grad():
+                terms = owner._objectives(model, output, batch, validation=True)
+        self.assertFalse(coupled.call_args.kwargs['distributed'])
+        self.assertEqual(coupled.call_args.kwargs['sample_sequence'], 11)
+        self.assertTrue(torch.isfinite(terms['total']))
+
     def test_latest_teacher_binds_actual_pt_and_checks_accepted_sha(self):
         from utils.checkpoint import resolve_checkpoint_reference
         source=read_checkpoint(self.parent)
@@ -413,7 +553,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             self.assertEqual(trainer.teacher_identity['sha256'],digest)
             self.assertEqual(trainer.teacher_identity['path'],weights.as_posix())
             self.assertNotEqual(digest,file_sha256(latest))
-            # 此处只隔离正式768配置构造；验收路径/SHA/真实小VAR加载按正式分支执行。
+            # 此处只隔离正式384配置构造；验收路径/SHA/真实小VAR加载按正式分支执行。
             trainer.engineering=False
             with patch('training.runner.config_from_dict',return_value=deepcopy(self.parent_config)):
                 trainer._load_teacher()
@@ -542,7 +682,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             try:
                 expected_output=(PROJECT_ROOT/stage_root/'finetune').resolve()
                 self.assertEqual(fresh.training.dataset_stage,'finetune')
-                self.assertEqual((fresh.training.learning_rate,fresh.training.warmup_steps),(3e-5,500))
+                self.assertEqual((fresh.training.learning_rate,fresh.training.warmup_steps),(5e-5,400))
                 self.assertEqual(resumed.output,expected_output)
                 self.assertEqual(resumed.output,(PROJECT_ROOT/fresh.training.output_dir).resolve())
                 self.assertEqual(resumed.manager.output_dir.resolve(),expected_output)

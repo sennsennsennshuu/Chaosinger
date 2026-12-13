@@ -50,7 +50,7 @@ def _prepared_dir_for_stage(config, stage):
 def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target_speakers=None):
     """就地设置阶段并返回同一 Config；CLI 在 run_training 前调用此明确入口。
 
-    官方默认 output_dir/prepared_dir 随阶段切换；自定义目录优先。此函数不加载
+    output_dir 与 prepared_dir 的正式默认目录同时按阶段切换；显式自定义目录保留。此函数不加载
     模型、不写文件；是否首次初始化由 runner 根据 latest.json 严格决定。
     """
     if stage not in ('pretrain', 'finetune') or type(use_ema) is not bool:

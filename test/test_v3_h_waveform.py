@@ -433,6 +433,18 @@ class HWaveformTests(unittest.TestCase):
                 losses['total'].backward()
                 self.assertEqual(mel.grad.count_nonzero().item(), 0)
 
+    def test_flash_validation_short_fallback_preserves_internal_context(self):
+        # 内部连续音频 107 帧扣除两端各 32 帧后仅剩 43 帧。
+        # 验证可接受短中心窗，但不能把声码器所需的上下文重新当成监督样点。
+        config = Config(task='acoustic')
+        phrase = torch.ones(1, 150, dtype=torch.bool)
+        for width, expected in ((107, [(0, 48, 91)]), (64, [])):
+            visible = torch.zeros_like(phrase)
+            visible[:, 16:16 + width] = True
+            with self.subTest(width=width):
+                actual = choose_validation_windows(visible, config, 1, samples=1, phrase_mask=phrase)
+                self.assertEqual(actual, expected)
+
     def test_validation_support_only_counts_rendered_waveform_windows(self):
         # 两条短句都执行 Flow，只有被波形分支实际渲染的前缀才应计入支持量。
         config = Config(task='acoustic')

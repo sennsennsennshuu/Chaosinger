@@ -1,4 +1,4 @@
-"""唯一768d v3导出入口（对齐 v2 声库格式）；只写artifacts，随机结构验收必须显式声明。"""
+"""唯一384d v3导出入口（对齐 v2 声库格式）；只写artifacts，随机结构验收必须显式声明。"""
 from __future__ import annotations
 import argparse
 import json
@@ -31,8 +31,8 @@ def main(argv=None):
     parser.add_argument('--emb_name','--emb-name',dest='emb_name',action='append',
                         metavar='[PUBLIC=]NAME',
                         help='可重复：指定 .emb 文件名而不改声线编号；单声线可直接写文件名')
-    parser.add_argument('--external-data',action='store_true',help='强制外部权重；正式大图自动启用')
-    parser.add_argument('--validation-only',action='store_true',help='允许随机初始化768d检查点，仅作工程验收')
+    parser.add_argument('--external-data',action='store_true',help='强制外部权重侧车；正式384d默认单文件内联')
+    parser.add_argument('--validation-only',action='store_true',help='允许随机初始化384d检查点，仅作工程验收')
     args=parser.parse_args(argv)
     if args.steps is not None and args.steps < 1:
         parser.error('--steps 必须为正整数')

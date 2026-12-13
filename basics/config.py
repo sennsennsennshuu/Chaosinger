@@ -85,18 +85,20 @@ def _configuration_path(value: str | Path) -> Path:
 
 @dataclass
 class ModelConfig:
-    """唯一正式 768d 结构入口；小尺寸仅允许内部单元 fixture 显式构造。"""
-    hidden_size: int = 768
-    num_heads: int = 12
-    encoder_layers: int = 8
-    state_layers: int = 4
+    """唯一正式 384d / 6 头 / 27 层独立 FFN4 结构入口；小尺寸仅允许内部单元 fixture 显式构造。"""
+    # 每头仍为 64 维；深度变为 6+3+12+6，SwiGLU 仍采用独立 FFN4。
+    hidden_size: int = 384
+    num_heads: int = 6
+    encoder_layers: int = 6
+    state_layers: int = 3
     phonator_layers: int = 12
-    flow_layers: int = 8
+    flow_layers: int = 6
     ffn_multiplier: int = 4
     kernel_size: int = 15
     dropout: float = .1
     drop_path_rate: float = .1
     state_stride: int = 4
+    # flow_only 只重算八步积分，主干仍保留激活；布尔值保持原全开/全关含义。
     gradient_checkpointing: bool | str = True
     pitch_limit_cents: float = 1200.
     mel_mean: float = -5.
@@ -164,9 +166,9 @@ class TrainingConfig:
     device: str = 'cuda'
     precision: str = 'bf16'
     max_steps: int = 100000
-    learning_rate: float = 8.e-5
+    learning_rate: float = 1.5e-4
     min_learning_rate: float = 0.
-    warmup_steps: int = 4000
+    warmup_steps: int = 2500
     lr_scheduler: str = 'warmup_step'
     lr_decay_steps: int = 5000
     lr_decay_gamma: float = .8
@@ -179,9 +181,10 @@ class TrainingConfig:
     adamw_args: dict[str, Any] = field(default_factory=lambda: {'weight_decay': 0.})
     grad_clip: float = 1.
     accumulate_grad_batches: int = 1
-    max_batch_frames: int = 12000
-    max_batch_size: int = 12
-    num_workers: int = 0
+    # 同时约束有效帧预算与句数；长句独占批次由采样器按实际可用样本裁剪。
+    max_batch_frames: int = 50000
+    max_batch_size: int = 48
+    num_workers: int = 4
     validate_every: int = 2000
     save_every: int = 1000
     log_every: int = 25
@@ -194,10 +197,10 @@ class TrainingConfig:
     val_with_vocoder: bool = True
     # 阶段与任务独立：同阶段完整恢复，pretrain→finetune 只继承权重。
     dataset_stage: str = 'pretrain'
-    pretrain_learning_rate: float = 8.e-5
-    pretrain_warmup_steps: int = 4000
-    finetune_learning_rate: float = 3.e-5
-    finetune_warmup_steps: int = 500
+    pretrain_learning_rate: float = 1.5e-4
+    pretrain_warmup_steps: int = 2500
+    finetune_learning_rate: float = 5.e-5
+    finetune_warmup_steps: int = 400
     init_checkpoint: str | None = None
     init_use_ema: bool = True
     target_speakers: list[str] = field(default_factory=list)
@@ -226,22 +229,23 @@ class TrainingConfig:
     compile_mode: str = 'default'
     float32_matmul_precision: str = 'high'
     output_dir: str = 'artifacts/checkpoints/variance'
-    prepared_dir: str = 'artifacts/data'
+    prepared_dir: str = 'artifacts/data/pretrain'
     variance_checkpoint: str | None = None
     acoustic_condition_mode: str = 'online'
     acoustic_cache_filename: str = 'training_cache.data'
-    # auto 随训练设备；cloud 使用 GPU 教师，local 可显式 CPU，权重始终冻结。
-    teacher_device: str = 'auto'
+    # 默认使用 GPU 冻结教师；CPU 专项可显式覆盖，权重始终冻结。
+    teacher_device: str = 'cuda'
     teacher_hold_steps: int = 2000
     teacher_decay_steps: int = 8000
     teacher_min_ratio: float = .2
     # 每步从批内抽取有效 0.5–1.0 s 窗口，不能退化为整批整句声码器反传。
-    waveform_samples: int = 1
+    # 两个目标各抽两条有效乐句；小批次的实际数量由训练器安全裁剪。
+    waveform_samples: int = 2
     waveform_min_seconds: float = .5
     waveform_max_seconds: float = 1.
     waveform_batch_size: int = 1
     waveform_batch_frames: int = 86
-    flow_endpoint_samples: int = 1
+    flow_endpoint_samples: int = 2
     flow_endpoint_execution: str = 'direct_trimmed'
     async_validation: bool = False
     validation_device: str = 'cuda'
@@ -330,7 +334,9 @@ TOP_LEVEL_FIELD_MAP: dict[str, tuple[str, ...]] = {
         'finetune_warmup_steps', 'init_checkpoint', 'init_use_ema', 'target_speakers', 'teacher_device',
         'freezing_enabled', 'frozen_params', 'adaptive_resources', 'resource_interval', 'min_workers',
         'max_workers', 'prefetch_factor', 'pin_memory', 'cpu_threads', 'resource_memory_fraction',
-        'gpu_memory_reserve_mb', 'gpu_prefetch', 'distributed_backend', 'ema_decay', 'ema_device', 'ema_update_every', 'cache_verify_mode', 'compile', 'compile_mode', 'float32_matmul_precision', 'output_dir')},
+        'gpu_memory_reserve_mb', 'gpu_prefetch', 'distributed_backend', 'ema_decay', 'ema_device',
+        'ema_update_every', 'cache_verify_mode', 'compile', 'compile_mode',
+        'float32_matmul_precision', 'output_dir')},
     'max_updates': ('training', 'max_steps'), 'ds_workers': ('training', 'num_workers'),
     'val_check_interval': ('training', 'validate_every'), 'num_ckpt_keep': ('training', 'keep_checkpoints'),
     'pl_trainer_devices': ('training', 'devices'), 'binary_data_dir': ('training', 'prepared_dir'),
@@ -498,14 +504,8 @@ def config_from_dict(values: dict[str, Any]) -> Config:
         raise ValueError('v3 task 只支持 variance 或 acoustic')
     formal_structure = (m.hidden_size, m.num_heads, m.encoder_layers, m.state_layers,
                         m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.kernel_size)
-    if formal_structure != (768, 12, 8, 4, 12, 8, 4, 15):
-        raise ValueError('正式配置固定 768d/12heads/8,4,12,8 层/FFN4/kernel15；小模型只允许内部单元 fixture')
-    if min(m.encoder_layers, m.state_layers, m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.state_stride) < 1:
-        raise ValueError('模型层数、FFN 倍数及 stride 必须为正整数')
-    if m.kernel_size < 3 or m.kernel_size % 2 == 0 or not 0 <= m.dropout < 1 or not 0 <= m.drop_path_rate < 1:
-        raise ValueError('模型卷积核或 dropout/drop_path_rate 无效')
-    if m.mel_std <= 0 or m.pitch_limit_cents <= 0 or not 0 < m.voicing_threshold < 1 or not 0 <= m.reflow_t0 < 1:
-        raise ValueError('Mel 尺度、音高范围、清浊阈值或 Reflow 起点无效')
+    if formal_structure != (384, 6, 6, 3, 12, 6, 4, 15):
+        raise ValueError('正式配置固定 384d/6heads/6,3,12,6 层/FFN4/kernel15；小模型只允许内部单元 fixture')
     if not (type(m.gradient_checkpointing) is bool or m.gradient_checkpointing == 'flow_only'):
         raise ValueError('model.gradient_checkpointing 必须为 true/false/flow_only')
     if min(m.encoder_layers, m.state_layers, m.phonator_layers, m.flow_layers, m.ffn_multiplier, m.state_stride) < 1:
@@ -683,8 +683,8 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def load_config(path: str | Path = 'configs/base.yaml', *, overlays: list[str | Path] | None = None) -> Config:
     """继承路径和 overlay 均相对项目根；最后一个 overlay 具有最高优先级。
 
-    例如 load_config('configs/acoustic.yaml', overlays=['configs/cloud.yaml'])。
-    overlay 只声明环境差异，不复制任务或宽度；可在 Windows 读取并核验云端配置。
+    例如 load_config('configs/acoustic.yaml', overlays=['artifacts/overrides/runtime.yaml'])。
+    正式执行默认值已内聚到 base.yaml；overlay 保留为调用方显式的相对路径覆盖。
     """
     cache: dict[Path, dict[str, Any]] = {}
     active: list[Path] = []
@@ -743,11 +743,7 @@ def config_fingerprint(config: Config) -> str:
 
 
 def inference_config_fingerprint(config: Config, saved: dict) -> str:
-    """只允许推理读取 H 之前的完整配置，不放宽训练断点的严格身份。
-
-    H 新字段全是训练目标、采样和验证选项，不进入模型数学图。旧声库保存配置
-    没有这些字段时按原字段集合验签；其它缺项、别名或配置篡改仍须立即拒绝。
-    """
+    """仅推理兼容 H 之前完整配置；其它缺项与训练续接仍保持严格验签。"""
     values = config.to_dict()
     optional = {'loss': ('lf_cycle_coherence', 'glottal_tilt', 'state_coupling_diff',
         'glide_edge_weight', 'glide_edge_seconds'),

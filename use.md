@@ -1,12 +1,16 @@
-# Chaosinger v3 操作指令
+# Chaosinger v3-flash 操作指令
 
-本文档是 Chaosinger v3 的唯一正式操作手册。所有命令必须在 `v3` 项目根目录执行，所有输入参数与输出路径一律使用项目内相对路径（Windows 主环境使用 `./env/Scripts/python.exe`，CUDA ORT 独立验证环境使用 `./env-ort/Scripts/python.exe`，Linux 云端使用 `./env/bin/python`）。完整架构规范见 [docs/SPEC_V3.md](docs/SPEC_V3.md)，整体说明见 [README.md](README.md)。
+本文档是 Chaosinger v3 的唯一正式操作手册。所有本机命令必须在 `v3-flash` 项目根目录执行（云端原位使用现有 `Chaosinger-v3-flash`），所有输入参数与输出路径一律使用项目内相对路径（Windows 主环境使用 `./env/Scripts/python.exe`，CUDA ORT 独立验证环境使用 `./env-ort/Scripts/python.exe`，Linux 云端使用 `./env/bin/python`）。优先执行 [docs/SPEC_V3_FLASH.md](docs/SPEC_V3_FLASH.md)，基础物理契约历史见 [docs/SPEC_V3.md](docs/SPEC_V3.md)，整体说明见 [README.md](README.md)。
 
 ## 1. 版本契约、模型规格与目录边界
 
 1. **版本与状态硬隔离**：配置、特征缓存、检查点与乐谱统一声明 `schema_version: 3`，模型内置持久化标量 `_chaosinger_contract_revision = 3`，ONNX 部署接口标识为 `chaosinger.v3.onnx.v1`。状态空间采用 `basics/contract.py` 定义的唯一 **32 维物理状态**（不包含四声区 `registration` 与无标签主观控制轴，严禁读取 `analyzer.onnx` 中未训练的空输出头），任何 `v2` 权重、19 维状态缓存与历史迁移参数均被严格拒绝。
-2. **唯一正式模型规格**：`hidden_size: 768`、`num_heads: 12`、`ffn_multiplier: 4`、`encoder_layers: 8`、`state_layers: 4`、`phonator_layers: 12`、`flow_layers: 8`，全部层独立权重。按 500 唯一音素 ID、20 歌手、3 语言基准计数，`Variance` 为 `588,776,525` 参数，`Acoustic` 为 `605,877,784` 参数，合计 `1,194,654,309` 参数（约 `1.195B`）。全流程统一使用该单一规格，正式训练面向云端 RTX 5090 32GB 或多卡 DDP。
-3. **只读输入与 `artifacts/` 产物隔离**：`../v2` 保持只读归档零改动；本项目 `data/full_label`、`data/no_label` 与 `checkpoints/`（含冻结 PC-NSF 声码器、RMVPE、`checkpoints/vr` 谐波/非周期分离模型、两张分析 ONNX 与 `vocal2midi2` 自动标注模型）仅作为只读输入；二值化特征缓存写入 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅用于存放训练完成的检查点、导出声库与权重。
+2. **唯一正式模型规格**：`hidden_size: 384`、`num_heads: 6`、`ffn_multiplier: 4`、`encoder_layers: 6`、`state_layers: 3`、`phonator_layers: 12`、`flow_layers: 6`，全部层独立权重。按 500 唯一音素 ID、20 歌手、3 语言基准计数，`Variance` 为 `124,830,029` 参数，`Acoustic` 为 `129,226,648` 参数，合计 `254,056,677` 参数（约 `254.06M`）。全流程统一使用该单一规格，正式训练面向云端 RTX 5090 32GB 或多卡 DDP。
+3. **只读输入与 `artifacts/` 产物隔离**：`../v2` 与 `../v3` 保持只读归档零改动；本项目 `data/full_label`、`data/no_label` 与 `checkpoints/`（含冻结 PC-NSF 声码器、RMVPE、`checkpoints/vr` 谐波/非周期分离模型、两张分析 ONNX 与 `vocal2midi2` 自动标注模型）仅作为只读输入；二值化特征缓存写入 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅用于存放训练完成的检查点、导出声库与权重。
+
+正式配置只保留 `base.yaml`（公共默认）、`variance.yaml`、`acoustic.yaml` 与 `dataset.yaml`（注册/词表/双轨），均在 `configs/`。默认批预算 `max_batch_size=48`、`max_batch_frames=50000`；`waveform_samples=2` 与 `flow_endpoint_samples=2` 无放回抽样，按实际有效乐句数裁剪，B=1 安全。
+
+预训练默认用 `data/full_label + data/no_label`；精调默认只用 `data/full_label`。完整标注（`full_label`）默认参与 `pretrain` 与 `finetune` 两阶段；无标签轨（`no_label`）仅参与 `pretrain` 且禁止精调。`scripts.binarize` 不传 `--output` 时自动选择 `data/binary/<stage>`；训练切阶段时对应切换默认 `prepared_dir`，自定义目录和显式 `--manifest` 优先。
 
 ## 2. 环境准备、原生运行库与本地总门禁
 
@@ -85,7 +89,8 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 | `--speaker` / `--speaker-template` | 二选一：固定训练身份名，或含 `{dataset_name}` 的显式身份模板。 |
 | `--language` | 显式语种（须有词典；已标注可用 `ko`、`nan` 等，纯音频另受自动标注语种限制），也可由 `--metadata-template` 提供。 |
 | `--metadata-template` | 复用 `configs/dataset.yaml` 中 `registration_templates` 下的身份、语种与歌曲分组规则。 |
-| `--stage` | 可重复； `full_label` 默认参与 `pretrain` 与 `finetune`；`no_label` 仅允许 `pretrain`。 |
+| `--stage` | 可重复，`pretrain` 或 `finetune`（完整标注默认两阶段，自动标注默认仅 `pretrain`）。 |
+| `--quality-tier` | `standard`（默认）或 `high`；精调仅要求 `full_label`（支持 `standard` 与 `high`）。 |
 | `--apply` | 校验通过后原子替换 YAML；省略时仅输出 JSON 预览结果。 |
 
 ### 3.3 生成预训练与精调二值特征缓存
@@ -122,13 +127,13 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
    - **ACO 物理状态输入微抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..5]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态轴（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与导出推理关闭）。
 4. **优化器、学习率与断点轮换**：
    - 优化器固定 `Muon_AdamW`（内部二维矩阵走 `Muon`，所有一维参数、嵌入层、归一化与全部输出头严格走 `AdamW`）。
-   - 预训练默认 `learning_rate: 8.0e-5`、`warmup_steps: 4000`；精调默认 `learning_rate: 3.0e-5`、`warmup_steps: 500`。
+   - 预训练默认 `learning_rate: 1.5e-4`、`warmup_steps: 2500`；精调默认 `learning_rate: 5.0e-5`、`warmup_steps: 400`。
    - 调度器为 `warmup_step`：前 `20,000` 步沿固定 `100,000` 步参考余弦缓降，之后每 `5,000` 次优化器更新乘 `0.8`，渐近趋于 `0`。
    - 默认每 `1,000` 步保存完整事务断点（含模型、EMA、优化器、采样游标与各 rank RNG），每 `2,000` 步执行同步 EMA 验证并写入 `validation_latest.json`，每 `4,000` 步生成前 5 条验证样本试听预览。断点管理器**永久保留 `10,000` 步正整数倍断点**，并**滚动保留最近 `5` 次完整提交**（含 `latest.json`）。
 
 ### 4.2 第一阶段：预训练（Pretrain）
 
-在 Linux 云端将下方 `./env/Scripts/python.exe` 替换为 `./env/bin/python`。正式开训前先用 `--dry-run` 核验样本数、阶段学习率、输出目录与 `1.195B` 参数规模：
+在 Linux 云端将下方 `./env/Scripts/python.exe` 替换为 `./env/bin/python`。正式开训前先用 `--dry-run` 核验样本数、阶段学习率、输出目录与 `254.06M` 参数规模：
 
 ```powershell
 # 1. 预训练 Variance 预检与正式启动（默认输出至 artifacts/checkpoints/variance/pretrain）
@@ -177,7 +182,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 | --- | --- |
 | `--config` | 必填，`configs/variance.yaml` 或 `configs/acoustic.yaml`。 |
 | `--overlay` | 可重复，按需叠加自定义硬件执行配置 YAML。 |
-| `--stage` | `pretrain` 或 `finetune`，自动切换阶段默认学习率、warmup 与默认 `output_dir`。 |
+| `--stage` | `pretrain` 或 `finetune`，自动切换阶段默认学习率、warmup、`prepared_dir` 与 `output_dir`。 |
 | `--manifest` | 已封口 v3 特征缓存的 `manifest.json` 相对路径。 |
 | `--resume` | 同阶段严格恢复的 `.pt` 或 `latest.json` 相对路径；与 `--init-checkpoint`、`--dry-run` 互斥。 |
 | `--init-checkpoint` | 仅 `finetune` 首次启动使用，指向同任务 `pretrain` 父检查点或 `latest.json`。 |
@@ -200,7 +205,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ## 6. 三图 ONNX 导出与跨解释器 ORT 验真
 
-`scripts.export` 负责将训练完成的 `Variance`、`Acoustic` 及配套冻结 `Vocoder` 导出为与 `v2` 一致的声库格式（`var/`、`aco/`、`vocoder/`，接口为 `chaosinger.v3.onnx.v1`）。输出目录必须位于 `artifacts/` 下且尚不存在（暂存校验全部通过后才原子重命名提交，绝不留下半成品目录）。正式 `768d` 大图会自动启用跨越 `2 GiB` 边界的 `external_data`，并在导出阶段完成 PyTorch 与 CPU ORT 的多组动态形状逐值对照：`var/` 与 `aco/` 内生成 `model.onnx`、`config.yaml`、`manifest.json`、`phonemes.json`、`phonemes.meta.json`、`languages.json`、`tables.json`、`base.emb` 及各公开声线 `<speaker>.emb`；`vocoder/` 内生成 `model.onnx`、`config.yaml`、`manifest.json` 与 PC-NSF 原始署名 `LICENSE`。支持与 `v2` 相同的 `--export_spk`、`--freeze_spk`、`--emb_name`、`--steps`、`--include-vocoder`、`--vocoder_out` 选项。
+`scripts.export` 负责将训练完成的 `Variance`、`Acoustic` 及配套冻结 `Vocoder` 导出为与 `v2` 一致的声库格式（`var/`、`aco/`、`vocoder/`，接口为 `chaosinger.v3.onnx.v1`）。输出目录必须位于 `artifacts/` 下且尚不存在（暂存校验全部通过后才原子重命名提交，绝不留下半成品目录）。正式 `384d` 三图默认采用小于 `2 GiB` 的单文件内联 `model.onnx`（`external_data: []`，可选 `--external-data`），并在导出阶段完成 PyTorch 与 CPU ORT 的多组动态形状逐值对照：`var/` 与 `aco/` 内生成 `model.onnx`、`config.yaml`、`manifest.json`、`phonemes.json`、`phonemes.meta.json`、`languages.json`、`tables.json`、`base.emb` 及各公开声线 `<speaker>.emb`；`vocoder/` 内生成 `model.onnx`、`config.yaml`、`manifest.json` 与 PC-NSF 原始署名 `LICENSE`。支持与 `v2` 相同的 `--export_spk`、`--freeze_spk`、`--emb_name`、`--steps`、`--include-vocoder`、`--vocoder_out` 选项。
 
 ```powershell
 # 推荐：一次性导出并互验配对一致的完整声库（生成 var/、aco/、vocoder/ 与 suite.json）
@@ -217,7 +222,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 ./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/vocoder --output artifacts/export/suite_pretrain_vocoder_cuda.json --provider cuda
 ```
 
-注：`--validation-only` 仅允许用于随机初始化（`step = 0`）的 `768d` 工程连通性验收，导出的包会被标记为 `random_structure_engineering_only`，正式乐谱推理入口会拒绝将其当作已训练声库加载。
+注：`--validation-only` 仅允许用于随机初始化（`step = 0`）的 `384d` 工程连通性验收，导出的包会被标记为 `random_structure_engineering_only`，正式乐谱推理入口会拒绝将其当作已训练声库加载。
 
 ## 7. 乐谱编写、物理状态编辑与歌声合成推理
 
@@ -254,10 +259,12 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ## 8. 云端独立目录同步（`scripts.sync_cloud`）
 
-`scripts.sync_cloud` 在发起任何打包或 SSH 连接前都会强制校验本地 `local_acceptance.json` 七项总门禁与当前 `source_identity` 完全一致。远端路径固定为独立的 `/root/autodl-tmp/Chaosinger-v3`，解包器 `scripts.cloud_unpack` 会阻止任何跨目录或符号链接逃逸，绝不触碰 `/root/autodl-tmp/Chaosinger-v2`，也不会在同步脚本内自动启动训练。
+`scripts.sync_cloud` 在发起任何打包或 SSH 连接前都会强制校验本地 `local_acceptance.json` 七项总门禁与当前 `source_identity` 完全一致。远端路径固定为独立的 `/root/autodl-tmp/Chaosinger-v3-flash`，解包器 `scripts.cloud_unpack` 会阻止任何跨目录或符号链接逃逸，绝不触碰 `/root/autodl-tmp/Chaosinger-v2`，也不会在同步脚本内自动启动训练。
+
+本机正式开发目录为 `v3-flash`，云端按用户最新确认原位使用现有 `Chaosinger-v3-flash`，不新建或恢复旧目录。归档使用本次唯一随机文件名并独占创建，拒绝覆盖已有软/硬链接。清理只针对白名单中可证明过期的旧回执及旧 `cloud.yaml`，保留新384d证据。`--include-models` 与 `--include-auto-label-models` 只允许用于本地 `--package-only`；原位同步不会覆盖云端冻结输入模型。
 
 ```powershell
-# 1. 仅在本地生成同步归档与 SHA 清单（可按需附带基础输入模型或自动标注大模型）
+# 1. 仅在本地生成同步归档与 SHA 清单（仅package-only模式可按需附带模型）
 ./env/Scripts/python.exe -B -m scripts.sync_cloud --package-only
 ./env/Scripts/python.exe -B -m scripts.sync_cloud --package-only --include-models --include-auto-label-models
 
@@ -267,3 +274,5 @@ $env:CHAOSINGER_V3_SSH_PASSWORD = Read-Host '输入当前云端实例 root 密�
 Remove-Item Env:CHAOSINGER_V3_SSH_PASSWORD
 ```
 
+
+原位同步在源码完整验签后仅删除指定旧 `configs/cloud.yaml` 与失效门禁回执，保留 `data/full_label`、`checkpoints`、`env` 与 `checkpoints/vocal2midi2/llama_runtime`（若云端尚缺 `checkpoints/vr/{config.yaml,model.pt}`，在保持已有 `checkpoints` 不被覆写的前提下单独安全补齐并校验 SHA256），比对同步前后的资产集合和元数据。同步不运行训练；云端须另做 doctor、两阶段扫描与非重型回归。

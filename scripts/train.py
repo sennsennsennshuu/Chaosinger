@@ -7,7 +7,7 @@ from training.runner import run_training
 from training.transfer import configure_stage
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='Chaosinger v3唯一768d正式训练')
+    parser=argparse.ArgumentParser(description='Chaosinger v3唯一384d正式训练')
     parser.add_argument('--config',required=True,choices=('configs/variance.yaml','configs/acoustic.yaml'))
     parser.add_argument('--overlay',action='append',default=[])
     parser.add_argument('--stage',choices=('pretrain','finetune'),help='数据/学习阶段，独立于VAR和ACO任务')

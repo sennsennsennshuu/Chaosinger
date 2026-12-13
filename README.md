@@ -4,9 +4,9 @@
 flowchart TB
   subgraph DEPLOY["部署推理路径（实线：逐句演唱运行 · chaosinger.v3.onnx.v1）"]
     SCORE["乐谱 JSON（schema_version=3）<br/>词典查表 / 显式音素 · 全局音素与跨语种共享词表<br/>元音起拍与延音 · 歌手身份 / 身份强度<br/>可选 32 维物理覆盖与 mouth_opening 手柄"]
-    VARONNX["VAR 图 model.onnx（>2 GiB external_data）<br/>VarianceSinger（768d 全独立层）"]
+    VARONNX["VAR 图 model.onnx（单文件内联，<2 GiB）<br/>VarianceSinger（384d 全独立层）"]
     VOUT["逐音素时长 · F0 · 清浊<br/>32 维物理状态（分解音高 / 渐起颤音 / 接触商<br/>高频谐波与非周期 / 150ms 起音 / 3 维动态 / 4 轴口腔投影）"]
-    ACOONNX["ACO 图 model.onnx（>2 GiB external_data）<br/>AcousticSinger（768d 全独立层）<br/>逐层歌手身份 + 动态轨迹 + 口腔动作投影 FiLM 调制"]
+    ACOONNX["ACO 图 model.onnx（单文件内联，<2 GiB）<br/>AcousticSinger（384d 全独立层）<br/>逐层歌手身份 + 动态轨迹 + 口腔动作投影 FiLM 调制"]
     COARSE["粗 Mel + 4x 亚帧双极性宏观包络"]
     REFINE["全谱 8 步 Heun Reflow 细化 Mel<br/>+ 12 维微观激励头（source_filter_revision=3<br/>声门谐波残差 <=0.25 + 有声周期锁相气声门控，清音 alpha=0）"]
     VOCODER["Vocoder 图 model.onnx<br/>独立冻结 PC-NSF-HiFiGAN + 周期锁相微观激励层"]
@@ -81,7 +81,7 @@ flowchart TB
 
 外部权重与原生运行库需由使用者自行从上述上游项目获取，并在使用前逐项核对许可条款与音频/特征规格。**本项目许可不涵盖任何外部权重，本仓库也不分发任何语料、模型权重或运行库归档。**
 
-# Chaosinger v3
+# Chaosinger v3-flash
 
 Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌声合成（Singing Voice Synthesis）源码仓库。完整推理与训练链路由三个组件构成：
 
@@ -89,7 +89,7 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 - **ACO（AcousticSinger）**：共享同一份音素与谱面时间轴，接收 `VAR` 输出（或乐谱显式覆盖）的 `F0`、清浊与 32 维物理状态，在每一层通过歌手身份、动态轨迹与口腔动作投影的 FiLM 条件调制生成粗 `Mel` 与 `4x` 亚帧双极性宏观包络，再经 **8 步 Heun Reflow** 细化全频带 `Mel`，并同步输出 12 维 `source_filter_revision=3` 微观声门激励参数。
 - **Vocoder（独立冻结声码器包）**：基于冻结 `PC-NSF-HiFiGAN` 主干与周期锁相微观激励层合成 `44.1 kHz` 单声道波形。在训练阶段，`ACO` 采用 `coupled` 耦合波形梯度模式，样本域波形损失经冻结声码器反向传播，同时更新粗 `Mel`、`8` 步 `Reflow` 真实终点与微观激励头。
 
-仓库采用单一正式大模型规格（`768d` 隐藏维、`12` 注意力头、`FFN x4`、`8/4/12/8` 全独立层，在 500 唯一音素 ID、20 歌手、3 语言基准下 `VAR` 为 `588,776,525` 参数、`ACO` 为 `605,877,784` 参数，双模型合计约 **1.195B** 参数），并提供双轨数据注册、无标签自动标注、两阶段训练（`Pretrain -> Finetune`）、跨越 `2 GiB` Protobuf 边界的 `external_data` 三图 ONNX 导出及跨解释器 CPU/CUDA ORT 验真工具链。
+仓库采用单一正式大模型规格（`384d` 隐藏维、`6` 注意力头、`FFN x4`、`6/3/12/6` 全独立层，在 500 唯一音素 ID、20 歌手、3 语言基准下 `VAR` 为 `124,830,029` 参数、`ACO` 为 `129,226,648` 参数，双模型合计约 **254.06M** 参数），并提供双轨数据注册、无标签自动标注、两阶段训练（`Pretrain -> Finetune`）、小于 `2 GiB` 的默认单文件三图 ONNX 导出（`external_data: []`，可选 `--external-data`）及跨解释器 CPU/CUDA ORT 验真工具链。
 
 ## 仓库边界（请先阅读）
 
@@ -104,10 +104,21 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 | --- | --- |
 | 音频采样率 / 声道 | `44100 Hz` / 单声道（多声道原录音仅在显式配置 `channel_policy: mean` 时于读入阶段等权转单声道） |
 | STFT / Mel 规格 | `n_fft=2048`, `win_size=2048`, `hop_size=512`, `num_mels=128`, `fmin=40 Hz`, `fmax=16000 Hz` |
-| 隐藏维 / 注意力头 / FFN | `hidden_size=768`, `num_heads=12` (`head_dim=64`), `ffn_multiplier=4`, `kernel_size=15` |
-| 网络层数（全层独立权重） | `encoder_layers=8`, `state_layers=4`, `phonator_layers=12`, `flow_layers=8` |
+| 隐藏维 / 注意力头 / FFN | `hidden_size=384`, `num_heads=6` (`head_dim=64`), `ffn_multiplier=4`, `kernel_size=15` |
+| 网络层数（全层独立权重） | `encoder_layers=6`, `state_layers=3`, `phonator_layers=12`, `flow_layers=6` |
 | Reflow 步数与微观激励 | `flow_steps=8`（Heun 求解），`source_filter_revision=3`（谐波残差预算 `0.25` + 有声周期锁相气声门控） |
 | 优化器与精度 | `Muon_AdamW`（内部二维矩阵走 `Muon`，嵌入/归一化/一维参数与全部输出头走 `AdamW`），`BF16` SDPA |
+
+正式配置仅保留 `configs/base.yaml`、`configs/variance.yaml`、`configs/acoustic.yaml`、`configs/dataset.yaml` 四份 YAML，不设置 cloud/local/XL 档。训练默认 `max_batch_size=48`、`max_batch_frames=50000`；波形窗与完整 8 步 Flow 终点各无放回抽取最多 2 条有效乐句，单条短批安全裁剪为 1 条。残差按总计 27 层缩放初始化，逐层 DropPath 最高 0.10，身份/FiLM 增量保持零初始化。
+
+波形训练仅使用连续有效音频窗，内部缺失区间保留安全上下文；局部声码器复用整句声门相位。多卡时分别按两类目标的全局实际抽样句数归一，微批抽样由可恢复计数寻址。缓存读取同时核对顶层阶段与冻结生成阶段，禁止通过改写清单把预训练缓存冒充精调缓存。
+
+| 500 音素 / 20 歌手 / 3 语言基准 | 总参数 | Muon 张量 / 参数 | AdamW 张量 / 参数 |
+| --- | ---: | ---: | ---: |
+| VAR | 124,830,029 | 237 / 124,013,952 | 401 / 816,077 |
+| ACO | 129,226,648 | 260 / 128,462,976 | 392 / 763,672 |
+
+`pretrain` 默认纳入 `full_label + no_label`，学习率 `1.5e-4`、warmup `2500`；`finetune` 默认只纳入 `full_label`，学习率 `5.0e-5`、warmup `400`。已登记的完整标注数据（`full_label`）默认参与 `pretrain` 与 `finetune` 两阶段；无标签轨（`no_label`）仅用于预训练，显式声明精调会被拒绝。两阶段缓存自动写入 `data/binary/<stage>`，精调仍须显式继承预训练三表。
 
 ## 32 维物理状态、口腔动作直接投影与跨语种共享词表
 
@@ -234,7 +245,7 @@ $pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
 
 ### 2. 第二阶段：优质子集精调（Finetune）与同阶段续训（Resume）
 
-精调通过 `--init-checkpoint` 从同任务预训练底模（默认读取 `ema` 权重）热启动，重置优化器与学习率日程（默认预训练 `lr=8e-5, warmup=4000`，精调 `lr=3e-5, warmup=500`；前 `20k` 步按固定参考缓降，此后每 `5k` 步乘 `0.8`），可选 `--target-speaker` 仅曝光指定歌手并完整保留原歌手表行号。同阶段中断恢复使用 `--resume`（与 `--init-checkpoint` 严格互斥）。两任务均永久保留 `10k` 整数倍检查点并滚动保留最近 `5` 次完整提交。
+精调通过 `--init-checkpoint` 从同任务预训练底模（默认读取 `ema` 权重）热启动，重置优化器与学习率日程（默认预训练 `lr=1.5e-4, warmup=2500`，精调 `lr=5.0e-5, warmup=400`；前 `20k` 步按固定参考缓降，此后每 `5k` 步乘 `0.8`），可选 `--target-speaker` 仅曝光指定歌手并完整保留原歌手表行号。同阶段中断恢复使用 `--resume`（与 `--init-checkpoint` 严格互斥）。两任务均永久保留 `10k` 整数倍检查点并滚动保留最近 `5` 次完整提交。
 
 ```powershell
 # 从预训练底模 EMA 热启动精调 Variance 与 Acoustic
@@ -251,7 +262,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ### 1. 导出 `chaosinger.v3.onnx.v1` 三图包与 CUDA ORT 验真
 
-正式 `768d` 大图自动启用外部权重（`external_data > 2 GiB`），在暂存目录内完成 PyTorch 与 ORT 动态形状逐值校验及 SHA 清单签名后原子发布（输出目录必须是 `artifacts/` 下尚不存在的新路径）：
+正式 `384d` 三图默认采用单文件内联 `model.onnx`（`external_data: []`，单模型约499–517 MB且小于 `2 GiB`；可选 `--external-data`），在暂存目录内完成 PyTorch 与 ORT 动态形状逐值校验及 SHA 清单签名后原子发布（输出目录必须是 `artifacts/` 下尚不存在的新路径）：
 
 ```powershell
 # 一次性导出配对核验后的完整声库（对齐 v2 格式：var/、aco/、vocoder/、config.yaml、.emb/base.emb 与 suite.json）
@@ -282,11 +293,11 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 | 路径 | 用途 |
 | --- | --- |
 | `basics/` | `schema_version=3` 严格配置、32 维物理状态契约、跨语种音素策略与 `mouth_opening` 别名定义 |
-| `modules/` | `768d` 全独立层 `VarianceSinger`、`AcousticSinger`、`CascadedNet` VR 谐噪分离、`Muon_AdamW` 优化器与冻结声码器封装 |
+| `modules/` | `384d` 全独立层 `VarianceSinger`、`AcousticSinger`、`CascadedNet` VR 谐噪分离、`Muon_AdamW` 优化器与冻结声码器封装 |
 | `preprocessing/` | 双轨数据注册、`12-36s` 灵活自动标注、`RMVPE` 与 `VR` 高频分离提取、口腔动作投影与可增量增删改双文件缓存 |
 | `training/` | 帧预算采样、`0-4s + SP` 只读前窗增强、ACO 状态微抖动、32 维物理与耦合波形损失及严格事务断点恢复 |
 | `inference/` | `schema_version=3` 乐谱规划、物理轨迹覆盖、原生 PyTorch 推理与三图 ONNX 推理 |
-| `deployment/` | `>2 GiB external_data` ONNX 导出、公开声库元数据生成与跨解释器 CPU/CUDA ORT 验真 |
+| `deployment/` | 默认单文件内联 ONNX 导出（可选外部权重）、公开声库元数据生成与跨解释器 CPU/CUDA ORT 验真 |
 | `configs/` | `base.yaml`、`variance.yaml`、`acoustic.yaml` 与 `dataset.yaml` |
 | `dictionaries/` | 多语种发音词典文本 |
 | `scripts/` | 环境安装、体检预检、数据登记、二值化、训练、TensorBoard、导出、推理与云端同步命令行入口 |
@@ -294,8 +305,12 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 | `test/` | `test_v3_*.py` 单元与全链路契约测试套件 |
 | `data/`、`checkpoints/`、`artifacts/` | 原始双轨语料与二值化缓存（`data/binary`）、外部冻结模型及运行库、训练完成的权重与导出声库目录（公开仓库仅含 `.gitkeep`） |
 
+## 云端同步
+
+本地正式开发根为 `v3-flash`，云端按用户确认原位同步到现有 `/root/autodl-tmp/Chaosinger-v3-flash`。`scripts.sync_cloud` 与独立解包器共用固定目录，先校验当前本地总门禁，再逐文件验真；保留云端语料、冻结输入模型、环境与 `checkpoints/vocal2midi2/llama_runtime`。同步后运行体检、双阶段扫描和非重型回归，不自动启动训练。操作命令见 [use.md](use.md)。
+
 ## 已知限制汇总
 
 - 本仓库不分发任何音频语料、预训练/自训模型权重、ONNX 声库文件或二进制运行库归档；使用前必须自行按上游许可准备外部模型与运行环境。
-- `1.195B` 全独立层规格面向大显存 GPU（如 32 GB 级或以上显卡及多卡 DDP）设计，不提供低显存小尺寸模型配置。
+- `254.06M` 全独立层规格面向大显存 GPU（如 32 GB 级或以上显卡及多卡 DDP）设计，只保留这一种结构；本机短窗工程前后向不代表48/50000正式批预算的显存或吞吐已验收。
 - 32 维状态中的声门接触商、高频能量及 4 轴口腔动作投影均属于由声学模型提取的受掩码约束相对代理量，不代表跨歌手解剖绝对尺度或临床生理真值；工程与数值门禁通过不替代正式训练后的听觉质量验收。

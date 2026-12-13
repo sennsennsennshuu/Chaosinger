@@ -152,7 +152,7 @@ class Singer:
         if self.variance.config.audio!=self.acoustic.config.audio:
             raise ValueError('VAR/ACO音频规格不一致')
         self.config=self.variance.config
-        # 两个独立768d模型合计约4.8GB权重；显式设备选择由调用者负责协调。
+        # 两个独立384d模型合计约1.02GB参考FP32权重；显式设备选择由调用者负责协调。
         self.variance.to(self.device)
         self.acoustic.to(self.device)
         from modules.neural.acoustic_waveform import FrozenVocoder

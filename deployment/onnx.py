@@ -1,7 +1,7 @@
-"""纯 v3 ONNX 导出与数值验真；正式档严格768d，小结构仅内部单元测试。
+"""纯 v3 ONNX 导出与数值验真；正式档严格384d，小结构仅内部单元测试。
 
 图内不复制物理归一化、不使用随机算子，也不把静态轴声明当成动态验收。
-大权重先以 external data 序列化，再按路径 checker，所有数据文件逐个SHA绑定。
+正式三图默认内联单文件；显式侧车与超阈值权重仍按路径 checker 并逐文件验签。
 """
 from __future__ import annotations
 
@@ -30,11 +30,13 @@ from deployment.split_onnx import AcousticGraph, BATCH_FIELDS, VarianceGraph, Vo
 
 OPSET = 18
 _EXPORT_LOCK = threading.RLock()
-# 预留 protobuf 图结构开销；真实768d不必先撞2GiB序列化上限才启用外部权重。
+# 保留大权重的通用序列化能力；384d默认低于此阈值，不生成外部权重侧车。
 EXTERNAL_THRESHOLD = 1_800_000_000
-PRODUCTION_STRUCTURE = {'hidden_size': 768, 'num_heads': 12, 'ffn_multiplier': 4,
-    'encoder_layers': 8, 'state_layers': 4, 'phonator_layers': 12,
-    'flow_layers': 8, 'kernel_size': 15, 'flow_steps': 8}
+PRODUCTION_STRUCTURE = {'hidden_size': 384, 'num_heads': 6, 'ffn_multiplier': 4,
+    'encoder_layers': 6, 'state_layers': 3, 'phonator_layers': 12,
+    'flow_layers': 6, 'kernel_size': 15, 'flow_steps': 8}
+# 固定500个唯一音素ID、20歌手、3语言时的结构门禁，非任意声库表规模的计数。
+PRODUCTION_BENCHMARK_COUNTS = {'variance': 124830029, 'acoustic': 129226648}
 
 
 def require_production_model(model):
@@ -43,7 +45,7 @@ def require_production_model(model):
     wrong = {name: getattr(m, name, None) for name, expected in PRODUCTION_STRUCTURE.items()
              if getattr(m, name, None) != expected}
     if wrong:
-        raise ValueError(f'正式v3仅允许唯一768d结构，实际不符：{wrong}')
+        raise ValueError(f'正式v3-flash仅允许唯一384d结构，实际不符：{wrong}')
     count = sum(parameter.numel() for parameter in model.parameters())
     named = list(model.named_parameters(remove_duplicate=False))
     if len(named) != len(list(model.named_parameters())):

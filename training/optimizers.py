@@ -75,7 +75,7 @@ def build_optimizer(model: nn.Module, config: Any) -> torch.optim.Optimizer:
     """接受 Config、TrainingConfig 或等价映射，返回单个可被 AMP/调度器管理的优化器。"""
     training = _value(config, 'training', config)
     class_name = _value(training, 'optimizer_cls', MUON_CLASS)
-    lr = _number('training.learning_rate', _value(training, 'learning_rate', 8.e-5), positive=True)
+    lr = _number('training.learning_rate', _value(training, 'learning_rate', 1.5e-4), positive=True)
     decay = _number('training.weight_decay', _value(training, 'weight_decay', .01))
     muon_args = _arguments(_value(training, 'muon_args', {}), _MUON_KEYS, 'training.muon_args')
     adam_args = _arguments(_value(training, 'adamw_args', {}), _ADAM_KEYS, 'training.adamw_args')
@@ -109,8 +109,9 @@ def learning_rate_for_update(config: Any, update: int) -> float:
     training = _value(config, 'training', config)
     if _value(training, 'lr_scheduler', 'warmup_step') != 'warmup_step':
         raise ValueError('v3 学习率只支持固定时钟 warmup_step')
-    base = _number('learning_rate', _value(training, 'learning_rate', 8.e-5), positive=True)
-    warmup = _value(training, 'warmup_steps', 4000)
+    base = _number('learning_rate', _value(training, 'learning_rate', 1.5e-4), positive=True)
+    # 接受省略字段的映射/对象时，也必须与 384d 正式配置的默认预热一致。
+    warmup = _value(training, 'warmup_steps', 2500)
     slow = _value(training, 'lr_slow_start_steps', 20000)
     reference = _value(training, 'lr_slow_start_reference_steps', 100000)
     interval = _value(training, 'lr_decay_steps', 5000)

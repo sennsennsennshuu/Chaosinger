@@ -1,10 +1,11 @@
 """显式声道策略的专项回归：双声道 mean、拒绝、身份绑定及可恢复缓存。
 
 生产输入只读；所有合成 WAV/测试注册/事务缓存位于 artifacts。真实 Myun
-测试只读取同一密封副本的 0.25/0.5/1 秒前缀，核对 mean -> resample -> mel
-前端等值与副本 SHA 不变，不宣称执行了真实 RMVPE、分析器或自动标注模型验收。
+测试只读取每个来源开头 1 秒，核对完整 mean -> resample -> mel 前端等值与
+原文件 SHA 不变，不宣称执行了真实 RMVPE、分析器或自动标注模型验收。
 """
 from __future__ import annotations
+from test.test_v3_original_fixture import original_item, original_fixture_guard
 
 from copy import deepcopy
 import hashlib
@@ -27,7 +28,6 @@ from preprocessing.pipeline import prepare_registered
 from utils.audio import AudioSpec, MelSpectrogram
 from test.test_v3_preprocessing import fixture, TABLES, refresh_test_binding_digests
 import test.test_v3_preprocessing_registry as registry_fixture
-from test.test_v3_original_fixture import original_item, original_fixture_guard, verify_original_fixtures
 
 
 class TestV3StereoMixContract(unittest.TestCase):
@@ -330,14 +330,11 @@ class TestV3StereoRealMyunFrontend(unittest.TestCase):
                 'source_frames_read': len(stereo), 'output_samples': len(actual),
                 'mel_shape': list(actual_mel.shape), 'max_abs_wave_difference': float(np.max(np.abs(actual-reference))),
                 'max_abs_mel_difference': float(np.max(np.abs(actual_mel-reference_mel))),
-                'channel_conversion': conversion, 'input_copy_unchanged': True})
-        fixture = verify_original_fixtures()
+                'channel_conversion': conversion, 'source_unchanged': True})
+        from test.test_v3_original_fixture import verify_original_fixtures
+        verify_original_fixtures()
         root = Path('artifacts/v3_stereo_contract'); root.mkdir(parents=True, exist_ok=True)
-        receipt = {'schema_version': 3, 'passed': True,
-            'fixture_mode': fixture['fixture_mode'], 'input_scope': 'immutable_test_copies',
-            'scope': fixture['scope'], 'origin_sha256': fixture['origin_sha256'],
-            'external_source_updates': fixture['external_source_updates'],
-            'input_copies_unchanged': True, 'measurement_scope': '单一共用Myun原音的0.25/0.5/1秒三个前缀；mean/resample/mel逐值等值；原WAV未改写',
+        receipt = {'schema_version': 3, 'passed': True, 'scope': '单一共用Myun原音的0.25/0.5/1秒三个前缀；mean/resample/mel逐值等值；原WAV未改写',
             'model_inference_performed': False, 'items': results}
         (root / 'real_myun_frontend.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 

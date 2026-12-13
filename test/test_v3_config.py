@@ -16,7 +16,7 @@ from unittest.mock import patch
 import yaml
 
 from basics.config import (
-    PROJECT_ROOT, AnalysisConfig, Config, ModelConfig, artifact_path,
+    PROJECT_ROOT, AnalysisConfig, Config, ModelConfig, TrainingConfig, artifact_path,
     config_fingerprint, config_from_dict, load_config, project_path,
 )
 
@@ -42,9 +42,9 @@ class V3ConfigTests(unittest.TestCase):
 
     def test_formal_model_architectures_and_learning_rates(self):
         expected = {
-            'base': (768, 12, 8, 4, 12, 8, 8.e-5),
-            'variance': (768, 12, 8, 4, 12, 8, 8.e-5),
-            'acoustic': (768, 12, 8, 4, 12, 8, 8.e-5),
+            'base': (384, 6, 6, 3, 12, 6, 1.5e-4),
+            'variance': (384, 6, 6, 3, 12, 6, 1.5e-4),
+            'acoustic': (384, 6, 6, 3, 12, 6, 1.5e-4),
         }
         for name, values in expected.items():
             with self.subTest(name=name):
@@ -54,13 +54,39 @@ class V3ConfigTests(unittest.TestCase):
                                   model.state_layers, model.phonator_layers, model.flow_layers,
                                   training.learning_rate), values)
                 self.assertEqual((config.schema_version, model.ffn_multiplier, model.flow_steps), (3, 4, 8))
-                self.assertEqual(model.drop_path_rate, .1)
-                self.assertEqual(training.warmup_steps, 4000)
+                self.assertEqual((model.dropout, model.drop_path_rate), (.1, .1))
+                self.assertEqual((model.kernel_size, model.state_stride, model.reflow_t0), (15, 4, .4))
+                self.assertEqual(model.hidden_size // model.num_heads, 64)
+                self.assertEqual(model, ModelConfig())
+                self.assertEqual(training.warmup_steps, 2500)
                 self.assertEqual((training.lr_slow_start_steps, training.lr_slow_start_reference_steps,
                                   training.lr_decay_steps, training.lr_decay_gamma), (20000, 100000, 5000, .8))
                 self.assertEqual((training.permanent_ckpt_start, training.permanent_ckpt_interval,
                                   training.keep_checkpoints), (10000, 10000, 5))
                 self.assertTrue(model.gradient_checkpointing)
+
+    def test_dataclass_and_yaml_execution_defaults_match(self):
+        """不叠加环境文件也得到完整默认值，直接构造和 YAML 加载不能发生漂移。"""
+        expected = {
+            'max_batch_size': 48, 'max_batch_frames': 50000,
+            'learning_rate': 1.5e-4, 'warmup_steps': 2500,
+            'pretrain_learning_rate': 1.5e-4, 'pretrain_warmup_steps': 2500,
+            'finetune_learning_rate': 5.e-5, 'finetune_warmup_steps': 400,
+            'waveform_samples': 2, 'flow_endpoint_samples': 2,
+            'device': 'cuda', 'devices': 'auto', 'distributed_backend': 'auto',
+            'precision': 'bf16', 'pin_memory': True, 'num_workers': 4,
+            'min_workers': 0, 'max_workers': 8, 'prefetch_factor': 2,
+            'validation_device': 'cuda', 'teacher_device': 'cuda',
+            'prepared_dir': 'artifacts/data/pretrain',
+        }
+        configurations = {'dataclass': TrainingConfig(),
+                          'minimal_dictionary': config_from_dict({'schema_version': 3}).training}
+        configurations.update({name: load_config(f'configs/{name}.yaml').training
+                               for name in ('base', 'variance', 'acoustic')})
+        for source, training in configurations.items():
+            for field, value in expected.items():
+                with self.subTest(source=source, field=field):
+                    self.assertEqual(getattr(training, field), value)
 
     def test_waveform_endpoint_and_measured_analysis_contract(self):
         config = load_config('configs/acoustic.yaml')
@@ -126,7 +152,7 @@ class V3ConfigTests(unittest.TestCase):
 
     def test_duplicate_yaml_keys_and_merge_keys_rejected(self):
         texts = ('schema_version: 3\nschema_version: 3\n',
-                 'schema_version: 3\nmodel:\n  hidden_size: 512\n  hidden_size: 768\n',
+                 'schema_version: 3\nmodel:\n  hidden_size: 512\n  hidden_size: 384\n',
                  'schema_version: 3\nmodel:\n  <<: {hidden_size: 512}\n')
         for index, text in enumerate(texts):
             with self.subTest(index=index), self.assertRaises(ValueError):
@@ -155,27 +181,34 @@ class V3ConfigTests(unittest.TestCase):
             load_config(self.write_yaml('anchor.yaml', 'schema_version: 3\nmodel: &loop {unused: *loop}\n'))
 
     def test_overlay_preserves_task_width_lr_and_retention(self):
-        # 公开包不分发本机的 cloud.yaml，用同样的配置入口测试叠加与路径去重。
-        overlay = 'configs/cloud.yaml'
-        if not Path(overlay).is_file():
-            overlay = self.write_yaml('cloud_overlay.yaml',
-                'training:\n  devices: auto\n  validation_device: cuda\n  teacher_device: cuda\n')
+        # 环境覆盖仅使用 artifacts 临时夹具，不能重建已删除的正式环境 YAML。
+        overlay = self.write_yaml('runtime_overlay.yaml',
+            'training:\n  device: cpu\n  devices: 1\n  distributed_backend: gloo\n'
+            '  num_workers: 0\n  validation_device: cpu\n  teacher_device: cpu\n')
+        later = self.write_yaml('later_overlay.yaml', 'ds_workers: 2\n')
         for name in ('variance', 'acoustic'):
-            self.assertFalse(Path('configs/local.yaml').exists())
             base = load_config(f'configs/{name}.yaml')
-            cloud = load_config(f'configs/{name}.yaml', overlays=[overlay])
+            overridden = load_config(f'configs/{name}.yaml', overlays=[overlay])
             with self.subTest(name=name):
-                self.assertEqual(base.model, cloud.model)
-                self.assertEqual(base.task, cloud.task)
-                self.assertEqual(base.training.learning_rate, cloud.training.learning_rate)
-                self.assertEqual(base.training.output_dir, cloud.training.output_dir)
-                self.assertEqual(cloud.dataset_config, 'configs/dataset.yaml')
-                self.assertEqual(cloud.training.devices, 'auto')
-                self.assertEqual(cloud.training.validation_device, 'cuda')
-                self.assertEqual(cloud.training.teacher_device, 'cuda')
-        with self.assertRaises(ValueError):
-            load_config(overlays=[overlay, overlay.replace('/', '/./', 1)])
-        with self.assertRaises(ValueError):
+                self.assertEqual(base.model, overridden.model)
+                self.assertEqual(base.task, overridden.task)
+                self.assertEqual(base.training.learning_rate, overridden.training.learning_rate)
+                self.assertEqual(base.training.warmup_steps, overridden.training.warmup_steps)
+                self.assertEqual(base.training.keep_checkpoints, overridden.training.keep_checkpoints)
+                self.assertEqual(base.training.output_dir, overridden.training.output_dir)
+                self.assertEqual(overridden.dataset_config, 'configs/dataset.yaml')
+                self.assertEqual((overridden.training.device, overridden.training.devices,
+                                  overridden.training.distributed_backend), ('cpu', 1, 'gloo'))
+                self.assertEqual(overridden.training.num_workers, 0)
+                self.assertEqual(overridden.training.validation_device, 'cpu')
+                self.assertEqual(overridden.training.teacher_device, 'cpu')
+                ordered = load_config(f'configs/{name}.yaml', overlays=[overlay, later])
+                self.assertEqual(ordered.training.num_workers, 2)
+                self.assertEqual(load_config(f'configs/{name}.yaml'), base)
+        alias = self.directory.as_posix() + '/./runtime_overlay.yaml'
+        with self.assertRaisesRegex(ValueError, '重复'):
+            load_config(overlays=[overlay, alias])
+        with self.assertRaisesRegex(ValueError, '列表'):
             load_config(overlays=overlay)
 
     def test_data_sources_preserve_original_rules_as_readonly_inputs(self):
@@ -255,9 +288,9 @@ class V3ConfigTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
 
     def test_only_single_formal_model_config_family_exists(self):
-        allowed = {'base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml', 'cloud.yaml'}
-        actual = {path.name for path in Path('configs').glob('*.yaml')}
-        self.assertTrue(actual <= allowed, actual - allowed)
+        allowed = {'base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml'}
+        actual = {path.name for path in Path('configs').iterdir()}
+        self.assertEqual(actual, allowed)
         self.assertFalse(Path('configs/variance_xl.yaml').exists())
         self.assertFalse(Path('configs/acoustic_xl.yaml').exists())
 
@@ -286,8 +319,11 @@ class V3ConfigTests(unittest.TestCase):
     def test_scalar_types_nan_and_hard_contracts_rejected(self):
         changes = [
             {'model': {'hidden_size': True}}, {'model': {'hidden_size': 256}},
-            {'model': {'hidden_size': 512}}, {'model': {'ffn_multiplier': 2}},
-            {'model': {'num_heads': 8}}, {'model': {'encoder_layers': 6}},
+            {'model': {'hidden_size': 512}}, {'model': {'hidden_size': 768}},
+            {'model': {'ffn_multiplier': 2}}, {'model': {'num_heads': 12}},
+            {'model': {'encoder_layers': 8}}, {'model': {'state_layers': 4}},
+            {'model': {'phonator_layers': 11}}, {'model': {'flow_layers': 8}},
+            {'model': {'kernel_size': 7}},
             {'audio': {'sample_rate': '44100'}},
             {'audio': {'sample_rate': True}}, {'audio': {'fmin': False}},
             {'model': {'drop_path_rate': 1.}}, {'model': {'source_filter_revision': 2}},
@@ -302,6 +338,17 @@ class V3ConfigTests(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 config_from_dict({'schema_version': 3, **change})
+
+    def test_waveform_and_endpoint_sample_counts_require_positive_integers(self):
+        # 允许两条及更多有效乐句；B=1 的裁剪责任属于训练器，配置不得硬限为 1。
+        for field in ('waveform_samples', 'flow_endpoint_samples'):
+            for invalid in (0, -1, True, 1.5):
+                with self.subTest(field=field, value=invalid), self.assertRaises(ValueError):
+                    config_from_dict({'schema_version': 3, 'training': {field: invalid}})
+            for valid in (1, 2, 3):
+                with self.subTest(field=field, value=valid):
+                    config = config_from_dict({'schema_version': 3, 'training': {field: valid}})
+                    self.assertEqual(getattr(config.training, field), valid)
 
     def test_optimizer_hyperparameters_validated_before_construction(self):
         for arguments in ({'lr': .01}, {'momentum': True}, {'ns_steps': 0}, {'nesterov': 1}):
@@ -334,7 +381,7 @@ class V3ConfigTests(unittest.TestCase):
         values['training']['max_steps'] = 2
         bounded = config_from_dict(values)
         self.assertEqual(bounded.training.max_steps, 2)
-        self.assertEqual(bounded.training.warmup_steps, 4000)
+        self.assertEqual(bounded.training.warmup_steps, 2500)
 
 
     def test_stage_helper_sets_independent_learning_schedules_and_task_directories(self):
@@ -343,13 +390,34 @@ class V3ConfigTests(unittest.TestCase):
             c=load_config('configs/'+task+'.yaml')
             self.assertIs(configure_stage(c,'pretrain'),c)
             self.assertEqual((c.task,c.training.dataset_stage,c.training.learning_rate,c.training.warmup_steps),
-                             (task,'pretrain',8e-5,4000))
+                             (task,'pretrain',1.5e-4,2500))
             configure_stage(c,'finetune',init_checkpoint='artifacts/parent/latest.json',target_speakers=['singer_b','singer_a'])
             self.assertEqual((c.task,c.training.dataset_stage,c.training.learning_rate,c.training.warmup_steps),
-                             (task,'finetune',3e-5,500))
+                             (task,'finetune',5e-5,400))
             self.assertEqual(c.training.output_dir,'artifacts/checkpoints/'+task+'/finetune')
+            self.assertEqual(c.training.prepared_dir,'data/binary/finetune')
             self.assertEqual(c.training.target_speakers,['singer_a','singer_b'])
             self.assertEqual(config_from_dict(c.to_dict()).to_dict(),c.to_dict())
+
+    def test_stage_helper_switches_official_data_paths_and_preserves_explicit_paths(self):
+        from training.transfer import configure_stage
+        # 历史默认根和两个阶段默认根采用相同切换语义；自定义数据路径保持优先。
+        for task in ('variance', 'acoustic'):
+            for initial in ('artifacts/data', 'artifacts/data/pretrain', 'artifacts/data/finetune'):
+                with self.subTest(task=task, initial=initial):
+                    config = load_config(f'configs/{task}.yaml')
+                    config.training.prepared_dir = initial
+                    for stage in ('finetune', 'pretrain'):
+                        configure_stage(config, stage)
+                        self.assertEqual(config.training.prepared_dir, f'data/binary/{stage}')
+                        self.assertEqual(config_from_dict(config.to_dict()), config)
+            config = load_config(f'configs/{task}.yaml')
+            config.training.prepared_dir = 'artifacts/custom_data'
+            config.training.output_dir = 'artifacts/custom_checkpoints'
+            for stage in ('finetune', 'pretrain'):
+                configure_stage(config, stage)
+                self.assertEqual(config.training.prepared_dir, 'artifacts/custom_data')
+                self.assertEqual(config.training.output_dir, 'artifacts/custom_checkpoints')
 
     def test_invalid_stage_initialization_and_speaker_options_rejected(self):
         from training.transfer import configure_stage

@@ -1,6 +1,6 @@
-"""正式768d三图验收驱动：逐模型导出，不创建随机PT备份，不同时驻留两模型。
+"""正式384d单文件三图验收：逐组件导出，不创建随机PT备份。
 
-显式CLI才执行重型门禁，普通unittest discovery不触发GPU或多GB导出。
+显式CLI才执行重型门禁，普通unittest discovery不触发GPU或正式图导出。
 """
 from __future__ import annotations
 import argparse
@@ -17,7 +17,8 @@ from basics.config import load_config
 from basics.phonemes import vocabulary_size, DEFAULT_DICTIONARIES
 from deployment.speakers import validate_deployment_tables
 from deployment.contracts import read_json, relative_path, sha256_file
-from deployment.onnx import export_model, require_production_model
+from deployment.onnx import (export_model, require_production_model,
+                             PRODUCTION_STRUCTURE, PRODUCTION_BENCHMARK_COUNTS)
 from modules.neural.split import VarianceSinger, AcousticSinger
 from test.test_v3_runtime import ort_interpreter
 
@@ -54,13 +55,25 @@ def validate_production_vocabulary_package(package, task):
     required = {'config.yaml'} if task == 'vocoder' else {'phonemes.json', 'phonemes.meta.json', 'tables.json', 'config.yaml', 'base.emb'}
     if not required <= manifest['files'].keys():
         raise RuntimeError('正式门禁缺少被SHA覆盖的音素配套元数据')
-    expected_count = {'variance': 588776525, 'acoustic': 605877784}.get(task)
+    expected_count = PRODUCTION_BENCHMARK_COUNTS.get(task)
     if expected_count is not None and manifest.get('parameter_count') != expected_count:
-        raise RuntimeError('正式模型参数量不等于768d全独立FFN4参考计数')
+        raise RuntimeError('正式模型参数量不等于384d全独立FFN4参考计数')
+    expected_config = load_config('configs/variance.yaml' if task == 'variance' else 'configs/acoustic.yaml')
+    if (manifest.get('production_architecture') is not True
+            or manifest.get('model_config') != vars(expected_config.model)
+            or any(manifest['model_config'].get(key) != value
+                   for key, value in PRODUCTION_STRUCTURE.items())):
+        raise RuntimeError('正式图不是当前唯一384d配置')
+    # 路径式完整checker已由load_package实际执行。正式门禁验证默认内联序列化，
+    # 显式external-data的通用能力另由小模型真实导出测试覆盖。
+    size = (directory/'model.onnx').stat().st_size
+    minimum = 1_000_000 if task == 'vocoder' else 450_000_000
+    if manifest.get('external_data') != [] or not minimum < size < 2**31:
+        raise RuntimeError('正式384d三图必须为合法且小于2GiB的单文件model.onnx')
     return directory, manifest
 
 
-def run_component(task, output_root='artifacts/v3_gates/onnx_production'):
+def run_component(task, output_root='artifacts/v3_gates/onnx_production_384d'):
     root=relative_path(output_root,output=True)
     root.mkdir(parents=True,exist_ok=True)
     torch.set_num_threads(4)
@@ -79,7 +92,7 @@ def run_component(task, output_root='artifacts/v3_gates/onnx_production'):
         if task=='vocoder':
             from modules.neural.acoustic_waveform import FrozenVocoder
             vocoder=FrozenVocoder(Path(config.vocoder_checkpoint)).eval()
-        manifest=export_model(model,package,task=task,vocoder=vocoder,external_weights=True,
+        manifest=export_model(model,package,task=task,vocoder=vocoder,external_weights=False,
                               training_step=0,**tables)
         del model,vocoder
         gc.collect()
@@ -96,9 +109,8 @@ def run_component(task, output_root='artifacts/v3_gates/onnx_production'):
     if cpu_result.returncode or not read_json(root/(task+'_cpu.json')).get('success'):
         raise RuntimeError('当前正式组件CPU重放失败：' + task)
     external_bytes=sum((root/task/name).stat().st_size for name in manifest['external_data'])
-    if task in ('variance','acoustic') and external_bytes<=2**31:
-        raise RuntimeError(f'{task}真实external data仅{external_bytes}字节，没有跨2GiB门禁')
-    status={'cpu':True,'cuda':False,'external_data':bool(manifest['external_data']),
+    status={'cpu':True,'cuda':False,'external_data':manifest['external_data'],
+        'onnx_serialization':'inline','model_bytes':(root/task/'model.onnx').stat().st_size,
         'parameter_bytes':manifest['parameter_bytes'],'external_data_bytes':external_bytes,
         'parameter_count':manifest['parameter_count'],'package':package,
         'manifest_sha256':sha256_file(root/task/'manifest.json'),
@@ -106,7 +118,7 @@ def run_component(task, output_root='artifacts/v3_gates/onnx_production'):
         'vocabulary_keys':len(manifest['vocabulary']),'global_phonemes':manifest['global_phonemes'],
         'merged_phoneme_groups':manifest['merged_phoneme_groups'],
         'cpu_report':cpu_output,'cpu_report_sha256':sha256_file(root/(task+'_cpu.json')),
-        'scope':'random_initialized_768d_engineering_gate; no_training_or_audio_quality_claim'}
+        'scope':'random_initialized_384d_engineering_gate; no_training_or_audio_quality_claim'}
     (root/(task+'_status.json')).write_text(json.dumps(status,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     print(json.dumps({'stage':'cuda','task':task,'external_data_bytes':external_bytes}),flush=True)
     output=(root/(task+'_cuda.json')).relative_to(Path(__file__).resolve().parents[1]).as_posix()
@@ -127,11 +139,12 @@ def run_component(task, output_root='artifacts/v3_gates/onnx_production'):
     return status
 
 
-def finish_receipt(output_root='artifacts/v3_gates/onnx_production'):
+def finish_receipt(output_root='artifacts/v3_gates/onnx_production_384d'):
     root=relative_path(output_root,output=True)
     models={task:read_json(root/(task+'_status.json')) for task in ('variance','acoustic','vocoder')}
-    if not all(value['cpu'] and value['cuda'] and value['external_data'] for value in models.values()):
-        raise RuntimeError('三图CPU/CUDA/external data尚未全部通过，禁止passed=true')
+    if not all(value['cpu'] and value['cuda'] and value.get('external_data') == []
+               and value.get('onnx_serialization') == 'inline' for value in models.values()):
+        raise RuntimeError('三图CPU/CUDA/单文件序列化尚未全部通过，禁止passed=true')
     from deployment.ort_runtime import load_package
     for task,status in models.items():
         directory,manifest=validate_production_vocabulary_package(status['package'],task)
@@ -150,15 +163,15 @@ def finish_receipt(output_root='artifacts/v3_gates/onnx_production'):
         status['profile']={key:value for key,value in report['profile'].items() if key!='cpu_metadata_audit'}
         status['cuda_report']=report_path.relative_to(Path(__file__).resolve().parents[1]).as_posix()
         status['cuda_report_sha256']=sha256_file(report_path)
-        if task in ('variance','acoustic') and status['external_data_bytes']<=2**31:
-            raise RuntimeError('正式组件外部权重未真正超过2GiB')
+        if status.get('model_bytes') != (directory/'model.onnx').stat().st_size:
+            raise RuntimeError('正式单文件图大小在验真后改变')
     suite={'schema_version':3,'interface':'chaosinger.v3.onnx.v1',
         'components':{task:{'directory':task,'manifest_sha256':status['manifest_sha256']}
                       for task,status in models.items()},'cuda_verified':True,
         'validation_scope':'random_structure_engineering_only'}
     (root/'suite.json').write_text(json.dumps(suite,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     receipt={'passed':True,'schema_version':3,'interface':'chaosinger.v3.onnx.v1','models':models,
-             'scope':'random_initialized_768d_engineering_gate_only'}
+             'scope':'random_initialized_384d_engineering_gate_only'}
     path=relative_path('artifacts/v3_gates/onnx_production.json',output=True)
     path.write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     return receipt
@@ -177,9 +190,9 @@ class ProductionVocabularyFixtureTests(unittest.TestCase):
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description='正式768d真实跨2GB导出与严格CUDA数值门禁')
+    parser=argparse.ArgumentParser(description='正式384d单文件导出与严格CUDA数值门禁')
     parser.add_argument('--component',choices=('variance','acoustic','vocoder','finish'),required=True)
-    parser.add_argument('--output-root',default='artifacts/v3_gates/onnx_production')
+    parser.add_argument('--output-root',default='artifacts/v3_gates/onnx_production_384d')
     arguments=parser.parse_args()
     if arguments.component=='finish':
         print(json.dumps(finish_receipt(arguments.output_root),ensure_ascii=False,indent=2))
