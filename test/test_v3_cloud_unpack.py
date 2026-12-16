@@ -1,4 +1,4 @@
-"""云端归档的真实文件安全回归；夹具全部位于artifacts，不连接SSH。"""
+"""云端归档的真实文件安全回归；夹具全部位于work，不连接SSH。"""
 from __future__ import annotations
 
 import hashlib
@@ -20,12 +20,12 @@ class CloudUnpackTests(unittest.TestCase):
     """使用真实软/硬链接和归档验证字节保护；不使用旧项目作为夹具。"""
 
     def setUp(self):
-        self.root = Path('artifacts/test_cloud_unpack') / uuid4().hex
+        self.root = Path('work/test_cloud_unpack') / uuid4().hex
         self.root.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, self.root)
         self.archive = self.root / 'source.tar.gz'
         self.target = self.root / 'independent_v3'
-        self.upload = 'artifacts/sync/' + 'a' * 16 + '.' + uuid4().hex + '.tar.gz'
+        self.upload = 'work/sync/' + 'a' * 16 + '.' + uuid4().hex + '.tar.gz'
         self.identity = 'a' * 64
 
     def write(self, name, data):
@@ -35,7 +35,7 @@ class CloudUnpackTests(unittest.TestCase):
         return path
 
     def symlink(self, link, target, *, directory=False):
-        # 相对链接只指向本次artifacts夹具；权限不足时明确skip，不能改ACL或绕过策略。
+        # 相对链接只指向本次work夹具；权限不足时明确skip，不能改ACL或绕过策略。
         try:
             link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=directory)
         except OSError as error:
@@ -60,7 +60,7 @@ class CloudUnpackTests(unittest.TestCase):
         for name in ('base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml'):
             path = self.write('configs/' + name, b'schema_version: 3\n')
             expected['configs/' + name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        name = 'artifacts/v3_gates/local_acceptance.json'
+        name = 'work/v3_gates/local_acceptance.json'
         path = self.write(name, json.dumps({'schema_version': 3, 'passed': True,
                                             'source_identity': self.identity}).encode())
         expected[name] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -135,7 +135,7 @@ class CloudUnpackTests(unittest.TestCase):
         self.assertFalse((self.target / self.upload).exists())
 
     def test_upload_preparation_rejects_non_nonce_or_wrong_root_paths(self):
-        for name in ('artifacts/sync/source.tar.gz', '../v2/a.tar.gz',
+        for name in ('work/sync/source.tar.gz', '../v2/a.tar.gz',
                      'checkpoints/' + 'a' * 16 + '.' + 'b' * 32 + '.tar.gz', '/tmp/file.tar.gz'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 prepare_destination(self.target, name)
@@ -185,7 +185,7 @@ class CloudUnpackTests(unittest.TestCase):
         self.symlink(self.target, victim, directory=True)
         with self.assertRaisesRegex(ValueError, '链接'):
             prepare_destination(self.target, self.upload)
-        self.assertFalse((victim / 'artifacts').exists())
+        self.assertFalse((victim / 'work').exists())
 
     def uploaded(self):
         reservation = prepare_destination(self.target, self.upload)
@@ -197,7 +197,7 @@ class CloudUnpackTests(unittest.TestCase):
 
     def test_archive_ticket_hash_and_cleanup_only_own_upload(self):
         path, ticket = self.uploaded()
-        other = self.write('artifacts/sync/another-session.tar.gz', b'other-session')
+        other = self.write('work/sync/another-session.tar.gz', b'other-session')
         self.assertEqual(validate_upload_ticket(self.target, ticket), path.absolute())
         result = remove_uploaded_archive(self.target, ticket)
         self.assertTrue(result['removed'])
@@ -213,7 +213,7 @@ class CloudUnpackTests(unittest.TestCase):
 
     def test_upload_ticket_rejects_replacement_file_and_keeps_new_bytes(self):
         path, ticket = self.uploaded()
-        replacement = self.write('artifacts/sync/replacement', b'different-content')
+        replacement = self.write('work/sync/replacement', b'different-content')
         os.replace(replacement, path)
         with self.assertRaises(ValueError):
             remove_uploaded_archive(self.target, ticket)
@@ -247,20 +247,20 @@ class CloudUnpackTests(unittest.TestCase):
     def test_flash_cleanup_only_proven_obsolete_receipts(self):
         expected = self.flash_expected()
         old = {'configs/cloud.yaml': b'old config',
-               'artifacts/v3_gates/model_768_cuda_gate.json': b'{"width":768}',
-               'artifacts/v3_gates/source_replay_variance.json': json.dumps({'source_identity': 'b' * 64}).encode()}
+               'work/v3_gates/model_768_cuda_gate.json': b'{"width":768}',
+               'work/v3_gates/source_replay_variance.json': json.dumps({'source_identity': 'b' * 64}).encode()}
         protected = {
-            'artifacts/v3_gates/model_384_cuda_gate.json': b'{"width":384}',
-            'artifacts/v3_gates/coupled_384_cuda.json': b'{"hidden_size":384}',
-            'artifacts/v3_gates/v2_readonly_baseline.json': b'{"width":768}',
-            'artifacts/v3_gates/flash_readonly_baseline.json': b'{"source_identity":"old"}',
-            'artifacts/v3_gates/onnx_production_384d/variance/manifest.json': b'{"hidden_size":384}',
-            'artifacts/v3_gates/onnx_production_384d/variance/cuda.log': b'384d current log',
-            'artifacts/v3_gates/old/unit.log': b'old log has no verifiable identity',
-            'artifacts/v3_gates/old/arbitrary.json': b'{"width":768}',
-            'artifacts/v3_gates/model_parameter_counts.json': b'{"width":384}',
-            'artifacts/v3_gates/onnx_production.json': b'{"models":{"variance":{"parameter_count":124830029}}}',
-            'artifacts/v3_gates/source_replay_acoustic.json': b'{"math_sources":{}}',
+            'work/v3_gates/model_384_cuda_gate.json': b'{"width":384}',
+            'work/v3_gates/coupled_384_cuda.json': b'{"hidden_size":384}',
+            'work/v3_gates/v2_readonly_baseline.json': b'{"width":768}',
+            'work/v3_gates/flash_readonly_baseline.json': b'{"source_identity":"old"}',
+            'work/v3_gates/onnx_production_384d/variance/manifest.json': b'{"hidden_size":384}',
+            'work/v3_gates/onnx_production_384d/variance/cuda.log': b'384d current log',
+            'work/v3_gates/old/unit.log': b'old log has no verifiable identity',
+            'work/v3_gates/old/arbitrary.json': b'{"width":768}',
+            'work/v3_gates/model_parameter_counts.json': b'{"width":384}',
+            'work/v3_gates/onnx_production.json': b'{"models":{"variance":{"parameter_count":124831949}}}',
+            'work/v3_gates/source_replay_acoustic.json': b'{"math_sources":{}}',
             'data/full_label/.gitkeep': b'', 'checkpoints/.gitkeep': b'',
             'data/full_label/source.wav': b'audio', 'checkpoints/model.pt': b'weights',
             'env/bin/python': b'python', 'checkpoints/vocal2midi2/llama_runtime/libllama.so': b'library',
@@ -281,10 +281,10 @@ class CloudUnpackTests(unittest.TestCase):
                 'source_replay_acoustic.json': {'source_identity': 'b' * 64, 'parameters': 129101464},
                 'unit_summary.json': {'source_identity': 'not-a-sha'}, 'onnx_production.json': []}
         for name, value in rows.items():
-            self.write('artifacts/v3_gates/' + name, json.dumps(value).encode())
+            self.write('work/v3_gates/' + name, json.dumps(value).encode())
         self.assertEqual(remove_obsolete_flash_state(self.target, expected)['removed'], [])
         for name in rows:
-            self.assertTrue((self.target / 'artifacts/v3_gates' / name).exists())
+            self.assertTrue((self.target / 'work/v3_gates' / name).exists())
 
     def test_cleanup_refuses_changed_new_source_before_deleting(self):
         expected = self.flash_expected()
@@ -304,8 +304,8 @@ class CloudUnpackTests(unittest.TestCase):
             remove_obsolete_flash_state(self.target, expected)
         self.assertEqual(old.read_bytes(), b'old')
         (self.target / 'configs/local.yaml').unlink()
-        path = self.write('artifacts/v3_gates/local_acceptance.json', b'{"passed":false}')
-        expected['artifacts/v3_gates/local_acceptance.json'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        path = self.write('work/v3_gates/local_acceptance.json', b'{"passed":false}')
+        expected['work/v3_gates/local_acceptance.json'] = hashlib.sha256(path.read_bytes()).hexdigest()
         with self.assertRaisesRegex(ValueError, 'source_identity'):
             remove_obsolete_flash_state(self.target, expected)
         self.assertEqual(old.read_bytes(), b'old')
@@ -314,7 +314,7 @@ class CloudUnpackTests(unittest.TestCase):
         expected = self.flash_expected()
         old = self.write('configs/cloud.yaml', b'old config')
         victim = self.write('data/full_label/victim.wav', b'{"width":768}')
-        self.hardlink(victim, self.target / 'artifacts/v3_gates/model_768_cuda_gate.json')
+        self.hardlink(victim, self.target / 'work/v3_gates/model_768_cuda_gate.json')
         with self.assertRaisesRegex(ValueError, '硬链接'):
             remove_obsolete_flash_state(self.target, expected)
         self.assertEqual(victim.read_bytes(), b'{"width":768}')

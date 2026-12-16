@@ -23,7 +23,7 @@ from modules.optimizer import AdamWLinear
 
 
 class ScoreEncoder(nn.Module):
-    """1基mel2ph展开；时长读出先于音符注入，保持元音起拍的既有约束。"""
+    """1基mel2ph展开；DUR 独立接收展开前的字词谱面，逐帧声学条件仍按原对齐展开。"""
     def __init__(self, config, vocabulary, speakers, languages, *, duration=True):
         super().__init__()
         if min(vocabulary - 1, speakers, languages) < 1:
@@ -42,7 +42,7 @@ class ScoreEncoder(nn.Module):
         self.token_note = nn.Linear(2, width)
         self.frame_input = nn.Sequential(nn.Linear(7, width), nn.SiLU(), nn.Linear(width, width))
         # 输出头的所有矩阵都显式标记AdamW，不能让头内第一层误入Muon。
-        self.duration = (nn.Sequential(AdamWLinear(width, width), nn.SiLU(), AdamWLinear(width, 1))
+        self.duration = (nn.Sequential(AdamWLinear(width + 5, width), nn.SiLU(), AdamWLinear(width, 1))
                          if duration else None)
 
     def _speaker_condition(self, speaker_id, speaker_strength=None):
@@ -123,19 +123,36 @@ class ScoreEncoder(nn.Module):
             if (((batch[name] < 0.) | (batch[name] > 1.)) & mask).any():
                 raise ValueError(f'{name}有效帧必须在[0,1]内')
 
-    def encode_tokens(self, tokens, speaker_id, language_id, note_midi, note_rest, speaker_strength=None):
+    def encode_tokens(self, tokens, speaker_id, language_id, note_midi, note_rest, speaker_strength=None,
+                      duration_score=None):
         mask = tokens != 0
         hidden = self.phone(tokens) + self._speaker_condition(speaker_id, speaker_strength)[:, None]
         hidden = hidden + self.language(language_id)[:, None]
         hidden = self.encoder(apply_mask(hidden, mask), mask)
-        duration = self.duration(hidden).squeeze(-1) if self.duration is not None else None
+        duration = None
+        if self.duration is not None:
+            # 五列是组首、组尾、谱面总秒数、起音 MIDI、休止。只注入 DUR，
+            # 不把真实 token_durations、帧数或已经排好的 mel2ph 送回时长头。
+            if duration_score is None:
+                zeros = torch.zeros_like(note_midi)
+                duration_score = torch.stack((zeros, zeros, zeros, note_midi, note_rest.float()), -1)
+            if not torch.onnx.is_in_onnx_export() and not torch.compiler.is_compiling():
+                if (duration_score.shape != (*tokens.shape, 5) or duration_score.device != tokens.device
+                        or not duration_score.is_floating_point()):
+                    raise ValueError('duration_score 必须为同设备浮点 [B,N,5]')
+            score = torch.where(mask[..., None], duration_score.float(), 0.)
+            start, end, seconds, pitch, rest = score.unbind(-1)
+            # 时长按四分之一秒归一后取 log1p；零保留给未知时长，休止单列。
+            length = torch.log1p(seconds * 4.)
+            cond = torch.stack((start, end, length, (pitch - 60.) / 12. * (1. - rest), rest), -1)
+            duration = self.duration(torch.cat((hidden, cond.to(hidden.dtype)), -1)).squeeze(-1)
         notes = torch.stack((note_midi.float() / 127., note_rest.float()), -1)
         return apply_mask(hidden + self.token_note(notes), mask), duration
 
     def encode_score(self, batch):
         midi, rest = self._token_notes(batch)
         tokens, duration = self.encode_tokens(batch['tokens'], batch['speaker_id'], batch['language_id'],
-            midi, rest, batch.get('speaker_strength'))
+            midi, rest, batch.get('speaker_strength'), batch.get('duration_score'))
         frames = F.pad(tokens, (0, 0, 1, 0)).gather(1,
             batch['mel2ph'].unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
         features = torch.stack((batch['note_midi'].float() / 127., batch['note_rest'].float(),
@@ -143,8 +160,10 @@ class ScoreEncoder(nn.Module):
             torch.sin(2. * math.pi * batch['phone_phase']), torch.cos(2. * math.pi * batch['phone_phase'])), -1)
         return apply_mask(frames + self.frame_input(features.to(frames.dtype)), batch['frame_mask']), duration
 
-    def predict_durations(self, tokens, speaker_id, language_id, note_midi, note_rest, speaker_strength=None):
-        _, duration = self.encode_tokens(tokens, speaker_id, language_id, note_midi, note_rest, speaker_strength)
+    def predict_durations(self, tokens, speaker_id, language_id, note_midi, note_rest, speaker_strength=None,
+                          duration_score=None):
+        _, duration = self.encode_tokens(tokens, speaker_id, language_id, note_midi, note_rest,
+                                         speaker_strength, duration_score)
         if duration is None:
             raise ValueError('ACO没有时长预测头')
         return torch.expm1(duration.float().clamp(0., 10.)).clamp_min(1e-4) * (tokens != 0)

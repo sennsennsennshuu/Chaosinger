@@ -16,7 +16,7 @@ from preprocessing.dataset_registry import scan_registry
 
 class RegistrationCliTests(unittest.TestCase):
     def setUp(self):
-        parent = Path('artifacts/test_registration')
+        parent = Path('work/test_registration')
         parent.mkdir(parents=True, exist_ok=True)
         temporary = tempfile.TemporaryDirectory(dir=parent)
         self.addCleanup(temporary.cleanup)

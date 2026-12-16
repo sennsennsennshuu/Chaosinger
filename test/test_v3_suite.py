@@ -39,7 +39,7 @@ def main():
                 'skipped': [{'test': test.id(), 'reason': reason} for test, reason in result.skipped],
                 'failures': [{'test': test.id(), 'traceback': details} for test, details in result.failures],
                 'errors': [{'test': test.id(), 'traceback': details} for test, details in result.errors]}
-    atomic_json(Path('artifacts/v3_gates/unit_summary.json'), document)
+    atomic_json(Path('work/v3_gates/unit_summary.json'), document)
     print(json.dumps({key: document[key] for key in ('passed', 'tests_run', 'passed_count')},
                      ensure_ascii=False), flush=True)
     return 0 if document['passed'] else 1

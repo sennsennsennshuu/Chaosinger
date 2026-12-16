@@ -235,7 +235,7 @@ class TestV3AutoLabelingOptions(unittest.TestCase):
                       {"game_steps": []}, {"game_steps": [0., .5, .5]},
                       {"game_steps": [0., .9, .8]}, {"game_steps": [False, .5]},
                       {"asr_engine": "auto"}, {"device": "vulkan"}, {"stop_after": "guessed"},
-                      {"vocabulary": [], "vocabulary_path": "artifacts/vocab.json"}):
+                      {"vocabulary": [], "vocabulary_path": "work/vocab.json"}):
             with self.subTest(value=value), self.assertRaises((TypeError, ValueError)):
                 effective_auto_labeling(value)
 
@@ -276,7 +276,7 @@ class TestV3AutoLabelingOptions(unittest.TestCase):
 class TestV3SliceMetadata(unittest.TestCase):
     @staticmethod
     def chunks():
-        return [{"audio": f"artifacts/unit/chunk_{i}.wav", "start_sample": a,
+        return [{"audio": f"work/unit/chunk_{i}.wav", "start_sample": a,
                  "end_sample": b, "sample_rate": 1000, "num_samples": b - a}
                 for i, (a, b) in enumerate(((0, 1000), (1000, 2500), (6001, 7001)))]
 
@@ -388,7 +388,7 @@ class TestV3ChunkedAsr(unittest.TestCase):
 class _TemporaryProjectArtifacts(unittest.TestCase):
     def setUp(self):
         # 所有测试数据只在本项目真实目录创建，并随测试销毁，禁止系统临时目录/VM。
-        self.temp = tempfile.TemporaryDirectory(prefix="test_v3_flexible_", dir="artifacts")
+        self.temp = tempfile.TemporaryDirectory(prefix="test_v3_flexible_", dir="work")
         self.root = Path(self.temp.name).relative_to(PROJECT_ROOT) if Path(self.temp.name).is_absolute() else Path(self.temp.name)
 
     def tearDown(self):
@@ -522,7 +522,10 @@ class TestV3AutoLabelingIntegration(_TemporaryProjectArtifacts):
         dataset = {**request["contract"]["dataset"], "name": "unit", "language": "zh",
                    "audio_files": [source["path"]], "auto_labeling": {"max_decode_tokens": 700}}
         def preflight(options, **_kwargs):
-            return {"options": options, "source_files": {}, "model_files": {},
+            # 只替身推理模型，使用真实词典摘要，覆盖最终发布前的词典一致性复核。
+            from basics.phonemes import normalize_phoneme_policy
+            bindings = normalize_phoneme_policy(options)["dictionary_sha256"]
+            return {"options": options, "source_files": bindings, "model_files": {},
                     "environment": {"unit": True}}
         def fake_worker(command, **_kwargs):
             # 只替代模型推理；公开发布路径、元数据与输出SHA仍走真实入口。

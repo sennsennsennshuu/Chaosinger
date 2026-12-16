@@ -68,17 +68,17 @@ class FileSFTP:
 
 class CloudSyncTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path('artifacts/test_cloud_sync') / uuid4().hex
+        self.root = Path('work/test_cloud_sync') / uuid4().hex
         self.root.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, self.root)
         self.remote = self.root / 'remote'
-        (self.remote / 'artifacts/sync').mkdir(parents=True)
+        (self.remote / 'work/sync').mkdir(parents=True)
         self.package = self.root / 'source.tar.gz'
         self.package.write_bytes(b'real-archive-payload')
         self.victim = self.root / 'v2_victim.bin'
         self.victim.write_bytes(b'protected-victim-bytes')
         self.sftp = FileSFTP(self.remote)
-        self.relative = 'artifacts/sync/' + 'a' * 16 + '.' + 'b' * 32 + '.tar.gz'
+        self.relative = 'work/sync/' + 'a' * 16 + '.' + 'b' * 32 + '.tar.gz'
         self.reservation = {'prepared': True, 'safe_root': sync.REMOTE_ROOT, 'archive': self.relative,
                             'nonce': 'b' * 32, 'root_identity': {}, 'parent_identity': {}}
         self.destination = sync.REMOTE_ROOT + '/' + self.relative

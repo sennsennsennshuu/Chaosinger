@@ -126,6 +126,8 @@ class Qwen3ASRDmlConfig:
     max_decode_tokens: int = 512
     llama_backend: str = "auto"
     verbose: bool = False
+    # 独立传递编码器设备，旧 use_dml=False 无法区分 CUDA 和 CPU。
+    encoder_device: str | None = None
 
 
 class Qwen3ASRDmlModel:
@@ -134,7 +136,7 @@ class Qwen3ASRDmlModel:
         self.device = (
             "metal+cpu"
             if config.llama_backend == "metal"
-            else ("dml+cpu" if config.use_dml else "cpu")
+            else ("cuda+cpu" if config.encoder_device == "cuda" else ("dml+cpu" if config.use_dml else "cpu"))
         )
         if _has_onnx_model_files(config.model_dir):
             from .onnx_runtime import QwenOnnxASREngine
@@ -153,6 +155,7 @@ class Qwen3ASRDmlModel:
                     encoder_frontend_fn=config.encoder_frontend_fn,
                     encoder_backend_fn=config.encoder_backend_fn,
                     use_dml=config.use_dml,
+                    encoder_device=config.encoder_device,
                     chunk_size=config.chunk_size,
                     memory_num=config.memory_chunks,
                     max_decode_tokens=config.max_decode_tokens,
@@ -210,6 +213,7 @@ class Qwen3ASRDmlModel:
                 encoder_frontend_fn=encoder_frontend_fn,
                 encoder_backend_fn=encoder_backend_fn,
                 use_dml=use_dml(requested_device),
+                encoder_device=requested_device,
                 chunk_size=chunk_size,
                 memory_chunks=memory_chunks,
                 max_decode_tokens=max_decode_tokens,

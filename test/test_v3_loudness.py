@@ -240,7 +240,7 @@ class TestV3LoudnessOptions(unittest.TestCase):
 
 class TestV3LoudnessWorkerIntegration(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="test_v3_loudness_", dir="artifacts")
+        self.temp = tempfile.TemporaryDirectory(prefix="test_v3_loudness_", dir="work")
         path = Path(self.temp.name)
         self.root = path.relative_to(PROJECT_ROOT) if path.is_absolute() else path
 
@@ -304,6 +304,27 @@ class TestV3LoudnessWorkerIntegration(unittest.TestCase):
         self.assertEqual(repeated["stages"]["slicer"]["reused_items"], 1)
         self.assertEqual(repeated["raw_recordings"], first["raw_recordings"])
 
+    def test_parallel_slicing_keeps_order_rejections_and_resume(self):
+        """并发切片不得串写录音、漏算失败记录或改变后续串行恢复的内容。"""
+        request = self.request()
+        original = request["sources"][0]
+        for i, seconds in enumerate((1.5, .12, 2.5, 1., 3.)):
+            path = self.root / f"parallel_{i}.wav"
+            sf.write(path, sine(seconds, 16000, .12, 300 + i * 37), 16000, subtype="FLOAT")
+            request["sources"].append({**original, "path": path.as_posix(), "sha256": sha256_file(path)})
+        with patch.dict("os.environ", {"CHAOSINGER_SLICE_WORKERS": "2"}):
+            result = run_worker_request(request)
+        ordered = [s["path"] for s in request["sources"]]
+        self.assertEqual([s["path"] for s in result["raw_recordings"]], ordered)
+        self.assertEqual([r["source"] for r in result["rejections"]], [ordered[2]])
+        self.assertEqual([r["source"] for r in result["recording_details"]], ordered[:2] + ordered[3:])
+        self.assertEqual(result["stages"]["slicer"]["successful_items"], 5)
+        with patch.dict("os.environ", {"CHAOSINGER_SLICE_WORKERS": "0"}):
+            resumed = run_worker_request(request)
+        self.assertEqual(resumed["stages"]["slicer"]["reused_items"], 5)
+        self.assertEqual(resumed["recording_details"], result["recording_details"])
+        self.assertEqual(resumed["rejections"], result["rejections"])
+
     def test_disabled_float_output_preserves_over_full_scale_values(self):
         request = self.request({"loudness_norm_enabled": False},
                                sine(1., sr=16000, amplitude=1.5).astype(np.float32))
@@ -354,7 +375,10 @@ class TestV3LoudnessWorkerIntegration(unittest.TestCase):
             return {"phone_events": tifa["phone_events"], "note_events": game["note_events"],
                     "words": [], "units": [], "vowel_onset_errors_s": [0.]}
         def preflight(options, **_kwargs):
-            return {"options": options, "source_files": {}, "model_files": {}, "environment": {"unit": True}}
+            # 只替身推理模型，使用真实词典摘要，覆盖最终发布前的词典一致性复核。
+            from basics.phonemes import normalize_phoneme_policy
+            bindings = normalize_phoneme_policy(options)["dictionary_sha256"]
+            return {"options": options, "source_files": bindings, "model_files": {}, "environment": {"unit": True}}
         def execute(command, **_kwargs):
             pending = json.loads(Path(command[command.index("--worker-request") + 1]).read_text(encoding="utf-8"))
             result = run_worker_request(pending)

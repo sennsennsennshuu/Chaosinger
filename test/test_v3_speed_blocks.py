@@ -31,7 +31,7 @@ from modules.neural.split import AcousticSinger
 from test.test_v3_model import fixture_batch, fixture_state
 
 
-BEFORE = Path('artifacts/training_speed_20261209/before')
+BEFORE = Path('work/training_speed_20261209/before')
 
 
 def small_config(mode=False, *, layers=1, dropout=0., drop_path=0.):

@@ -45,6 +45,7 @@ class ASREngineConfig:
     max_decode_tokens: int = 512
     llama_backend: str = "auto"
     verbose: bool = True
+    encoder_device: Optional[str] = None
 
 
 @dataclass

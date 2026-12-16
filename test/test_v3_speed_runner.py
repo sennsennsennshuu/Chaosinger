@@ -144,7 +144,7 @@ class SpeedRunnerTests(unittest.TestCase):
         self.assertFalse(any('_orig_mod' in k for k in model.state_dict()))
 
     def test_persistent_workers_reuse_pids_and_interval_ema_resume_is_exact(self):
-        root=Path('artifacts/training_speed_20261209/runner_tests')
+        root=Path('work/training_speed_20261209/runner_tests')
         root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as name:
             base=Path(name).resolve().relative_to(PROJECT_ROOT)

@@ -110,6 +110,7 @@ class HValidationTests(unittest.TestCase):
         event = Event(step=7)
         event.summary.value.add(tag='valid/physics/waveform/pred/soft/lf_cycle_coh', simple_value=.997)
         event.summary.value.add(tag='valid/loss/lf_cycle_coherence', simple_value=.002)
+        event.summary.value.add(tag='preview/sample_00/mel').image.width = 128
         payload, removed = filter_acoustic_event(event.SerializeToString())
         self.assertEqual(removed, [])
         self.assertEqual(payload, event.SerializeToString())
@@ -154,7 +155,7 @@ class HValidationTests(unittest.TestCase):
 
     def test_valid_short_phrase_and_missing_audio_do_not_abort_validation(self):
         from test.test_v3_preprocessing import fixture
-        root = Path('artifacts/h_section_20261210/validation_tests')
+        root = Path('work/h_section_20261210/validation_tests')
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as temporary:
             temporary = Path(temporary).resolve().relative_to(PROJECT_ROOT)
@@ -195,7 +196,7 @@ class HValidationTests(unittest.TestCase):
 
     def test_real_var_and_aco_validation_reports_metrics_and_keeps_rng_weights(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-        root = Path('artifacts/h_section_20261210/validation_tests')
+        root = Path('work/h_section_20261210/validation_tests')
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as temporary:
             temporary = Path(temporary).resolve().relative_to(PROJECT_ROOT)
@@ -203,6 +204,13 @@ class HValidationTests(unittest.TestCase):
             var_config = small_config(temporary / 'var')
             var = fixture_trainer(var_config, manifest, engineering=True)
             try:
+                # PVR 需要完整的连续有声窗。固定未训练夹具的清浊分类，避免其它层
+                # 初始化消耗的随机数变化使测试偶然没有可测窗口；保留真实推理及断言。
+                with torch.no_grad():
+                    var.model.prior.voicing.weight[0].zero_()
+                    var.model.prior.voicing.bias[0].fill_(8.)
+                    for name in ('prior.voicing.weight', 'prior.voicing.bias'):
+                        var.ema[name].copy_(var.model.state_dict()[name])
                 original = deepcopy(var.model.state_dict())
                 rng = _capture_rng(var.device)
                 result = var.validate()

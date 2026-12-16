@@ -21,7 +21,7 @@ from utils.checkpoint import atomic_json, file_sha256
 
 def verify_v2_readonly():
     """只读复核迁移时冻结的原文件，绝不修补或回写v2。"""
-    baseline = artifact_path('artifacts/v3_gates/v2_readonly_baseline.json')
+    baseline = artifact_path('work/v3_gates/v2_readonly_baseline.json')
     if not baseline.is_file():
         return {'verified': False, 'reason': '未保存本机v2迁移基线；云端使用其独立只读输入登记'}
     document = read_json(baseline)
@@ -39,7 +39,7 @@ def verify_flash_readonly(*, required=False):
     仅只读原项目，不把缺失或改变的文件自动修回；原录音另由test_only夹具逐SHA核验。
     云端使用原位覆盖目录，不要求存在仅本机适用的兄弟目录基线。
     """
-    path = artifact_path('artifacts/v3_gates/flash_readonly_baseline.json')
+    path = artifact_path('work/v3_gates/flash_readonly_baseline.json')
     if not path.is_file():
         if required:
             raise RuntimeError('本轮flash缺少v2/v3只读隔离基线')
@@ -64,8 +64,8 @@ def verify_flash_readonly(*, required=False):
 def verify_g_preservation():
     """G升级保留协调会话最新文档和32维契约，不批量重写README/use/SPEC。"""
     # H 为用户后续正式授权；使用独立快照，不覆写 G 历史保护证据。
-    current=artifact_path('artifacts/h_section_20261210/preservation.json')
-    baseline=current if current.is_file() else artifact_path('artifacts/v3_gates/g7_20261209_baseline.json')
+    current=artifact_path('work/h_section_20261210/preservation.json')
+    baseline=current if current.is_file() else artifact_path('work/v3_gates/g7_20261209_baseline.json')
     if not baseline.is_file():
         return {'verified':False,'reason':'非G本地验收现场'}
     frozen=read_json(baseline)
@@ -98,7 +98,7 @@ def _verify_source_files(files, description):
 
 
 def collect_label_gate(name):
-    path = artifact_path('artifacts/v3_gates/' + name + '.json')
+    path = artifact_path('work/v3_gates/' + name + '.json')
     document = read_json(path)
     if (document.get('passed') is not True or document.get('schema_version') != 3
             or document.get('real_model_inference') is not True):
@@ -122,8 +122,8 @@ def collect_formal_cuda():
     按实际依赖文件逐SHA绑定；其它无关CLI或文档改变不伪称数学实现变化。
     总验收仍会再绑定完整source_identity与同一次完整单元门禁。
     """
-    model_path = artifact_path('artifacts/v3_gates/model_384_cuda_gate.json')
-    coupled_path = artifact_path('artifacts/v3_gates/coupled_384_cuda.json')
+    model_path = artifact_path('work/v3_gates/model_384_cuda_gate.json')
+    coupled_path = artifact_path('work/v3_gates/coupled_384_cuda.json')
     model, coupled = read_json(model_path), read_json(coupled_path)
     expected_config = vars(load_config('configs/acoustic.yaml').model)
     for label, document in (('正式模型CUDA', model), ('coupled CUDA', coupled)):
@@ -131,7 +131,7 @@ def collect_formal_cuda():
                 or document.get('model_config') != expected_config):
             raise RuntimeError(label + '不是当前384d正式配置的成功回执')
         _verify_source_files(document.get('source_files'), label)
-    for name, count in (('VarianceSinger', 124830029), ('AcousticSinger', 129226648)):
+    for name, count in (('VarianceSinger', 124831949), ('AcousticSinger', 129226648)):
         result = model.get('results', {}).get(name, {})
         if (result.get('parameters') != count or result.get('width') != 384
                 or result.get('all_parameters_have_finite_gradients') is not True
@@ -160,7 +160,7 @@ def collect_formal_cuda():
         raise RuntimeError('正式coupled回执声码器权重已改变')
     return {'model_receipt_sha256': file_sha256(model_path),
             'coupled_receipt_sha256': file_sha256(coupled_path),
-            'parameters': {'variance': 124830029, 'acoustic': 129226648},
+            'parameters': {'variance': 124831949, 'acoustic': 129226648},
             'peak_coupled_allocated_bytes': coupled['peak_allocated_bytes'],
             'scope': 'short_window_engineering_only; no_formal_training_throughput_claim'}
 
@@ -190,7 +190,7 @@ def real_training_manifest():
     if any((entry.get('source_record', {}).get('source_identity') or {}).get('file') != origin_path
            for entry in reader.entries):
         raise RuntimeError('真实训练缓存未绑定本轮三条原音test_only来源')
-    atomic_json(artifact_path('artifacts/v3_preprocessing_dualtrack/delivery.json'),
+    atomic_json(artifact_path('work/v3_preprocessing_dualtrack/delivery.json'),
                 {'schema_version': 3, 'status': 'frozen', 'reader_identity': reader.identity,
                  'origin_sha256': file_sha256(PROJECT_ROOT/origin_path),
                  'unique_original_wav_count': origins['unique_original_wav_count'],
@@ -204,7 +204,7 @@ def collect_deployment():
     from deployment.ort_runtime import load_package
     from test.test_v3_deployment_replay import math_sources
     from test.test_v3_onnx_production import validate_production_vocabulary_package
-    path = artifact_path('artifacts/v3_gates/onnx_production.json')
+    path = artifact_path('work/v3_gates/onnx_production.json')
     document = read_json(path)
     if document.get('passed') is not True or document.get('interface') != INTERFACE:
         raise RuntimeError('正式大图ONNX生产门禁未通过')
@@ -232,7 +232,7 @@ def collect_deployment():
         size = (directory/'model.onnx').stat().st_size
         if entry.get('model_bytes') != size:
             raise RuntimeError('生产门禁单文件大小与当前图不一致：' + task)
-        replay_path = artifact_path('artifacts/v3_gates/source_replay_' + task + '.json')
+        replay_path = artifact_path('work/v3_gates/source_replay_' + task + '.json')
         replay = read_json(replay_path)
         if (replay.get('passed') is not True or replay.get('manifest_sha256') != digest
                 or replay.get('math_sources') != math_sources() or len(replay.get('cases', [])) < 3):
@@ -315,7 +315,7 @@ def main(argv=None):
         raise ValueError('请从v3项目根运行')
     if args.finalize and not args.run_tests:
         raise ValueError('封口必须在同一次执行中跑完整单元测试')
-    output = artifact_path('artifacts/v3_gates')
+    output = artifact_path('work/v3_gates')
     output.mkdir(parents=True, exist_ok=True)
     for name in ('base', 'variance', 'acoustic'):
         load_config('configs/' + name + '.yaml')

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from filelock import FileLock,Timeout
 from training.tensorboard_view import AcousticEventView
 from utils.checkpoint import contained_path
+from basics.config import artifact_path
 
 
 @contextmanager
@@ -32,7 +33,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.poll_seconds <= 60:
         parser.error('轮询间隔须在 1 到 60 秒之间')
-    source, destination = contained_path(args.source), contained_path(args.out)
+    source, destination = contained_path(args.source), artifact_path(args.out)
     if not source.is_dir():
         parser.error('原事件目录不存在')
     destination.mkdir(parents=True, exist_ok=True)

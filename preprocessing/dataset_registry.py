@@ -2,7 +2,7 @@
 
 正式根为 full_label/no_label。旧 CSV 的显式身份、语言分区和歌曲规则仍通过
 metadata_template 或条目字段复用；没有声明的来源只进入待注册报告，不能训练。
-测试/原音频门禁可显式使用 artifacts 下的 test_only 配置，不污染正式两根。
+测试/原音频门禁可显式使用 work 下的 test_only 配置，不污染正式两根。
 """
 from __future__ import annotations
 
@@ -135,13 +135,13 @@ def _read_config(path):
     if not isinstance(roots, dict) or set(roots) != set(LABEL_MODES):
         raise ValueError('data_roots 必须显式绑定 full_label 和 auto_vocal2midi2')
     test_only = document.get('test_only') is True
-    if test_only and not source.resolve().is_relative_to((PROJECT_ROOT / 'artifacts').resolve()):
-        raise ValueError('test_only 注册只能位于 artifacts 内')
+    if test_only and not source.resolve().is_relative_to((PROJECT_ROOT / 'work').resolve()):
+        raise ValueError('test_only 注册只能位于 work 内')
     for mode, value in roots.items():
         root = input_path(value)
         if test_only:
-            if not root.resolve().is_relative_to((PROJECT_ROOT / 'artifacts').resolve()):
-                raise ValueError('门禁双根只能位于 artifacts 内')
+            if not root.resolve().is_relative_to((PROJECT_ROOT / 'work').resolve()):
+                raise ValueError('门禁双根只能位于 work 内')
         elif value != DEFAULT_ROOTS[mode]:
             raise ValueError('正式 data_roots 只能是 data/full_label 和 data/no_label')
         if root.is_symlink() or root.is_junction():

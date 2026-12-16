@@ -54,7 +54,7 @@ class VRAssetsCase(unittest.TestCase):
 
     def upload(self, name=MODEL, *, payload=None):
         data = self.payloads[name] if payload is None else payload
-        archive = 'artifacts/sync/' + 'a' * 16 + '.' + uuid4().hex + '.tar.gz'
+        archive = 'work/sync/' + 'a' * 16 + '.' + uuid4().hex + '.tar.gz'
         reservation = unpack.prepare_destination(self.target, archive)
         path = self.target / archive
         path.write_bytes(data)

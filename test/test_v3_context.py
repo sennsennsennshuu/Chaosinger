@@ -518,7 +518,7 @@ class ContextRunnerWiringTests(unittest.TestCase):
         t.max_steps = 4
         t.max_batch_size, t.max_batch_frames = 1, 2000
         t.accumulate_grad_batches = 2
-        t.output_dir = 'artifacts/context_in_memory_only'
+        t.output_dir = 'work/context_in_memory_only'
         t.log_every = t.save_every = t.validate_every = 100
         t.aco_state_jitter_std_min, t.aco_state_jitter_std_max = .01, .02
         t.oral_gain_probability = 1.

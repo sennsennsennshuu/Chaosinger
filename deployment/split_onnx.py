@@ -25,7 +25,7 @@ class VarianceGraph(nn.Module):
         self.model = model
         self.frozen_speaker = frozen_speaker
         batch_fields = tuple(name for name in BATCH_FIELDS if frozen_speaker is None or name != 'speaker_id')
-        self.input_names = batch_fields + OVERRIDE_FIELDS
+        self.input_names = batch_fields + ('duration_score',) + OVERRIDE_FIELDS
 
     def forward(self, *arguments):
         inputs = dict(zip(self.input_names, arguments, strict=True))
@@ -34,6 +34,7 @@ class VarianceGraph(nn.Module):
             # 冻结单声线模式与 v2 一致：从图输入移除 speaker_id，内部固定路由到第 0 行。
             batch['speaker_id'] = torch.full((inputs['tokens'].shape[0],), self.frozen_speaker,
                                              dtype=torch.long, device=inputs['tokens'].device)
+        batch['duration_score'] = inputs['duration_score']
         result = self.model.predict(batch, {name: inputs[name] for name in OVERRIDE_FIELDS})
         # 不重编码、不重新归一化，condition_state就是模型本次最终状态。
         return tuple(result[name] for name in self.output_names)

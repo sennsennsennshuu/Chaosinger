@@ -1,7 +1,7 @@
 """v3 预处理的数值、未知标签门控及缓存事务门禁。
 
 测试夹具只使用内部小数组，不定义正式模型档位。临时音频和缓存全部位于
-v3/artifacts；不改 v2、不训练、也不访问云端。真实 ONNX 门禁另在同前缀文件。
+v3/work；不改 v2、不训练、也不访问云端。真实 ONNX 门禁另在同前缀文件。
 """
 from __future__ import annotations
 
@@ -321,7 +321,7 @@ class TestV3PreprocessingCache(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.arrays = fixture_arrays()
-        cls.parent = PROJECT_ROOT / 'artifacts' / 'test_v3_preprocessing'
+        cls.parent = PROJECT_ROOT / 'work' / 'test_v3_preprocessing'
         cls.parent.mkdir(parents=True, exist_ok=True)
 
     def setUp(self):
@@ -368,7 +368,7 @@ class TestV3PreprocessingCache(unittest.TestCase):
 
     def test_cache_output_cannot_escape_to_v2(self):
         with self.assertRaises(ValueError):
-            V3FeatureCache('../v2/artifacts/forbidden_preprocessing_test', dataset_stage='pretrain', binding={}, tables=TABLES)
+            V3FeatureCache('../v2/work/forbidden_preprocessing_test', dataset_stage='pretrain', binding={}, tables=TABLES)
 
     def test_old_schema_manifest_is_rejected(self):
         document = json.loads(self.cache.path.read_bytes())
@@ -573,7 +573,7 @@ class TestV3PreprocessingPublicAndRawCSV(unittest.TestCase):
         import csv
         import soundfile as sf
         from preprocessing.pipeline import prepare_from_csv
-        parent = PROJECT_ROOT / 'artifacts' / 'test_v3_preprocessing'
+        parent = PROJECT_ROOT / 'work' / 'test_v3_preprocessing'
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='csv_', dir=parent) as temp:
             root = Path(temp)
@@ -590,7 +590,7 @@ class TestV3PreprocessingPublicAndRawCSV(unittest.TestCase):
             import yaml
             no_label = root / 'no_label'
             no_label.mkdir()
-            # 原始 CSV 的根在门禁的 full_label/<dataset_name> 下；所有写入留在 artifacts。
+            # 原始 CSV 的根在门禁的 full_label/<dataset_name> 下；所有写入留在 work。
             full = root / 'full_label'
             full.mkdir()
             raw.rename(full / 'raw_fixture')
@@ -619,7 +619,7 @@ class TestV3PreprocessingPublicAndRawCSV(unittest.TestCase):
 
     def test_dataset_recipe_rejects_old_schema_and_old_root_format(self):
         from preprocessing.dataset_config import load_sources
-        parent = PROJECT_ROOT / 'artifacts' / 'test_v3_preprocessing'
+        parent = PROJECT_ROOT / 'work' / 'test_v3_preprocessing'
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='recipe_', dir=parent) as temp:
             path = Path(temp) / 'sources.yaml'

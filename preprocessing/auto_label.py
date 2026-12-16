@@ -14,6 +14,7 @@ import csv
 import importlib.metadata
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,7 +42,10 @@ def normalize_options(auto_labeling, local_auto_labeling=None):
             raise ValueError(f"模型目录越出显式 checkpoint_root: {key}")
         o[key] = p.as_posix()
     if o["asr_engine"] == "qwen3" and not o.get("llama_runtime_dir"):
-        o["llama_runtime_dir"] = (root / "llama_runtime").as_posix()
+        # 明确选择实例上的独立 CUDA 库，路径随生效配置进入断点身份；
+        # 不把这台机器编译的架构写入两端共享的 dataset.yaml。
+        cuda_dir = os.environ.get("CHAOSINGER_QWEN_CUDA_RUNTIME") if o["device"] in ("gpu", "cuda") else None
+        o["llama_runtime_dir"] = cuda_dir or (root / "llama_runtime").as_posix()
     if o.get("llama_runtime_dir"):
         o["llama_runtime_dir"] = relative_path(o["llama_runtime_dir"]).as_posix()
     policy = normalize_phoneme_policy(o)
@@ -58,6 +62,27 @@ def normalize_options(auto_labeling, local_auto_labeling=None):
         o[key] = policy[key]
     canonical(o)
     return o
+
+
+def _runtime_versions():
+    """记录实际安装的发行包。ORT 的 CPU、CUDA 和 DirectML 包共用同一个导入名。"""
+    versions = {}
+    for package in ("numpy", "scipy", "soundfile", "librosa", "numba", "llvmlite", "PyYAML", "mido"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            raise RuntimeError(f"真实推理缺少依赖{package}；请在项目真实env按setup文档安装") from None
+    # 仅识别实际安装的发行包，不把包名当成设备可用的证据；
+    # 请求的后端仍由 model_preflight 检查 provider，推理时再实际创建会话。
+    installed = {}
+    for package in ("onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"):
+        try:
+            installed[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    if not installed:
+        raise RuntimeError("真实推理缺少依赖onnxruntime；请安装与目标设备匹配的发行包")
+    return {**versions, **installed}
 
 
 def model_preflight(auto_labeling, *, language="zh"):
@@ -112,9 +137,19 @@ def model_preflight(auto_labeling, *, language="zh"):
         runtime = json.loads(manifest.read_text(encoding="utf-8"))
         if runtime.get("schema_version") != 3 or runtime.get("llama_cpp_tag") != "b9453" or runtime.get("platform") != sys.platform:
             raise ValueError("运行库不是本平台b9453，不能携带Windows DLL到Linux")
-        if runtime.get("upstream_vocal2midi_commit") != UPSTREAM_COMMIT or runtime.get("backend") != "cpu":
+        backend = runtime.get("backend")
+        if runtime.get("upstream_vocal2midi_commit") != UPSTREAM_COMMIT or backend not in ("cpu", "cuda"):
             raise ValueError("运行库来源/后端合同不匹配")
         mandatory = ("llama.dll", "ggml.dll", "ggml-base.dll") if sys.platform == "win32" else ("libllama.so", "libggml.so", "libggml-base.so")
+        if backend == "cuda":
+            from preprocessing.vocal2midi_setup import CUDA_COMMIT
+            if (sys.platform != "linux" or runtime.get("source", {}).get("commit") != CUDA_COMMIT
+                    or o["device"] not in ("cuda", "gpu") or "CUDAExecutionProvider" not in ort.get_available_providers()):
+                raise RuntimeError("Qwen CUDA 解码需要固定 b9453 Linux 构建及 CUDA 推理设备")
+            mandatory += ("libggml-cuda.so", "libggml-cpu.so")
+        elif (o["device"] in ("gpu", "cuda") and os.environ.get("CHAOSINGER_QWEN_CUDA_RUNTIME")
+              and root == Path(os.environ["CHAOSINGER_QWEN_CUDA_RUNTIME"])):
+            raise RuntimeError("指定的 CUDA 解码目录实际为 CPU 运行库")
         for name in mandatory:
             if name not in runtime.get("library_files", {}):
                 raise ValueError(f"runtime_manifest缺少{name}")
@@ -147,12 +182,7 @@ def model_preflight(auto_labeling, *, language="zh"):
     candidates += [p for p in Path("preprocessing/vocal2midi_primary").rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix not in (".pyc", ".nbc", ".nbi")]
     for p in sorted(set(candidates)):
         source_files[p.as_posix()] = sha256_file(p)
-    versions = {}
-    for package in ("numpy", "scipy", "soundfile", "onnxruntime", "librosa", "numba", "llvmlite", "PyYAML", "mido"):
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            raise RuntimeError(f"真实推理缺少依赖{package}；请在项目真实env按setup文档安装") from None
+    versions = _runtime_versions()
     return {"schema_version": 3, "options": o, "source_files": source_files, "model_files": files,
             "source_sha256": digest(source_files), "model_sha256": digest(files),
             "runtime": runtime, "environment": {"python": sys.version, "platform": sys.platform,
@@ -184,7 +214,10 @@ def validate_target_vocabulary(vocabulary, policy):
 
 def validate_target_phone_events(phone_events, language, options):
     """自动标签产物必须经统一解析回查，包含 AP/SP，也检查零时长标签的拼写。"""
-    policy = normalize_phoneme_policy(options)
+    _validate_phones(phone_events, language, options, normalize_phoneme_policy(options))
+
+
+def _validate_phones(phone_events, language, options, policy):
     legal = set(policy['phonemes_by_language'].get(language, ())) | set(policy['global_phonemes'])
     if language not in policy['phonemes_by_language']:
         raise ValueError('自动标注语种缺少统一词典: ' + language)
@@ -304,8 +337,18 @@ def auto_label_dataset(dataset, auto_labeling, output_dir, *, stage="all"):
                 "continuous_f0": "external_RMVPE_not_GAME", "listening_acceptance": "not_performed"}
             # 把索引作为原子快照发布；报告最后写，消费者据其SHA读取完整匹配版本。
             rows = result.pop("rows", [])
+            # 每轮发布按语种重读并比对预检 SHA；同一轮所有行共享该快照。
+            # 逐片解析整本多语种词典会让验收耗时随片数和词典大小相乘。
+            policies = {}
             for row in rows:
-                validate_target_phone_events(row["phone_events"], row["language"], preflights[row["language"]]["options"])
+                lang = row["language"]
+                opts = preflights[lang]["options"]
+                if lang not in policies:
+                    policy = normalize_phoneme_policy(opts)
+                    if any(source_files.get(p) != sha for p, sha in policy["dictionary_sha256"].items()):
+                        raise ValueError("自动标注期间词典已改变，拒绝发布不一致的音素")
+                    policies[lang] = policy
+                _validate_phones(row["phone_events"], lang, opts, policies[lang])
             jsonl_path, csv_path = work / "transcriptions.jsonl", work / "transcriptions.csv"
             atomic_bytes(jsonl_path, b"".join(canonical(r) + b"\n" for r in rows))
             text = io.StringIO(newline="")
@@ -340,6 +383,10 @@ def auto_label_dataset(dataset, auto_labeling, output_dir, *, stage="all"):
 
 
 
+class _ASRRuntimeFailure(RuntimeError):
+    """模型加载、设备和原生执行失败不能计为单条音频质量问题。"""
+
+
 def run_worker_request(request):
     """五阶段原子SHA断点管线；整曲响度仅在slicer提交前计算一次。
 
@@ -353,14 +400,17 @@ def run_worker_request(request):
     import numpy as np
     import soundfile as sf
     from preprocessing.vocal2midi_runtime import RealModels, slice_recording, align_word_notes, slice_metadata, SLICE_OPTION_KEYS
-    import os
-    os.environ["NUMBA_CACHE_DIR"] = str((PROJECT_ROOT / "artifacts/vocal2midi_runtime/numba").resolve())
+    os.environ["NUMBA_CACHE_DIR"] = str((PROJECT_ROOT / "work/vocal2midi_runtime/numba").resolve())
     work = relative_path(request["work_dir"], output=True)
     out = relative_path(request["output_dir"], output=True)
     binding = request["binding"]
     limit = len(STAGES) - 1 if request["stage"] == "all" else STAGES.index(request["stage"])
     stages = {name: {"executed": False, "executed_this_run": False, "successful_items": 0, "reused_items": 0} for name in STAGES}
     rows, errors, rejected, output_files, details = [], [], [], {}, []
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+    count_lock = Lock()
     models, raw_recordings = {}, []
 
     def stage_call(name, folder, depends, function, options, files=()):
@@ -372,61 +422,84 @@ def run_worker_request(request):
             data = function()
             payload_files = data.get("artifact_files", list(files))
             save_stage(receipt, stage_binding, data, payload_files)
-        status = stages[name]
-        status["executed"] = True
-        status["executed_this_run"] |= not reused
-        status["successful_items"] += 1
-        status["reused_items"] += int(reused)
+        with count_lock:
+            status = stages[name]
+            status["executed"] = True
+            status["executed_this_run"] |= not reused
+            status["successful_items"] += 1
+            status["reused_items"] += int(reused)
         return data
 
-    try:
+    def prepare_source(source, options, folder, key, raw_record):
+        """每首的波形、响度和闭包均为线程私有，只把小型切片收据交还主线程。"""
+        # 读取前后都校验原音，避免扫描和推理之间来源被其他进程替换。
+        if sha256_file(source["path"]) != source["sha256"]:
+            raise ValueError("source_changed: 原音SHA在推理前改变")
+        wave, sr = sf.read(source["path"], dtype="float32", always_2d=True)
+        if wave.shape[1] != 1:
+            if request["contract"]["dataset"].get("channel_policy") not in ("mean_mono", "mean"):
+                raise ValueError("多声道必须显式声明mean_mono，不能暗中混音")
+        wave = wave.mean(axis=1)
+        if sha256_file(source["path"]) != source["sha256"] or not np.isfinite(wave).all():
+            raise ValueError("source_changed_or_nonfinite: 原录音不稳定或无效")
+
+        def slicing():
+            # 测量完整单声道原曲，只施加一次正标量，再切片；不对单片重测增益。
+            normalized, loudness = normalize_recording(
+                wave, sr, {key: options[key] for key in LOUDNESS_DEFAULTS})
+            raw_record.update(loudness)
+            ranges = slice_recording(normalized, sr, options=options)
+            chunks = []
+            for i, (a, b) in enumerate(ranges):
+                audio = out / "wavs" / f"{key}_{i:04d}.wav"
+                buffer = io.BytesIO()
+                sf.write(buffer, normalized[a:b], sr, subtype="FLOAT", format="WAV")
+                atomic_bytes(audio, buffer.getvalue())
+                chunks.append({"audio": audio.as_posix(), "start_sample": a, "end_sample": b,
+                    "sample_rate": int(sr), "num_samples": b - a,
+                    "audio_sha256": sha256_file(audio),
+                    **{field: loudness[field] for field in LOUDNESS_FIELDS}})
+            chunks = slice_metadata(source["path"], chunks,
+                neighbor_max_gap_seconds=request["contract"]["dataset"].get(
+                    "preprocessing", {}).get("neighbor_max_gap_seconds", 3.))
+            return {"chunks": chunks, "loudness": loudness,
+                    "source_audio_sha256": source["sha256"],
+                    "slicing_options": {key: options[key] for key in SLICE_OPTION_KEYS},
+                    "original_samples": len(wave), "retained_samples": sum(b - a for a, b in ranges),
+                    "coverage": 1., "primary_slicer_executed": True,
+                    "silence_threshold_dbfs": options["silence_threshold_db"], "cut_silence_context_s": .1,
+                    "artifact_files": [c["audio"] for c in chunks]}
+
+        sliced = stage_call("slicer", folder, source, slicing, options)
+        return sliced, sr
+
+    def scheduled_sources(pool):
+        # 只提交有限窗口，避免长录音和异常堆栈滞留在队列中；按原录音顺序消费，
+        # 完成时序不能影响上下句关系、CSV 行序或阶段摘要。
+        pending = deque()
         for source in request["sources"]:
             options = effective_auto_labeling(request["options"][source["language"]])
             raw_record = {**source, **dict.fromkeys(LOUDNESS_FIELDS)}
-            raw_recordings.append(raw_record)
             key = digest({"source": source, "binding": binding})[:24]
             folder = work / "items" / key
             folder.mkdir(parents=True, exist_ok=True)
+            args = (source, options, folder, key, raw_record)
+            pending.append((args, pool.submit(prepare_source, *args) if pool else None))
+            if len(pending) >= max(1, workers * 2):
+                yield pending.popleft()
+        yield from pending
+
+    # 显式开启后，CPU 并行做整曲测量和切片，GPU 推理仍只使用一套模型。
+    workers = int(os.environ.get("CHAOSINGER_SLICE_WORKERS", "0"))
+    if not 0 <= workers <= 8:
+        raise ValueError("CHAOSINGER_SLICE_WORKERS 必须在 0 到 8 之间")
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="slicer") if workers else None
+    try:
+        for args, future in scheduled_sources(pool):
+            source, options, folder, _, raw_record = args
+            raw_recordings.append(raw_record)
             try:
-                # 读取前后都校验原音，避免扫描和推理之间来源被其他进程替换。
-                if sha256_file(source["path"]) != source["sha256"]:
-                    raise ValueError("source_changed: 原音SHA在推理前改变")
-                wave, sr = sf.read(source["path"], dtype="float32", always_2d=True)
-                if wave.shape[1] != 1:
-                    if request["contract"]["dataset"].get("channel_policy") not in ("mean_mono", "mean"):
-                        raise ValueError("多声道必须显式声明mean_mono，不能暗中混音")
-                wave = wave.mean(axis=1)
-                if sha256_file(source["path"]) != source["sha256"] or not np.isfinite(wave).all():
-                    raise ValueError("source_changed_or_nonfinite: 原录音不稳定或无效")
-
-                def slicing():
-                    # 测量完整单声道原曲，只施加一次正标量，再切片；不对单片重测增益。
-                    normalized, loudness = normalize_recording(
-                        wave, sr, {key: options[key] for key in LOUDNESS_DEFAULTS})
-                    raw_record.update(loudness)
-                    ranges = slice_recording(normalized, sr, options=options)
-                    chunks = []
-                    for i, (a, b) in enumerate(ranges):
-                        audio = out / "wavs" / f"{key}_{i:04d}.wav"
-                        buffer = io.BytesIO()
-                        sf.write(buffer, normalized[a:b], sr, subtype="FLOAT", format="WAV")
-                        atomic_bytes(audio, buffer.getvalue())
-                        chunks.append({"audio": audio.as_posix(), "start_sample": a, "end_sample": b,
-                            "sample_rate": int(sr), "num_samples": b - a,
-                            "audio_sha256": sha256_file(audio),
-                            **{field: loudness[field] for field in LOUDNESS_FIELDS}})
-                    chunks = slice_metadata(source["path"], chunks,
-                        neighbor_max_gap_seconds=request["contract"]["dataset"].get(
-                            "preprocessing", {}).get("neighbor_max_gap_seconds", 3.))
-                    return {"chunks": chunks, "loudness": loudness,
-                            "source_audio_sha256": source["sha256"],
-                            "slicing_options": {key: options[key] for key in SLICE_OPTION_KEYS},
-                            "original_samples": len(wave), "retained_samples": sum(b - a for a, b in ranges),
-                            "coverage": 1., "primary_slicer_executed": True,
-                            "silence_threshold_dbfs": options["silence_threshold_db"], "cut_silence_context_s": .1,
-                            "artifact_files": [c["audio"] for c in chunks]}
-
-                sliced = stage_call("slicer", folder, source, slicing, options)
+                sliced, sr = future.result() if future else prepare_source(*args)
                 raw_record.update(sliced["loudness"])
                 details.append({"source": source["path"], "slicer": {k: v for k, v in sliced.items() if k != "artifact_files"}})
                 if limit == 0:
@@ -477,14 +550,21 @@ def run_worker_request(request):
                         rows.append(row)
                         output_files[chunk["audio"]] = sha256_file(chunk["audio"])
                     except Exception as exc:
+                        # 原生库/设备初始化失败不是坏音频，不能重试一千首再返回空报告。
+                        if current == "asr" and isinstance(exc, (RuntimeError, OSError, ImportError)):
+                            raise _ASRRuntimeFailure(f"识别运行库异常: {exc}") from exc
                         rejection = {"source": source["path"], "chunk": chunk["audio"], "stage": current,
                                      "type": type(exc).__name__, "reason": str(exc)}
                         rejected.append(rejection)
                         # 过滤属于真实不通过样本，保留完整堆栈便于修复；不制作假标签。
                         (item / "rejection_trace.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            except _ASRRuntimeFailure:
+                raise
             except Exception as exc:
                 rejected.append({"source": source["path"], "stage": "slicer", "type": type(exc).__name__, "reason": str(exc)})
     finally:
+        if pool:
+            pool.shutdown(wait=True, cancel_futures=True)
         for model in models.values():
             model.close()
     # 过滤失败片后只保留仍存在的紧邻前句，不跨过滤片跳接更早上下文。

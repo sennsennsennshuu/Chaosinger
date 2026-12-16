@@ -10,6 +10,7 @@ import torch
 from basics.config import PROJECT_ROOT, ModelConfig, config_from_dict, project_path
 from basics.contract import require_contract
 from training import waveform_training
+from training.transfer import final_stage
 from training.physical_metrics import (_batch_integer, _complete_hops, _metric_frame_mask,
     _observation_mask, state_physical_metrics, waveform_physical_metrics)
 from utils.checkpoint import CheckpointError, read_checkpoint, resolve_checkpoint_reference
@@ -32,8 +33,9 @@ def load_validation_acoustic(config, tables, device, *, engineering=False):
         allow_nan=False).encode('utf-8')).hexdigest()
     if payload.get('config_hash') != actual:
         raise CheckpointError('H 验证 ACO 保存配置摘要不符')
-    if raw.get('training', {}).get('dataset_stage') != config.training.dataset_stage:
-        raise CheckpointError('H 验证 ACO 与 VAR 数据阶段不同')
+    stage = final_stage(config.training)
+    if raw.get('training', {}).get('dataset_stage') != stage:
+        raise CheckpointError('H 验证两阶段必须固定使用最终阶段的 ACO')
     if type(payload.get('step')) is not int or payload['step'] < (0 if engineering else 1):
         raise CheckpointError('H 正式验证必须使用已训练的 ACO')
     if not engineering:
@@ -56,7 +58,7 @@ def load_validation_acoustic(config, tables, device, *, engineering=False):
     Trainer._validate_weights(weights, model.state_dict(), 'H validation ACO EMA')
     model.load_state_dict(weights, strict=True)
     return model, {'checkpoint': path.relative_to(PROJECT_ROOT).as_posix(), 'sha256': digest,
-        'config_hash': actual, 'weights': 'ema', 'dataset_stage': config.training.dataset_stage}
+        'config_hash': actual, 'weights': 'ema', 'dataset_stage': stage}
 
 
 @torch.no_grad()

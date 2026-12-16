@@ -20,7 +20,7 @@ from tensorboard.summary.writer.record_writer import RecordWriter, masked_crc32c
 from training.tensorboard import acoustic_scalar_tag
 
 
-VIEW_POLICY_VERSION = 4
+VIEW_POLICY_VERSION = 5
 
 
 def filter_acoustic_event(data: bytes) -> tuple[bytes | None, list[str]]:
@@ -36,10 +36,7 @@ def filter_acoustic_event(data: bytes) -> tuple[bytes | None, list[str]]:
         if scalar and not acoustic_scalar_tag(value.tag):
             removed.append(value.tag)
             changed = True
-        elif (value.WhichOneof('value') == 'image'
-              and re.fullmatch(r'preview/sample_\d+/(?:mel|mel_absolute_error_0_to_30_db)', value.tag)):
-            # 旧二联频谱仅到 4k；当前 aux／diff 频谱独立保留，原事件不删除。
-            changed = True
+        # 现行声学预览把三路频谱拼成一张 mel，必须保留原始图像事件。
         elif value.WhichOneof('value') == 'audio' and (match := re.fullmatch(r'gt_(\d+)', value.tag)):
             # 启动阶段已经发布的原录音归入同一条样本的 gt，不再多占一组。
             alias = Summary.Value()

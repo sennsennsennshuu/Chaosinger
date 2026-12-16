@@ -10,7 +10,7 @@ import unittest
 
 
 def asr_probe(language="zh"):
-    os.environ['NUMBA_CACHE_DIR'] = str(Path('artifacts/vocal2midi_runtime/numba').resolve())
+    os.environ['NUMBA_CACHE_DIR'] = str(Path('work/vocal2midi_runtime/numba').resolve())
     import soundfile as sf
     from preprocessing.vocal2midi_runtime import RealModels
     from preprocessing.auto_label_contract import atomic_json
@@ -25,11 +25,11 @@ def asr_probe(language="zh"):
     models = RealModels(options)
     try:
         result = models.asr(wave, sr, language)
-        atomic_json('artifacts/vocal2midi_runtime/' + ('ja_asr_probe.json' if language == 'ja' else 'asr_probe.json'), {'audio': audio, **result})
+        atomic_json('work/vocal2midi_runtime/' + ('ja_asr_probe.json' if language == 'ja' else 'asr_probe.json'), {'audio': audio, **result})
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if language == 'ja':
             alignment = models.tifa(wave, sr, result['text'], language)
-            atomic_json('artifacts/vocal2midi_runtime/ja_tifa_probe.json', alignment)
+            atomic_json('work/vocal2midi_runtime/ja_tifa_probe.json', alignment)
             print('JA_TIFA', alignment['graphs'], alignment['token_count'], alignment['kashi_g2p'], flush=True)
     finally:
         models.close()

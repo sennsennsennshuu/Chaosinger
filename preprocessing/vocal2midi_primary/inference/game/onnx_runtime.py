@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 
-from preprocessing.vocal2midi_primary.inference.device_utils import resolve_onnx_providers
+from preprocessing.vocal2midi_primary.inference.device_utils import check_cuda_session, resolve_onnx_providers
 
 
 class GameOnnxModel:
@@ -34,6 +34,9 @@ class GameOnnxModel:
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.enable_mem_pattern = False
         sess_options.enable_cpu_mem_arena = False
+        if self.provider_name == "cuda":
+            sess_options.intra_op_num_threads = 1
+            sess_options.log_severity_level = 3
 
         filenames = {
             "encoder": "encoder.onnx",
@@ -48,6 +51,7 @@ class GameOnnxModel:
             if not path.exists():
                 raise FileNotFoundError(f"Required GAME ONNX file not found: {path}")
             sessions[key] = ort.InferenceSession(str(path), sess_options=sess_options, providers=providers)
+            check_cuda_session(sessions[key], self.provider_name, f"GAME {key}")
         return sessions
 
     def shutdown(self) -> None:

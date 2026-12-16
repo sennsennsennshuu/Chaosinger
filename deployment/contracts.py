@@ -50,8 +50,8 @@ def relative_path(value, *, output=False):
     resolved = path.resolve()
     if not resolved.is_relative_to(ROOT):
         raise ValueError('部署路径不能离开 v3 项目')
-    if output and (not resolved.is_relative_to(ROOT / 'artifacts') or resolved == ROOT / 'artifacts'):
-        raise ValueError('生成物必须位于 artifacts 子目录')
+    if output and (not resolved.is_relative_to(ROOT / 'work') or resolved == ROOT / 'work'):
+        raise ValueError('生成物必须位于 work 子目录')
     # 逐段拒绝链接，防止包验证后经 junction/symlink 被换到另一棵目录树。
     current = path
     while current != ROOT:

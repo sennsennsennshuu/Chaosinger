@@ -18,6 +18,7 @@ from preprocessing.v3_cache import FrozenFeatureReader, validate_tables
 from preprocessing.dataset_registry import validate_sample_identity, validate_stage
 from utils.checkpoint import stable_hash
 from training.context import ContextSettings, prepend_context, readonly_target
+from training.duration_score import load_duration_scores
 
 
 class V3Dataset(Dataset):
@@ -71,6 +72,7 @@ class V3Dataset(Dataset):
         self.entries = tuple(sorted(candidates, key=lambda item: item['uid']))
         if not self.entries:
             raise ValueError(f'v3 缓存筛选后缺少 {stage}/{split} 样本；禁止空集或混入其它阶段')
+        self.duration_scores = load_duration_scores(self.entries, self.tables.get('dictionary_sha256'))
         self.lengths = tuple(item['num_frames'] for item in self.entries)
         self.split, self.epoch = split, 0
         # 验证/测试集始终保持独立单句；配置缺省只用于旧调用方的无增强读取。
@@ -109,8 +111,7 @@ class V3Dataset(Dataset):
         overhead = self.context.max_prefix_frames if self.context is not None else 0
         self.budget_lengths = tuple(length + overhead for length in self.lengths)
         self.sampling_weights = None
-        if (split == 'train' and stage == 'pretrain'
-                and getattr(training, 'dynamic_range_oversample', False)):
+        if split == 'train' and getattr(training, 'dynamic_range_oversample', False):
             # 只读已有物理标签；不开启时不增加任何缓存读取或改变旧随机计划。
             sample_rate, hop = config.audio['sample_rate'], config.audio['hop_size']
             self.sampling_weights = tuple(dynamic_range_sample_weight(self.reader[item['uid']],
@@ -220,6 +221,11 @@ class V3Dataset(Dataset):
         names = set(required) | (set(optional) & arrays.keys())
         result = {name: torch.from_numpy(np.array(arrays[name], copy=True)) for name in names
                   if name not in ('physical_targets', 'physical_weights')}
+        if self.duration_scores:
+            score = self.duration_scores[entry['uid']]
+            if len(score) != len(result['tokens']):
+                raise ValueError('DUR 乐谱与实际音素轴不同：' + entry['uid'])
+            result['duration_score'] = torch.from_numpy(score.copy())
         state = torch.from_numpy(np.array(arrays['physical_targets'], copy=True))
         result.update(state=state, state_target=state.clone(),
             state_weight=torch.from_numpy(np.array(arrays['physical_weights'], copy=True)), uid=entry['uid'])

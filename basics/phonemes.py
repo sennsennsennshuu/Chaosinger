@@ -18,6 +18,7 @@ DEFAULT_DICTIONARIES = {
     'en': 'dictionaries/dictionary-en.txt',
     'ko': 'dictionaries/dictionary-ko.txt',
     'nan': 'dictionaries/dictionary-zh-nan-tw.txt',
+    'yue': 'dictionaries/dictionary-yue.txt',
 }
 TABLE_NAMES = ('vocabulary', 'speakers', 'languages')
 PHONEME_METADATA_FIELDS = ('vocab_size', 'global_phonemes', 'merged_phoneme_groups', 'dictionary_sha256')

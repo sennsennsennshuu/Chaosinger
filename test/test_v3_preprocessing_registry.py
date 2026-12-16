@@ -1,6 +1,6 @@
 """双轨注册、阶段隔离、完整ID继承和 RMVPE 唯一来源的回归门禁。
 
-目录与短音频只用作明确的单元夹具，全部在 artifacts；不充当生产语料，
+目录与短音频只用作明确的单元夹具，全部在 work；不充当生产语料，
 不通过 mock 宣称自动标注或真实模型推理完成。真实录音门禁在 real 文件。
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from test.test_v3_preprocessing import fixture, fixture_arrays, TABLES
 
 class TestV3PreprocessingRegistry(unittest.TestCase):
     def setUp(self):
-        parent = PROJECT_ROOT / 'artifacts/test_v3_preprocessing'
+        parent = PROJECT_ROOT / 'work/test_v3_preprocessing'
         parent.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix='registry_', dir=parent)
         self.addCleanup(self.temp.cleanup)
@@ -430,6 +430,19 @@ class TestV3PreprocessingRegistry(unittest.TestCase):
             'output_files': files, 'raw_recordings': raw_recordings,
             'prepared_dataset': {'raw_data_dir': output_dir, 'transcriptions': 'transcriptions.csv', 'audio_dir': 'wavs',
                 'speaker': {'mode': 'column', 'column': 'speaker'}, 'language': {'mode': 'column', 'column': 'language'}}}
+
+    def test_auto_workspace_for_default_binary_cache(self):
+        """真实标注器只能写 work。正式缓存和自定义子目录下的断点必须互相隔离。"""
+        from preprocessing.pipeline import _auto_label_target
+        from preprocessing.auto_label_contract import relative_path
+        targets = [_auto_label_target(cache, '未标注') for cache in (
+            'data/binary/pretrain', 'data/binary/pretrain/extra', 'work/old')]
+        self.assertEqual(len(set(targets)), 3)
+        for target in targets:
+            self.assertTrue(relative_path(target, output=True).is_relative_to('work'))
+        self.assertEqual(targets[-1], 'work/old/auto_labels/未标注')
+        with self.assertRaises(ValueError):
+            _auto_label_target('data/binary/pretrain', '../other')
 
     def test_auto_csv_uses_same_records_cache_api_and_keeps_original_groups(self):
         self.corpus(name='audio_only', mode='auto_vocal2midi2', stages=['pretrain'], quality='standard')

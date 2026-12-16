@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+from pathlib import Path
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -19,10 +21,10 @@ MIN_GPU_DEDICATED_VRAM_BYTES = 1 << 30
 
 _DEVICE_ALIASES = {
     "": "dml",
-    "cuda": "dml",
+    "cuda": "cuda",
     "directml": "dml",
     "dml": "dml",
-    "gpu": "dml",
+    "gpu": "gpu",
     "metal": "metal",
     "cpu": "cpu",
 }
@@ -84,7 +86,31 @@ def normalize_runtime_device(device: str | None, default: str | None = None) -> 
     value = str(fallback if device is None else device).strip().lower()
     if not value:
         value = fallback
+    # Linux 的 CUDA 不能沿用 Windows 的 DirectML 别名；通用 gpu 只在这里选一次后端。
+    if value == "gpu":
+        return "cuda" if "CUDAExecutionProvider" in ort.get_available_providers() else "dml"
     return _DEVICE_ALIASES.get(value, value)
+
+
+def cpu_budget() -> int:
+    """解码器按实例配额分配线程，避免容器中把宿主机全部逻辑核当成可用核。"""
+    count = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        count = min(count, len(os.sched_getaffinity(0)))
+    if sys.platform == "linux":
+        try:
+            quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+            if quota != "max" and int(period) > 0:
+                count = min(count, int(quota) // int(period))
+        except (OSError, ValueError):
+            pass  # 非 cgroup v2 系统仍按实际亲和性分配。
+    return max(1, count)
+
+
+def check_cuda_session(session, device, label):
+    """ORT 初始化失败时可能只返回 CPU 会话，须核对实际首选执行器。"""
+    if device == "cuda" and session.get_providers()[:1] != ["CUDAExecutionProvider"]:
+        raise RuntimeError(f"{label} 未成功启用 CUDA，拒绝静默使用 CPU")
 
 
 def _hresult_code(value: int) -> int:
@@ -201,6 +227,11 @@ def resolve_onnx_providers(device: str | None, *, label: str = "ONNX") -> tuple[
     available = set(ort.get_available_providers())
     if normalized == "cpu":
         return "cpu", ["CPUExecutionProvider"]
+    if normalized == "cuda":
+        if "CUDAExecutionProvider" not in available:
+            raise RuntimeError(f"{label} 请求 CUDA，但当前 ONNX Runtime 缺少 CUDAExecutionProvider")
+        # 允许不支持 CUDA 的形状等辅助算子在 CPU 执行，整张图的会话必须实际加载 CUDA。
+        return "cuda", ["CUDAExecutionProvider", "CPUExecutionProvider"]
     if normalized == "metal":
         logger.info(f"[{label}] Metal/CoreML is not enabled for this ONNX stage; using CPUExecutionProvider.")
         return "cpu", ["CPUExecutionProvider"]
@@ -222,7 +253,7 @@ def resolve_onnx_providers(device: str | None, *, label: str = "ONNX") -> tuple[
 
 
 def use_dml(device: str | None) -> bool:
-    if normalize_runtime_device(device) == "cpu":
+    if normalize_runtime_device(device) != "dml":
         return False
     if "DmlExecutionProvider" not in set(ort.get_available_providers()):
         return False

@@ -1,6 +1,6 @@
 """显式声道策略的专项回归：双声道 mean、拒绝、身份绑定及可恢复缓存。
 
-生产输入只读；所有合成 WAV/测试注册/事务缓存位于 artifacts。真实 Myun
+生产输入只读；所有合成 WAV/测试注册/事务缓存位于 work。真实 Myun
 测试只读取每个来源开头 1 秒，核对完整 mean -> resample -> mel 前端等值与
 原文件 SHA 不变，不宣称执行了真实 RMVPE、分析器或自动标注模型验收。
 """
@@ -128,7 +128,7 @@ class TestV3StereoRegisteredPipeline(unittest.TestCase):
             pass
         label = mock.Mock(side_effect=Captured)
         with self.assertRaises(Captured):
-            _collect_catalogue([source], 'artifacts/v3_stereo_contract/auto_contract_fixture', auto_labeler=label)
+            _collect_catalogue([source], 'work/v3_stereo_contract/auto_contract_fixture', auto_labeler=label)
         self.assertEqual(label.call_args.args[0]['channel_policy'], 'mean')
         self.assertEqual(label.call_args.args[1], source['auto_labeling'])
         self.assertEqual(source['channel_policy'], 'mean')
@@ -136,7 +136,7 @@ class TestV3StereoRegisteredPipeline(unittest.TestCase):
 
 class TestV3StereoCacheResume(unittest.TestCase):
     def setUp(self):
-        parent = Path('artifacts/v3_stereo_contract/test_runs')
+        parent = Path('work/v3_stereo_contract/test_runs')
         parent.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix='cache_', dir=parent)
         self.addCleanup(self.temp.cleanup)
@@ -333,7 +333,7 @@ class TestV3StereoRealMyunFrontend(unittest.TestCase):
                 'channel_conversion': conversion, 'source_unchanged': True})
         from test.test_v3_original_fixture import verify_original_fixtures
         verify_original_fixtures()
-        root = Path('artifacts/v3_stereo_contract'); root.mkdir(parents=True, exist_ok=True)
+        root = Path('work/v3_stereo_contract'); root.mkdir(parents=True, exist_ok=True)
         receipt = {'schema_version': 3, 'passed': True, 'scope': '单一共用Myun原音的0.25/0.5/1秒三个前缀；mean/resample/mel逐值等值；原WAV未改写',
             'model_inference_performed': False, 'items': results}
         (root / 'real_myun_frontend.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

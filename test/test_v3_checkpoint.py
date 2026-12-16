@@ -10,8 +10,8 @@ from utils.checkpoint import (CheckpointError,CheckpointManager,read_checkpoint,
 
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
-        Path('artifacts/test').mkdir(parents=True,exist_ok=True)
-        self.folder=tempfile.TemporaryDirectory(prefix='checkpoint_',dir='artifacts/test')
+        Path('work/test').mkdir(parents=True,exist_ok=True)
+        self.folder=tempfile.TemporaryDirectory(prefix='checkpoint_',dir='work/test')
         self.root=Path(self.folder.name).resolve().relative_to(Path.cwd().resolve())
     def tearDown(self):self.folder.cleanup()
     def payload(self,step):
@@ -34,6 +34,22 @@ class CheckpointTests(unittest.TestCase):
     def test_rng_restore(self):
         state=capture_rng_state();a=torch.rand(7);restore_rng_state(state)
         torch.testing.assert_close(a,torch.rand(7),rtol=0,atol=0)
+
+    def test_final_snapshot_is_independent_and_requires_committed_step(self):
+        """在临时工程根验证原子发布和续训清理，不能在真实成品目录制造测试权重。"""
+        from unittest.mock import patch
+        with patch('utils.checkpoint.ROOT',self.root.resolve()):
+            with self.assertRaises(CheckpointError):
+                CheckpointManager('artifacts/weights')
+            manager=CheckpointManager('work/checkpoints',keep_checkpoints=1)
+            manager.save(self.payload(3))
+            with self.assertRaises(CheckpointError):
+                manager.publish_final('variance','pretrain',4)
+            result=manager.publish_final('variance','pretrain',3)
+            manager.save(self.payload(4))
+            self.assertEqual(read_checkpoint(result)['step'],3)
+            self.assertEqual([p.name for p in (self.root/'artifacts').rglob('*') if p.is_file()],
+                             [Path(result).name])
 
 
 if __name__=='__main__':unittest.main()

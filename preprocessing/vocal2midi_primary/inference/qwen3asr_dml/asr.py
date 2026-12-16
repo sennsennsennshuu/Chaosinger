@@ -2,6 +2,7 @@
 import codecs
 import dataclasses
 import multiprocessing as mp
+import os
 from pathlib import Path
 import re
 import time
@@ -11,6 +12,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import llama
+from ..device_utils import cpu_budget
 from .asr_worker import asr_helper_worker_proc
 from .schema import ASREngineConfig, DecodeResult, MsgType, StreamingMessage, TranscribeResult
 from .utils import normalize_language_name, validate_language
@@ -35,18 +37,32 @@ class QwenASREngine:
             logger.info(f"--- [QwenASR] Initializing engine (DML: {config.use_dml}) ---")
 
         llm_gguf = str(Path(config.model_dir) / config.llm_fn)
-        self.to_worker_q = mp.Queue()
-        self.from_enc_q = mp.Queue()
-        self.helper_proc = mp.Process(
+        # 切片池已在线时禁止 fork 继承线程锁和 CUDA 状态；队列与进程必须共用上下文。
+        ctx = mp.get_context("spawn") if config.llama_backend == "cuda" or int(
+            os.environ.get("CHAOSINGER_SLICE_WORKERS", "0")) else mp.get_context()
+        self.to_worker_q = ctx.Queue()
+        self.from_enc_q = ctx.Queue()
+        self.helper_proc = ctx.Process(
             target=asr_helper_worker_proc,
             args=(self.to_worker_q, self.from_enc_q, config),
             daemon=True,
         )
         self.helper_proc.start()
 
-        self.model = llama.LlamaModel(llm_gguf, backend=config.llama_backend, quiet=not self.verbose)
-        self.embedding_table = llama.get_token_embeddings_gguf(llm_gguf, quiet=not self.verbose)
-        self.ctx = llama.LlamaContext(self.model, n_ctx=config.n_ctx, n_batch=4096, embeddings=False)
+        try:
+            self.model = llama.LlamaModel(llm_gguf, backend=config.llama_backend, quiet=not self.verbose)
+            self.embedding_table = llama.get_token_embeddings_gguf(llm_gguf, quiet=not self.verbose)
+            # 全层上卡后主机只负责调度，避免占满 CPU 与并行切片争抢资源。
+            threads = cpu_budget()
+            if config.llama_backend == "cuda":
+                threads = min(threads, 2)
+            self.ctx = llama.LlamaContext(self.model, n_ctx=config.n_ctx, n_batch=4096, embeddings=False,
+                                         n_threads=max(1, threads // 2), n_threads_batch=threads)
+        except BaseException:
+            # 若全层加载或上下文建立失败，独立的编码器进程不能继续占用显存。
+            self.helper_proc.terminate()
+            self.helper_proc.join()
+            raise
 
         msg = self.from_enc_q.get()
         if msg.msg_type == MsgType.MSG_ERROR:
@@ -117,7 +133,8 @@ class QwenASREngine:
 
         self.ctx.clear_kv_cache()
         t_pre_start = time.time()
-        self.ctx.decode(batch)
+        if self.ctx.decode(batch) != 0:
+            raise RuntimeError("Qwen GGUF 预填充失败，拒绝读取上一次的 logits")
         result.t_prefill = time.time() - t_pre_start
 
         t_gen_start = time.time()

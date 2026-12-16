@@ -1,4 +1,4 @@
-"""冻结缓存提速的 CPU 门禁；临时缓存只写本项目 artifacts，退出即释放清理。
+"""冻结缓存提速的 CPU 门禁；临时缓存只写本项目 work，退出即释放清理。
 
 覆盖每条首次验签、不可变快路径、默认逐次审计、错误上抛、进程隔离、
 spawn 序列化、显式关闭及 persistent worker 的 (epoch, index) 确定性。
@@ -84,7 +84,7 @@ class FrozenFeatureSpeedTests(unittest.TestCase):
         cls.arrays = extract_features(**fixture(seconds=.84))
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='test_v3_speed_cache_', dir='artifacts')
+        self.temporary = tempfile.TemporaryDirectory(prefix='test_v3_speed_cache_', dir='work')
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve().relative_to(Path.cwd().resolve())
         self.binding = {'test_only': True, 'revision': 1, 'fixture': 'v3_speed_cache_cpu'}

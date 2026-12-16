@@ -32,12 +32,12 @@ def main(argv=None):
     if args.ort_gpu_only and version!='3.12':raise ValueError('独立ORT CUDA验证环境固定CPython3.12')
     if not args.ort_gpu_only and os.name!='nt' and version!='3.12':
         raise ValueError('云端v3主环境使用CPython3.12，避免缺少CUDA ORT ABI')
-    artifacts=ROOT/'artifacts/cache/pip';artifacts.mkdir(parents=True,exist_ok=True)
+    work=ROOT/'work/cache/pip';work.mkdir(parents=True,exist_ok=True)
     extra=(['onnxruntime-gpu[cuda,cudnn]==1.32.0','onnx==1.23.2','numpy==2.5.5','scipy==1.18.1','soundfile==0.14.0','PyYAML==6.0.4']
         if args.ort_gpu_only else ['-r','requirements.txt'])
     errors=[]
     for mirror in MIRRORS:
-        command=[python,'-m','pip','install','--only-binary',':all:','--cache-dir','artifacts/cache/pip','--index-url',mirror]
+        command=[python,'-m','pip','install','--only-binary',':all:','--cache-dir','work/cache/pip','--index-url',mirror]
         if not args.ort_gpu_only:command+=['--extra-index-url','https://download.pytorch.org/whl/cu132']
         try:run(command+extra);break
         except subprocess.CalledProcessError as error:errors.append(str(error))

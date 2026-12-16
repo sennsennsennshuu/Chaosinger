@@ -3,6 +3,9 @@
 base_config: [configs/base.yaml]
 task: acoustic
 training:
-  output_dir: artifacts/checkpoints/acoustic/pretrain
+  # 只调整 ACO 的全量 EMA 验证。预训练 0→50k、精调 50k→80k 均在终点验收。
+  # 训练器按阶段计步，50k 是 10k 的整倍数；每 1k 的断点保存仍独立运行。
+  validate_every: 10000
+  output_dir: work/checkpoints/acoustic/pretrain
   acoustic_condition_mode: online
   variance_checkpoint: null

@@ -58,7 +58,7 @@ def run(request):
     import numpy as np
     import soundfile as sf
     from preprocessing.vocal2midi_runtime import RealModels, slice_recording, align_word_notes
-    os.environ["NUMBA_CACHE_DIR"] = str((PROJECT_ROOT / "artifacts/vocal2midi_runtime/numba").resolve())
+    os.environ["NUMBA_CACHE_DIR"] = str((PROJECT_ROOT / "work/vocal2midi_runtime/numba").resolve())
     work = relative_path(request["work_dir"], output=True)
     out = relative_path(request["output_dir"], output=True)
     binding = request["binding"]

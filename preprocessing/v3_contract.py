@@ -2,7 +2,7 @@
 
 本模块独立于旧声乐状态注册表。119 是模型实际输出宽度，117 是有训练
 标签的通道数；两者不能混用。3/4 两维始终保持 NaN、零质量及 False mask。
-所有生成文件应由 v3_cache 写进 artifacts，本模块只读取交付模型。
+所有生成文件应由 v3_cache 写进 work，本模块只读取交付模型。
 """
 from __future__ import annotations
 
@@ -167,12 +167,23 @@ class V3Analyzer:
                  pitch_model='checkpoints/analyzer/pitch.onnx', *,
                  analyzer_metadata='checkpoints/analyzer/analyzer_metadata.json',
                  pitch_metadata='checkpoints/analyzer/pitch_metadata.json',
-                 cpu_threads: int = 2, chunk_seconds: float = 12.):
+                 cpu_threads: int = 2, chunk_seconds: float = 12., device: str = 'cpu'):
         import onnxruntime as ort
         positive_int(cpu_threads, 'cpu_threads')
         if not np.isfinite(chunk_seconds) or chunk_seconds < .01:
             raise ValueError('chunk_seconds 至少为一个 10 ms 分析帧')
         self.contract = load_observation_contract(str(analyzer_metadata))
+        if device not in ('cpu', 'cuda'):
+            raise ValueError('双图分析设备只允许 cpu 或 cuda')
+        # 保留原图、上下文和 float32，关闭 TF32。按实际大小扩展显存池，
+        # 防止长短乐句交替时两张图各自翻倍预留显存，挤占 VR 和 RMVPE。
+        providers = ['CPUExecutionProvider']
+        if device == 'cuda':
+            if 'CUDAExecutionProvider' not in ort.get_available_providers():
+                raise RuntimeError('双图分析显式请求 CUDA，运行时缺少 CUDAExecutionProvider')
+            providers.insert(0, ('CUDAExecutionProvider', {
+                'use_tf32': '0', 'cudnn_conv_algo_search': 'HEURISTIC',
+                'arena_extend_strategy': 'kSameAsRequested'}))
         self.sessions = []
         self.binding = {'schema_version': 3, 'runtime': ort.__version__,
                         'providers': ['CPUExecutionProvider'], 'observation_contract': self.contract.audit()}
@@ -181,6 +192,8 @@ class V3Analyzer:
         options = ort.SessionOptions()
         options.intra_op_num_threads = cpu_threads
         options.inter_op_num_threads = 1
+        if device == 'cuda':
+            options.add_session_config_entry('session.intra_op.allow_spinning', '0')
         self.run_options = ort.RunOptions()
         self.run_options.only_execute_path_to_fetches = True
         for role, graph_path, spec_path, names in (
@@ -201,7 +214,12 @@ class V3Analyzer:
             if graph_sha != meta['files'][f'{role}.onnx']['sha256']:
                 raise ValueError(f'{role} ONNX 与 metadata SHA256 不一致')
             session = ort.InferenceSession(payload, sess_options=options,
-                                           providers=['CPUExecutionProvider'])
+                                           providers=providers)
+            if device == 'cuda':
+                session.disable_fallback()
+                if session.get_providers()[:1] != ['CUDAExecutionProvider']:
+                    raise RuntimeError(f'{role} 未成功启用 CUDA，禁止静默回退')
+                self.binding['providers'] = session.get_providers()
             if {v.name: v.type for v in session.get_inputs()} != {
                     'waveform': 'tensor(float)', 'sample_lengths': 'tensor(int64)'}:
                 raise ValueError(f'{role} ONNX 输入契约不符')

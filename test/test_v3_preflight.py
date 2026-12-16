@@ -15,7 +15,7 @@ from utils.checkpoint import atomic_json, file_sha256
 
 class PreflightTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path('artifacts/test_preflight')/uuid4().hex
+        self.root = Path('work/test_preflight')/uuid4().hex
         self.root.mkdir(parents=True)
         self.source = self.root/'producer.py'
         self.model = self.root/'model.bin'

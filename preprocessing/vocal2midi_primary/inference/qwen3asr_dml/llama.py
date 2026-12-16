@@ -2,6 +2,7 @@ import sys
 import os
 import ctypes
 import codecs
+import re
 import struct
 import time
 import numpy as np
@@ -172,6 +173,7 @@ llama_sampler_sample = None
 llama_sampler_free = None
 
 LLAMA_BACKEND_CPU = "cpu"
+LLAMA_BACKEND_CUDA = "cuda"
 LLAMA_BACKEND_METAL = "metal"
 LLAMA_BACKEND_VULKAN = "vulkan"
 LLAMA_BACKEND_AUTO = "auto"
@@ -681,13 +683,57 @@ def load_model(model_path: str):
         logger.error(f"Failed to load model: {model_path}")
         return None
 
+def _load_cuda_model(model_path, quiet):
+    """在 b9453 显式指定 CUDA0，并用原生回执确认所有 Transformer 层及输出层已上卡。"""
+    init_llama_lib()
+    if not all((ggml_backend_dev_count, ggml_backend_dev_get, ggml_backend_dev_name)):
+        raise RuntimeError("当前 GGML 库不能枚举 CUDA 设备")
+    devices = (ggml_backend_dev_get(i) for i in range(ggml_backend_dev_count()))
+    gpu = next((dev for dev in devices if dev and ggml_backend_dev_name(dev) == b"CUDA0"), None)
+    if not gpu:
+        raise RuntimeError("GGML 未发现 CUDA0，不能把 CPU 解码记录为 CUDA")
+    # 设备表为 NULL 结尾的裸指针，必须保持引用直至原生加载返回。
+    device_list = (ctypes.c_void_p * 2)(gpu, None)
+    params = llama_model_default_params()
+    params.devices = ctypes.cast(device_list, ctypes.POINTER(ctypes.c_void_p))
+    params.n_gpu_layers = -1
+    params.main_gpu = 0
+    params.split_mode = LLAMA_SPLIT_MODE_NONE
+    layers = []
+
+    def observe(level, message, data):
+        # 固定版本的 INFO 日志会给出实际卸载层数，发现设备本身并不证明层已迁移。
+        match = re.search(rb"offloaded (\d+)/(\d+) layers to GPU", message or b"")
+        if match:
+            layers.append(tuple(map(int, match.groups())))
+        if not quiet or level in (3, 4):
+            python_log_callback(level, message, data)
+
+    callback = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)(observe)
+    llama_log_set(callback, None)
+    try:
+        model = llama_model_load_from_file(os.fsencode(model_path.resolve()), params)
+    finally:
+        configure_logging(quiet=quiet)
+    if not model or not layers or not (layers[-1][0] == layers[-1][1] > 0):
+        if model:
+            llama_model_free(model)
+        raise RuntimeError(f"Qwen CUDA 解码器未确认全层加载，原生回执：{layers}")
+    print(f"Qwen GGUF CUDA0: {layers[-1][0]}/{layers[-1][1]} layers", flush=True)
+    return model, LLAMA_BACKEND_CUDA
+
+
 def load_model_with_backend(
     model_path: str,
     backend: str = LLAMA_BACKEND_AUTO,
     n_gpu_layers: int | None = None,
     quiet: bool = False,
 ):
-    """Load a GGUF model with optional Metal/Vulkan offload and CPU fallback."""
+    """CUDA 直接加载项目路径，不切换进程工作目录；其它后端沿用原路径。"""
+    if backend == LLAMA_BACKEND_CUDA:
+        if n_gpu_layers is not None and n_gpu_layers != -1:
+            raise ValueError("CUDA 自动标注仅支持全层加载")
+        return _load_cuda_model(Path(model_path), quiet)
     lib_dir = Path(os.environ.get("CHAOSINGER_VOCAL2MIDI_LLAMA_BIN", str(Path(__file__).parent / "bin"))).resolve()
     model_path = Path(model_path)
     model_rel = Path(relpath(model_path, lib_dir))
@@ -848,9 +894,9 @@ class LlamaContext:
         return llama_decode(self.ptr, struct)
 
     def decode_token(self, token_id):
-        """
-        Atomic helper that sets up a single-token batch and executes decoding.
-        """
+        """词元越界时在调用原生索引算子前阻断，避免中止整个批处理。"""
+        if not 0 <= token_id < llama_vocab_n_tokens(self.model.vocab):
+            raise RuntimeError(f"GGUF 解码词元超出词表: {token_id}")
         return self.decode(get_one_batch(token_id))
 
     def get_logits(self):
@@ -959,7 +1005,11 @@ def get_one_batch(token_id: int):
     It avoids llama_batch_init allocations and lets the backend infer pos.
     """
     token_arr = (llama_token * 1)(token_id)
-    return llama_batch_get_one(token_arr, 1)
+    # b9453 仅保存传入地址，不复制 token；ctypes 返回的结构体没有数组所有权。
+    # 必须把原数组保留到 llama_decode 返回，否则并发切片会复用这段临时内存。
+    batch = llama_batch_get_one(token_arr, 1)
+    batch._token_storage = token_arr
+    return batch
 
 class LlamaSampler:
     """Object-oriented wrapper for a sampler."""

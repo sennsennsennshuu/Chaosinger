@@ -1,7 +1,7 @@
 """v3 双轨注册 -> 标准原始事件 -> RMVPE/ONNX -> 双 data 原子缓存。
 
 完整 CSV 与自动 CSV 共用同一条二值化路径。来源、阶段、质量、身份和歌曲规则
-来自显式注册；输出仅位于 artifacts，空集失败，不搜索或回退到旧数据目录。
+来自显式注册；自动标注中间件仅写 work，正式双缓存可写 data/binary/<阶段>。
 """
 from __future__ import annotations
 
@@ -55,14 +55,14 @@ def _standardize_auto_result(report, source, output_dir):
     allowed = _output_path(output_dir)
     prepared = report['prepared_dataset']
     if not isinstance(prepared, dict) or prepared.get('raw_data_dir') != Path(output_dir).as_posix():
-        raise ValueError('prepared_dataset 必须指向本次 artifacts 输出根')
+        raise ValueError('prepared_dataset 必须指向本次 work 输出根')
     csv_path, jsonl_path = input_path(report['csv_path']), input_path(report['jsonl_path'])
     audio_path = (allowed / prepared['audio_dir']).resolve()
     if (csv_path.name != 'transcriptions.csv' or not csv_path.is_file() or not jsonl_path.is_file()
             or not audio_path.is_dir() or not audio_path.is_relative_to(allowed.resolve())
             or not csv_path.resolve().is_relative_to(allowed.resolve())
             or not jsonl_path.resolve().is_relative_to(allowed.resolve())):
-        raise ValueError('自动 CSV/JSONL/切片必须位于本次 artifacts 自动标注目录内')
+        raise ValueError('自动 CSV/JSONL/切片必须位于本次 work 自动标注目录内')
     if (allowed / prepared['transcriptions']).resolve() != csv_path.resolve():
         raise ValueError('prepared_dataset CSV 与报告不同')
     bound_files = {}
@@ -89,6 +89,10 @@ def _standardize_auto_result(report, source, output_dir):
                 or content['contract'].get('source_files') != report['source_files']
                 or content['contract'].get('model_files') != report['model_files']):
             raise ValueError('自动标注 request/源码/模型绑定与最终报告不一致')
+    # 逐行仍检查原曲的 SHA、歌手及语言，按路径索引避免每片遍历全部原曲。
+    raw_by_path = {raw['path']: raw for raw in report.get('raw_recordings', [])}
+    if len(raw_by_path) != len(report.get('raw_recordings', [])):
+        raise ValueError('自动报告原录音路径重复')
     origins = {}
     from preprocessing.adapters import _resolve_group
     from preprocessing.auto_label_contract import validate_events
@@ -103,7 +107,7 @@ def _standardize_auto_result(report, source, output_dir):
             raise ValueError('自动JSONL阶段/质量不能覆盖显式注册许可')
         if not row.get('source_audio') or not row.get('source_audio_sha256'):
             raise ValueError('自动JSONL缺少原录音身份')
-        raw = next((r for r in report.get('raw_recordings', []) if r['path'] == row['source_audio']), None)
+        raw = raw_by_path.get(row['source_audio'])
         if raw is None or raw['sha256'] != row['source_audio_sha256'] or raw['speaker'] != row['singer'] or raw['language'] != row['language']:
             raise ValueError('自动切片身份未绑定到显式原录音/歌手/语言')
         for kind in ('phone', 'note'):
@@ -143,6 +147,20 @@ def _standardize_auto_result(report, source, output_dir):
     return active, stable, origins
 
 
+def _auto_label_target(output_dir, name):
+    """将正式缓存的标注工作区映射至 work，按阶段与缓存子目录隔离断点。"""
+    relative = _output_path(output_dir).relative_to(PROJECT_ROOT)
+    # 已有 work 缓存保留其旧布局，避免中断续作失效。正式特征目录只放二值缓存，
+    # 不能把切片、请求、日志等中间产物写入 data，也不能放宽标注器的输出约束。
+    if relative.is_relative_to('data/binary'):
+        relative = Path('work') / relative
+    parent = relative / 'auto_labels'
+    target = _output_path(parent / name).relative_to(PROJECT_ROOT)
+    if target.parent != parent:
+        raise ValueError('自动标注的注册名必须是单个目录名')
+    return target.as_posix()
+
+
 def _collect_catalogue(sources, output_dir, *, auto_labeler=None, tables=None, policy=None):
     """完整/自动CSV共用适配器；自动样本从原录音组划分，绝不按hash切片重分。"""
     catalogue, claims, audio_claims, reports = [], {}, {}, {}
@@ -156,7 +174,7 @@ def _collect_catalogue(sources, output_dir, *, auto_labeler=None, tables=None, p
                 if auto_labeler is None:
                     from preprocessing.auto_label import auto_label_dataset
                     auto_labeler = auto_label_dataset
-                target = (Path(output_dir) / 'auto_labels' / source['name']).as_posix()
+                target = _auto_label_target(output_dir, source['name'])
                 dataset = {**deepcopy(source), 'raw_data_dir': source['root']}
                 options = deepcopy(source['auto_labeling'])
                 if policy is not None:
@@ -297,10 +315,10 @@ def _retain_tables(catalogue, tables):
         'vocabulary_unchanged': True, 'languages_unchanged': True}
 
 
-def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir='artifacts/v3_features',
+def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir='work/v3_features',
         dataset_names=None, limit=None, tables=None, tables_dir=None, sample_rate=44100, hop_size=512,
         cpu_threads=2, validation_fraction=.1, seed=20261208, analyzer=None,
-        rmvpe_extractor=None, auto_labeler=None, progress=None, vr_separator=None,
+        rmvpe_extractor=None, auto_labeler=None, progress=None, vr_separator=None, cuda_workers=0,
         preprocessing_overrides=None, auto_labeling_overrides=None, incremental=False, remove_datasets=(),
         remove_uids=(), prune_removed=False, update_datasets=(), recompute_analysis_only=False, compact=False):
     """正式双轨入口；返回 manifest 路径、逐阶段数量与扫描/自动标注报告。
@@ -426,7 +444,9 @@ def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir=
     tables, extension = _retain_tables(catalogue, tables)
     assignments = _split_groups(catalogue, sources, validation_fraction=validation_fraction, seed=seed, parent_policy=parent_policy)
     selected = catalogue if limit is None else catalogue[:limit]
-    digests = {r['metadata']['source_csv']: sha256_file(input_path(r['metadata']['source_csv'])) for r in selected}
+    # 按文件而非按行计算摘要。原写法即使字典键重复，也会为每个样本重读整份 CSV。
+    csv_files = {r['metadata']['source_csv'] for r in selected}
+    digests = {name: sha256_file(input_path(name)) for name in sorted(csv_files)}
     records = []
     for original in selected:
         if original['singer'] not in tables['speakers'] or original['language'] not in tables['languages']:
@@ -475,7 +495,7 @@ def prepare_registered(config_path='configs/dataset.yaml', *, stage, output_dir=
                          'group_assignments': assignments}, 'auto_reports': auto_reports}
     result = prepare_cache(records, output_dir, dataset_stage=stage, tables=tables, sample_rate=sr, hop_size=hop,
         analyzer=analyzer, rmvpe_extractor=rmvpe_extractor, rmvpe_model_path=selected_model, cpu_threads=cpu_threads,
-        registry_binding=binding, progress=progress,vr_separator=vr_separator,
+        registry_binding=binding, progress=progress,vr_separator=vr_separator,cuda_workers=cuda_workers,
         preprocessing_options=selected_preprocessing,incremental=incremental,remove_datasets=remove_datasets,
         remove_uids=remove_uids,prune_removed=prune_removed,update_datasets=update_datasets,
         recompute_analysis_only=recompute_analysis_only,compact=compact)
@@ -502,6 +522,8 @@ def main(argv=None):
     parser.add_argument('--limit', type=int)
     parser.add_argument('--tables-dir', help='预训练缓存目录，内含完整 tables.json 与 manifest.json；finetune必需')
     parser.add_argument('--cpu-threads', type=int, default=2)
+    parser.add_argument('--cuda-workers', type=int, default=0,
+        help='显式采用 CUDA 双图、PT 基频和 VR；给出 CPU 后处理进程数，0 沿用串行')
     parser.add_argument('--incremental',action='store_true')
     parser.add_argument('--remove-dataset',action='append',dest='remove_datasets',default=[])
     parser.add_argument('--remove-uid',action='append',dest='remove_uids',default=[])
@@ -541,7 +563,7 @@ def main(argv=None):
         import yaml
         doc = yaml.safe_load(input_path(args.config).read_text(encoding='utf-8-sig')) or {}
         base_bin = doc.get('binary_data_dir') if isinstance(doc, dict) else None
-        output_dir = f'{str(base_bin).rstrip("/")}/{args.stage}' if isinstance(base_bin, str) and base_bin.strip() else f'artifacts/data/{args.stage}'
+        output_dir = f'{str(base_bin).rstrip("/")}/{args.stage}' if isinstance(base_bin, str) and base_bin.strip() else f'work/data/{args.stage}'
     from preprocessing.settings import DEFAULTS
     overrides={key:getattr(args,key) for key in DEFAULTS if getattr(args,key) is not None}
     auto_names=('minimum_seconds','target_min_seconds','maximum_seconds','long_silence_seconds','breath_lead_seconds',
@@ -551,7 +573,7 @@ def main(argv=None):
     auto_overrides={key:getattr(args,key) for key in auto_names if getattr(args,key) is not None}
     try:
         result = prepare_registered(args.config, stage=args.stage, output_dir=output_dir,
-            dataset_names=args.dataset_names, limit=args.limit, tables_dir=args.tables_dir, cpu_threads=args.cpu_threads,
+            dataset_names=args.dataset_names, limit=args.limit, tables_dir=args.tables_dir, cpu_threads=args.cpu_threads, cuda_workers=args.cuda_workers,
             progress=lambda event: print(canonical_json(event), flush=True),
             preprocessing_overrides=overrides,auto_labeling_overrides=auto_overrides,incremental=args.incremental,
             remove_datasets=args.remove_datasets,remove_uids=args.remove_uids,prune_removed=args.prune_removed,

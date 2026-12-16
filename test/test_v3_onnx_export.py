@@ -42,7 +42,7 @@ class OnnxExportTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
         torch.manual_seed(20261208)
-        cls.output=Path('artifacts')/('test_v3_onnx_'+uuid4().hex)
+        cls.output=Path('work')/('test_v3_onnx_'+uuid4().hex)
         cls.output.mkdir(parents=True)
         cls.tables={'vocabulary':{'<pad>':0,'SP':1,'zh:b':2,'zh:a':3,'zh:n':4,'AP':5,'ja:a':3,'en:aa':3,'nan:a':3},
                     'speakers':{'singer':0,'second':1},'languages':{'zh':0,'ja':1,'en':2,'nan':3}}
@@ -298,7 +298,7 @@ class ProductionStructureTests(unittest.TestCase):
 
     def test_unique_384_independent_layers_exact_meta_counts(self):
         """meta只核对真实最终结构/别名，不把该检查冒充GPU前后向或大文件导出。"""
-        for task,cls,expected in (('variance',VarianceSinger,124830029),('acoustic',AcousticSinger,129226648)):
+        for task,cls,expected in (('variance',VarianceSinger,124831949),('acoustic',AcousticSinger,129226648)):
             config=load_config(f'configs/{task}.yaml')
             with torch.device('meta'):
                 model=cls(config,500,20,3)

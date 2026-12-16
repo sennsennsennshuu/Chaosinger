@@ -15,7 +15,7 @@ def validate_reference(package_path, output_path, *, provider='cpu'):
     """CUDA模式必须同时满足禁止fallback、数值一致、profile真实CUDA kernel。"""
     output=relative_path(output_path,output=True)
     if output.suffix!='.json':
-        raise ValueError('验收报告必须为artifacts内.json')
+        raise ValueError('验收报告必须为work内.json')
     directory,manifest,graph_path=load_package(package_path,exact_contract=False)
     reference=read_json(safe_member(directory,'torch_reference.json'))
     if (reference.get('schema_version')!=3 or reference.get('interface')!=INTERFACE

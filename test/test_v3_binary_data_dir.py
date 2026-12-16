@@ -43,15 +43,15 @@ class BinaryCachePathTests(unittest.TestCase):
                     self.assertEqual(_output_path(value), PROJECT_ROOT / value)
 
     def test_old_artifact_caches_are_allowed(self):
-        for value in ('artifacts/data', 'artifacts/data/pretrain', 'artifacts/data/finetune',
-                      'artifacts/v3_features', 'artifacts/custom_cache'):
+        for value in ('work/data', 'work/data/pretrain', 'work/data/finetune',
+                      'work/v3_features', 'work/custom_cache'):
             with self.subTest(value=value):
                 self.assertEqual(_output_path(value), PROJECT_ROOT / value)
 
     def test_binary_base_is_configuration_only(self):
         self.assertEqual(prepared_cache_path('data/binary', allow_base=True),
                          PROJECT_ROOT / 'data/binary')
-        for value in ('data/binary', 'artifacts', 'data'):
+        for value in ('data/binary', 'work', 'data'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _output_path(value)
 
@@ -63,14 +63,14 @@ class BinaryCachePathTests(unittest.TestCase):
                 _output_path(value)
 
     def test_absolute_and_project_external_paths_are_rejected(self):
-        for value in ('../v3/data/binary/pretrain', '../v3-flash/artifacts/cache',
-                      '/tmp/artifacts/cache', r'C:\outside\artifacts\cache',
-                      r'C:artifacts\cache', r'\\server\share\artifacts\cache'):
+        for value in ('../v3/data/binary/pretrain', '../v3-flash/work/cache',
+                      '/tmp/work/cache', r'C:\outside\work\cache',
+                      r'C:work\cache', r'\\server\share\work\cache'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _output_path(value)
 
     def test_parent_traversal_is_rejected_even_when_target_is_inside(self):
-        for value in ('artifacts/../artifacts/cache', 'artifacts/../data/binary/pretrain',
+        for value in ('work/../work/cache', 'work/../data/binary/pretrain',
                       'data/binary/pretrain/../finetune',
                       r'data\binary\pretrain\..\finetune'):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -78,7 +78,7 @@ class BinaryCachePathTests(unittest.TestCase):
 
     def test_windows_aliases_and_alternate_streams_are_rejected(self):
         for value in ('data/binary/pretrain/name.', 'data/binary/pretrain/name ',
-                      'data/binary/pretrain/name:stream', 'artifacts/cache:stream',
+                      'data/binary/pretrain/name:stream', 'work/cache:stream',
                       'data/binary/pretrain/.. /cache', 'data/binary/pretrain/\0'):
             with self.subTest(value=repr(value)), self.assertRaises(ValueError):
                 _output_path(value)
@@ -96,12 +96,12 @@ class BinaryCachePathTests(unittest.TestCase):
         for value in ('data/binary', 'data/binary/pretrain', 'data/binary/finetune/cache'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 artifact_path(value)
-        self.assertEqual(artifact_path('artifacts/checkpoints/variance'),
-                         PROJECT_ROOT / 'artifacts/checkpoints/variance')
+        self.assertEqual(artifact_path('work/checkpoints/variance'),
+                         PROJECT_ROOT / 'work/checkpoints/variance')
 
     def test_prepared_config_and_binary_alias_accept_safe_cache_paths(self):
         for value in ('data/binary', 'data/binary/pretrain', 'data/binary/finetune/cache',
-                      'artifacts/custom_cache'):
+                      'work/custom_cache'):
             for values in ({'training': {'prepared_dir': value}}, {'binary_data_dir': value}):
                 with self.subTest(value=value, keys=list(values)):
                     config = config_from_dict({'schema_version': 3, **values})
@@ -109,7 +109,7 @@ class BinaryCachePathTests(unittest.TestCase):
 
     def test_prepared_config_refuses_unsafe_cache_paths(self):
         for value in ('data/full_label', 'data/no_label/cache', 'data/other',
-                      '../v3/artifacts/cache', 'data/binary/pretrain/../finetune'):
+                      '../v3/work/cache', 'data/binary/pretrain/../finetune'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 config_from_dict({'schema_version': 3, 'training': {'prepared_dir': value}})
 
@@ -138,9 +138,9 @@ class BinaryCachePathTests(unittest.TestCase):
 
     def test_junction_components_are_rejected_even_for_internal_targets(self):
         for value in ('data', 'data/binary', 'data/binary/finetune',
-                      'data/binary/finetune/alias', 'artifacts', 'artifacts/alias'):
+                      'data/binary/finetune/alias', 'work', 'work/alias'):
             flagged = self.scratch / value
-            requested = 'artifacts/alias/cache' if value.startswith('artifacts') else 'data/binary/finetune/alias/cache'
+            requested = 'work/alias/cache' if value.startswith('work') else 'data/binary/finetune/alias/cache'
             with self.subTest(value=value), mock.patch.object(config_module, 'PROJECT_ROOT', self.scratch):
                 with mock.patch.object(Path, 'is_junction', autospec=True,
                                        side_effect=lambda path: path == flagged):
@@ -182,7 +182,7 @@ class BinaryCacheReadWriteTests(unittest.TestCase):
         cls.arrays = fixture_arrays()
 
     def create_cache(self, stage='pretrain', *, legacy=False, complete=True):
-        parent = Path('artifacts/test_binary_cache') if legacy else Path('data/binary') / stage
+        parent = Path('work/test_binary_cache') if legacy else Path('data/binary') / stage
         created = []
         current = parent
         while not current.exists():
@@ -318,7 +318,7 @@ class BinaryStageWiringTests(unittest.TestCase):
 
     def test_default_cache_follows_binary_dir_in_both_stage_directions(self):
         for task in ('variance', 'acoustic'):
-            for initial in ('artifacts/data', 'artifacts/data/pretrain', 'artifacts/data/finetune',
+            for initial in ('work/data', 'work/data/pretrain', 'work/data/finetune',
                             'data/binary', 'data/binary/pretrain', 'data/binary/finetune'):
                 config = self.dataset_config(task=task)
                 config.training.prepared_dir = initial
@@ -332,10 +332,10 @@ class BinaryStageWiringTests(unittest.TestCase):
         config = self.dataset_config(omit_base=True)
         for stage in ('pretrain', 'finetune', 'pretrain'):
             configure_stage(config, stage)
-            self.assertEqual(config.training.prepared_dir, f'artifacts/data/{stage}')
+            self.assertEqual(config.training.prepared_dir, f'work/data/{stage}')
 
     def test_explicit_custom_prepared_paths_keep_priority(self):
-        for explicit in ('artifacts/custom_cache', 'artifacts/data/manual',
+        for explicit in ('work/custom_cache', 'work/data/manual',
                          'data/binary/pretrain/manual', 'data/binary/finetune/手动缓存'):
             config = self.dataset_config()
             config.training.prepared_dir = explicit
@@ -345,7 +345,7 @@ class BinaryStageWiringTests(unittest.TestCase):
                     self.assertEqual(config.training.prepared_dir, explicit)
 
     def test_invalid_dataset_binary_dir_is_rejected_before_stage_mutation(self):
-        for base in ('data/full_label', 'data/no_label', 'data/other', '../v3/artifacts/cache',
+        for base in ('data/full_label', 'data/no_label', 'data/other', '../v3/work/cache',
                      'data/binary/pretrain/../finetune', '', 3):
             config = self.dataset_config(base=base)
             before = config.to_dict()
@@ -358,7 +358,7 @@ class BinaryStageWiringTests(unittest.TestCase):
         for stage in ('pretrain', 'finetune'):
             command = ['--stage', stage]
             if stage == 'finetune':
-                command += ['--tables-dir', 'artifacts/explicit_parent']
+                command += ['--tables-dir', 'work/explicit_parent']
             with self.subTest(stage=stage), contextlib.redirect_stdout(io.StringIO()):
                 # 仅替换耗时特征准备；真实 argparse 和输出目录选择必须完整通过。
                 with mock.patch('preprocessing.pipeline.prepare_registered', return_value={}) as prepare:
@@ -402,13 +402,13 @@ class BinaryStageWiringTests(unittest.TestCase):
                 with mock.patch('training.runner.Trainer') as trainer:
                     trainer.return_value.run.return_value = {}
                     train.main(['--config', 'configs/variance.yaml', '--stage', stage,
-                                '--manifest', 'artifacts/explicit_manifest/manifest.json'])
-                self.assertEqual(trainer.call_args.args[1], 'artifacts/explicit_manifest/manifest.json')
+                                '--manifest', 'work/explicit_manifest/manifest.json'])
+                self.assertEqual(trainer.call_args.args[1], 'work/explicit_manifest/manifest.json')
 
     def test_training_cli_explicit_prepared_overlay_keeps_priority(self):
         from scripts import train
         for stage in ('pretrain', 'finetune'):
-            for base in ('artifacts/manual_cache', f'data/binary/{stage}/manual_cache'):
+            for base in ('work/manual_cache', f'data/binary/{stage}/manual_cache'):
                 overlay = self.folder / 'prepared.yaml'
                 overlay.write_text(yaml.safe_dump({'schema_version': 3,
                                                   'training': {'prepared_dir': base}}), encoding='utf-8')

@@ -1,4 +1,4 @@
-"""真实原录音/原CSV -> artifacts门禁双根 -> RMVPE/ORT -> 双data回归。
+"""真实原录音/原CSV -> work门禁双根 -> RMVPE/ORT -> 双data回归。
 
 只显式读取已获授权的两条来源以构造可审计门禁；正式 data 两根保持空目录，
 不以旧库为默认数据源，不读取旧 features/analysis，不训练、不访问云端。
@@ -30,7 +30,7 @@ from test.test_v3_original_fixture import (FIXTURE_ROOT, prepare_original_fixtur
     original_item, original_fixture_guard, verify_original_fixtures)
 
 # 每个真实生成器/合同版本使用独立门禁目录，既能续跑，也不会覆盖旧快照。
-GATE_ROOT = 'artifacts/v3_preprocessing_dualtrack/cache_' + hashlib.sha256(
+GATE_ROOT = 'work/v3_preprocessing_dualtrack/cache_' + hashlib.sha256(
     canonical_json(producer_binding()).encode('utf-8')).hexdigest()[:12]
 
 

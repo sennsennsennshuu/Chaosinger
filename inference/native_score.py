@@ -1,4 +1,4 @@
-"""v3乐谱、词典与元音起拍：模型只决定音素相对时长，不重写原始音符时轴。
+"""v3乐谱、词典与元音起拍：预测音素时长，不重写原始音符时轴。
 
 辅音安排在元音拍点之前；连续同音、延音和显式休止仍是独立音乐事件。
 状态编辑直接调用basics.contract.encode_state，不维护第二份归一化常量。
@@ -68,7 +68,7 @@ def _number(value, name, *, lower=0., upper=float('inf')):
     return float(value)
 
 
-def _vowel_index(phones, explicit=None):
+def _vowel_index(phones, explicit=None, *, language=None):
     """默认覆盖现有中英日/闽南音素；未知音系要求显式vowel_index，禁止猜拍点。"""
     if explicit is not None:
         if type(explicit) is not int or not 0 <= explicit < len(phones):
@@ -80,6 +80,21 @@ def _vowel_index(phones, explicit=None):
               'iang', 'iao', 'ie', 'in', 'ing', 'iong', 'iu', 'ong', 'ou', 'ua', 'uai',
               'uan', 'uang', 'ue', 'ui', 'un', 'uo', 'vn', 've', 'ɯ', 'ɤ', 'ə', 'ɐ',
               'ɛ', 'ɔ', 'œ', 'ø', 'ɪ', 'ʊ', 'm=', 'n='}
+    # 同名音素跨语言并不等价：普通话 y 是声母、v 是韵母，英语 y、v 都是辅音。
+    # 只在项目词典已明确用法的语言消歧，保留其他音系的独立元音与显式索引。
+    if language in ('zh', 'ja', 'en', 'ko'):
+        nuclei.discard('y')
+    if language in ('en', 'ko'):
+        nuclei.discard('v')
+    if language == 'zh':
+        nuclei.update(('ir', 'van'))
+    elif language == 'ko':
+        nuclei.update(('eo', 'eu'))
+    elif language == 'nan':
+        nuclei.update('ainn ann au aunn enn iann iau iaunn inn io ioo iunn m_v ng_v onn oo uainn uann uinn'.split())
+    elif language == 'yue':
+        nuclei.update(('aai aak aam aan aang aap aat aau ak am ap at au ek em eoi eon eot ep eu '
+                       'ik im ip it oe oek oeng oi ok on ot uk ung ut yu yun yut').split())
     for index, phone in enumerate(phones):
         if phone.lower().rstrip('0123456789:') in nuclei:
             return index
@@ -212,9 +227,11 @@ def plan_score(score, model, config, vocabulary, speakers, languages, device=Non
             if (not isinstance(sequence, list) or not sequence
                     or any(not isinstance(p, str) or not p or p.strip() != p for p in sequence)):
                 raise ValueError('有声音符需要phonemes或可查词典的lyric')
-            if rest and sequence != ['SP']:
-                raise ValueError('休止音素只能为["SP"]')
-            nucleus = 0 if rest else _vowel_index(sequence, note.get('vowel_index'))
+            # 无音高的换气与静音是训练中两个独立的全局音素。休止默认仍是
+            # SP，只有谱面显式写出 AP 才生成换气，禁止把任意歌词塞进休止。
+            if rest and sequence not in (['SP'], ['AP']):
+                raise ValueError('休止音素仅接受单个 SP（静音）或 AP（换气）')
+            nucleus = 0 if rest else _vowel_index(sequence, note.get('vowel_index'), language=language)
             indices = list(range(len(phones), len(phones) + len(sequence)))
             groups.append({'start': elapsed, 'end': elapsed + duration, 'indices': indices,
                            'nucleus': nucleus, 'rest': rest, 'note': note})
@@ -238,14 +255,22 @@ def plan_score(score, model, config, vocabulary, speakers, languages, device=Non
     language_id = torch.tensor([languages[language]], device=device)
     token_note_midi = torch.tensor([token_midi], device=device, dtype=torch.float32)
     token_note_rest = torch.tensor([token_rest], device=device, dtype=torch.bool)
+    # 先合并延音，再将同一字词的总秒数和起音 MIDI 广播给组内音素。
+    # 显式 phone_durations 和预测布局均发生在此后，不能反向污染谱面条件。
+    duration_score = torch.tensor([[
+        [i == group['indices'][0], i == group['indices'][-1], group['end'] - group['start'],
+         token_midi[i], token_rest[i]]
+        for group in groups for i in group['indices']]], device=device, dtype=torch.float32)
     speaker_strength = torch.tensor([strength], device=device)
     with torch.inference_mode():
         predicted = model.predict_durations(tokens, speaker_id, language_id,
-            token_note_midi, token_note_rest, speaker_strength=speaker_strength)[0].float().cpu().numpy()
+            token_note_midi, token_note_rest, speaker_strength=speaker_strength,
+            duration_score=duration_score)[0].float().cpu().numpy()
     if predicted.shape != (len(phones),) or not np.isfinite(predicted).all() or (predicted <= 0).any():
         raise ValueError('时长模型输出形状/数值无效')
     # 先确定辅音前置时间，再统一移动时间原点；音符之间的音乐间距保持原值。
-    for group in groups:
+    frame_seconds = config.audio['hop_size'] / config.audio['sample_rate']
+    for group_index, group in enumerate(groups):
         note, nucleus, indices = group['note'], group['nucleus'], group['indices']
         weights = predicted[indices].astype(np.float64)
         explicit = note.get('phone_durations')
@@ -256,8 +281,20 @@ def plan_score(score, model, config, vocabulary, speakers, languages, device=Non
             if abs(float(weights[nucleus:].sum()) - (group['end'] - group['start'])) > 1e-5:
                 raise ValueError('元音及其后音素的phone_durations之和必须等于完整音节时长；前置辅音单列')
         if nucleus:
-            lead = (float(weights[:nucleus].sum()) if explicit is not None else
-                    min(.15, float(weights[:nucleus].sum()/weights.sum()) * (group['end']-group['start'])))
+            if explicit is not None:
+                lead = float(weights[:nucleus].sum())
+            elif language == 'zh' and nucleus == 1 and len(indices) == 2:
+                # 普通话一声一韵：时长头已经给出帧数。再按当前音符长度缩放，
+                # 会让同一个字头随延音变长，且把短音上的清辅音截掉。
+                lead = min(.5, float(weights[0]) * frame_seconds)
+                if group_index:
+                    # 只借前一组末音素的可用时间，给它保留一帧；极短时双方平分。
+                    prev = groups[group_index - 1]
+                    tail = prev['weights'][prev['nucleus']:]
+                    span = (prev['end'] - prev['start']) * float(tail[-1] / tail.sum())
+                    lead = min(lead, span - min(frame_seconds, span * .5))
+            else:
+                lead = min(.15, float(weights[:nucleus].sum()/weights.sum()) * (group['end']-group['start']))
             if 'consonant_lead' in note:
                 requested_lead = _number(note['consonant_lead'], 'consonant_lead', upper=.5)
                 if explicit is not None and abs(requested_lead-lead) > 1e-5:
@@ -313,15 +350,22 @@ def plan_score(score, model, config, vocabulary, speakers, languages, device=Non
     if (mapping == 0).any():
         # 显式多余pre_roll是静音，需要实际SP词条；不能用第一个辅音伪装padding。
         key = resolve_phoneme_key(language, 'SP', globals_)
-        gap = times < min(interval['start'] for interval in intervals)
-        if np.any((mapping == 0) & ~gap) or key not in vocabulary:
+        gap_seconds = intervals[0]['start']
+        gap = mapping == 0
+        if not np.array_equal(gap, times < gap_seconds - 1e-9) or key not in vocabulary:
             raise ValueError('音素时轴有未覆盖区间或缺少前导SP词条')
-        mapping[gap] = len(phones)+1
-        tokens = torch.cat((tokens, torch.tensor([[vocabulary[key]]], device=device)), 1)
-        token_note_midi = torch.cat((token_note_midi, torch.zeros(1,1,device=device)),1)
-        token_note_rest = torch.cat((token_note_rest, torch.ones(1,1,device=device,dtype=torch.bool)),1)
-        durations = np.append(durations, gap.sum())
-        phones.append('SP')
+        # 1 基映射中原来的 0 正好变成首个 SP，所有原音素依时间顺序整体右移。
+        # 帧计数只用于离散对齐；谱面时长和相位使用真实秒数，不能向上取整到 hop。
+        mapping += 1
+        phone_phase[gap] = times[gap] / gap_seconds
+        events.insert(0, dict(start=0., end=gap_seconds, midi=0., rest=True))
+        tokens = torch.cat((tokens.new_tensor([[vocabulary[key]]]), tokens), 1)
+        token_note_midi = torch.cat((token_note_midi.new_zeros(1, 1), token_note_midi), 1)
+        token_note_rest = torch.cat((token_note_rest.new_ones(1, 1), token_note_rest), 1)
+        gap_score = duration_score.new_tensor([[[1., 1., gap_seconds, 0., 1.]]])
+        duration_score = torch.cat((gap_score, duration_score), 1)
+        durations = np.insert(durations, 0, gap.sum())
+        phones.insert(0, 'SP')
     for event in events:
         active = (times >= event['start']-1e-9) & (times < event['end']-1e-9)
         midi[active], rest[active], duration[active] = event['midi'], event['rest'], event['end']-event['start']
@@ -331,7 +375,8 @@ def plan_score(score, model, config, vocabulary, speakers, languages, device=Non
               'token_durations': durations, 'token_mask': np.ones(len(phones),bool)}
     batch = {name: torch.from_numpy(array).unsqueeze(0).to(device) for name,array in arrays.items()}
     batch.update(tokens=tokens, speaker_id=speaker_id, language_id=language_id,
-                 speaker_strength=speaker_strength, token_note_midi=token_note_midi, token_note_rest=token_note_rest)
+                 speaker_strength=speaker_strength, duration_score=duration_score,
+                 token_note_midi=token_note_midi, token_note_rest=token_note_rest)
     overrides = encode_score_overrides(score.get('state',{}), frames, hop/rate, device)
     return ScorePlan(batch,overrides,samples,{'duration_seconds': elapsed+pre_roll,
         'score_duration_seconds': elapsed, 'pre_roll_seconds':pre_roll,'frames':frames,

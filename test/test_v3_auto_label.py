@@ -1,7 +1,7 @@
 """自动标注合同与真实门禁；合成信号只用于时轴单测，不冒充模型推理。
 
 默认 unittest 只验证确定性规则。--real 显式执行真实原录音完整链路，随后
-再调用一次公开入口验证SHA断点复用，最终收据写入artifacts/v3_gates。
+再调用一次公开入口验证SHA断点复用，最终收据写入work/v3_gates。
 """
 from __future__ import annotations
 
@@ -24,13 +24,13 @@ from preprocessing.auto_label import auto_label_dataset, normalize_options
 from preprocessing.vocal2midi_runtime import slice_recording, vowel_units, align_word_notes
 from test.test_v3_original_fixture import original_item, original_fixture_guard
 
-os.environ['NUMBA_CACHE_DIR'] = str((PROJECT_ROOT / 'artifacts/vocal2midi_runtime/numba').resolve())
+os.environ['NUMBA_CACHE_DIR'] = str((PROJECT_ROOT / 'work/vocal2midi_runtime/numba').resolve())
 
 
 class TestAutoLabelContract(unittest.TestCase):
     def setUp(self):
-        Path('artifacts/vocal2midi_unit').mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir='artifacts/vocal2midi_unit')
+        Path('work/vocal2midi_unit').mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir='work/vocal2midi_unit')
         self.root = Path(self.temp.name)
         if self.root.is_absolute():
             self.root = self.root.relative_to(PROJECT_ROOT)
@@ -41,13 +41,112 @@ class TestAutoLabelContract(unittest.TestCase):
         from basics.config import PROJECT_ROOT as config_root
         self.assertEqual(PROJECT_ROOT, config_root)
 
+    def test_gpu_only_distribution_and_missing_runtime(self):
+        """云端只有 GPU 发行包也能绑定版本；三个发行包都缺失时仍须拒绝。"""
+        from unittest.mock import patch
+        from importlib.metadata import PackageNotFoundError
+        from preprocessing.auto_label import _runtime_versions
+        available = {'onnxruntime-gpu'}
+
+        def version(name):
+            if name.startswith('onnxruntime') and name not in available:
+                raise PackageNotFoundError(name)
+            return '1.32.0'
+
+        with patch('preprocessing.auto_label.importlib.metadata.version', side_effect=version):
+            versions = _runtime_versions()
+            self.assertEqual(versions['onnxruntime-gpu'], '1.32.0')
+            self.assertNotIn('onnxruntime', versions)
+            available.clear()
+            with self.assertRaisesRegex(RuntimeError, 'onnxruntime'):
+                _runtime_versions()
+
+    def test_decoder_keeps_token_buffer_alive_until_decode(self):
+        """模拟 b9453 返回裸地址的 ABI，强制回收后，每批词元必须仍由各自的批次持有。"""
+        import gc
+        import weakref
+        from unittest.mock import patch
+        from preprocessing.vocal2midi_primary.inference.qwen3asr_dml import llama
+
+        refs = []
+        def borrowed_batch(tokens, count):
+            refs.append(weakref.ref(tokens))
+            batch = llama.llama_batch()
+            batch.n_tokens = count
+            return batch
+
+        with patch.object(llama, 'llama_batch_get_one', borrowed_batch, create=True):
+            batches = [llama.get_one_batch(t) for t in (3, 120, 5000)]
+            gc.collect()
+            self.assertTrue(all(ref() is not None for ref in refs))
+            self.assertEqual([ref()[0] for ref in refs], [3, 120, 5000])
+            batches.clear()
+            gc.collect()
+            self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_qwen_cuda_reaches_encoder_worker(self):
+        """走真实的模型选择、配置和子进程入口，检查通用 GPU 不会因关闭 DML 变为 CPU。"""
+        from queue import Queue
+        from unittest.mock import patch
+        from preprocessing.vocal2midi_primary.inference import device_utils
+        from preprocessing.vocal2midi_primary.inference.qwen3asr_dml import asr_worker, runtime
+        from preprocessing.vocal2midi_primary.inference.qwen3asr_dml.schema import MsgType, StreamingMessage
+
+        # 只替换昂贵的模型加载，保留文件布局识别和父子进程间真实的设备配置。
+        for name in (*runtime.ENCODER_VARIANTS[0], runtime.LLM_VARIANTS[0]):
+            (self.root / name).touch()
+        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+        with patch.object(device_utils.ort, 'get_available_providers', return_value=providers), \
+                patch.object(runtime, 'QwenASREngine') as engine, \
+                patch.object(asr_worker, 'QwenAudioEncoder') as encoder:
+            runtime.Qwen3ASRDmlModel.from_model_path(self.root, device='gpu')
+            config = engine.call_args.args[0]
+            commands, replies = Queue(), Queue()
+            commands.put(StreamingMessage(MsgType.CMD_STOP))
+            asr_worker.asr_helper_worker_proc(commands, replies, config)
+            self.assertEqual(replies.get_nowait().msg_type, MsgType.MSG_READY)
+            self.assertEqual(encoder.call_args.kwargs['device'], 'cuda')
+            self.assertFalse(encoder.call_args.kwargs['use_dml'])
+
+    def test_explicit_cuda_rejects_missing_provider_and_cpu_fallback(self):
+        """即使运行库枚举出了 CUDA，后端会话初始化失败也必须当场报错。"""
+        from unittest.mock import Mock, patch
+        from preprocessing.vocal2midi_primary.inference import device_utils
+        from preprocessing.vocal2midi_primary.inference.qwen3asr_dml.encoder import QwenAudioEncoder
+
+        cpu = ['CPUExecutionProvider']
+        cuda = ['CUDAExecutionProvider', *cpu]
+        ort = device_utils.ort
+        with patch.object(ort, 'get_available_providers', return_value=cpu):
+            with self.assertRaisesRegex(RuntimeError, 'CUDAExecutionProvider'):
+                device_utils.resolve_onnx_providers('cuda')
+        frontend, backend = Mock(), Mock()
+        frontend.get_providers.return_value = cuda
+        backend.get_providers.return_value = cpu
+        with patch.object(ort, 'get_available_providers', return_value=cuda), \
+                patch.object(ort, 'InferenceSession', side_effect=[frontend, backend]):
+            with self.assertRaisesRegex(RuntimeError, '后端.*CUDA'):
+                QwenAudioEncoder('frontend.onnx', 'backend.onnx', device='cuda', warmup_sec=0)
+
+    def test_container_decode_budget(self):
+        """宿主机可见 128 核时，取进程亲和性和容器配额的较小值，至少保留一个线程。"""
+        from unittest.mock import patch
+        from preprocessing.vocal2midi_primary.inference import device_utils
+
+        with patch.object(device_utils, 'sys', platform='linux'), \
+                patch.object(device_utils.os, 'cpu_count', return_value=128), \
+                patch.object(device_utils.os, 'sched_getaffinity', create=True, return_value=set(range(32))):
+            for limit, expected in [('1600000 100000', 16), ('50000 100000', 1), ('max 100000', 32)]:
+                with self.subTest(limit=limit), patch.object(Path, 'read_text', return_value=limit):
+                    self.assertEqual(device_utils.cpu_budget(), expected)
+
     def test_absolute_paths_rejected_cross_platform(self):
         for name in ('C:/tmp/x', r'C:\tmp\x', 'C:relative', '/tmp/x', r'\rooted', r'\\server\share\x'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 relative_path(name)
 
     def test_output_escape_rejected(self):
-        for name in ('../v2/artifacts/x', 'artifacts/../../x', 'data/no_label/x'):
+        for name in ('../v2/work/x', 'work/../../x', 'data/no_label/x'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 relative_path(name, output=True)
 
@@ -56,8 +155,8 @@ class TestAutoLabelContract(unittest.TestCase):
         try:
             os.chdir(self.root)
             with self.assertRaises(RuntimeError):
-                atomic_json('artifacts/never_written.json', {'x': 1})
-            self.assertFalse(Path('artifacts').exists())
+                atomic_json('work/never_written.json', {'x': 1})
+            self.assertFalse(Path('work').exists())
         finally:
             os.chdir(original)
 
@@ -104,7 +203,7 @@ class TestAutoLabelContract(unittest.TestCase):
                 validate_events(events, 1, kind='phone')
 
     def test_runtime_defaults_to_checkpoint_directory(self):
-        # 默认运行库随冻结输入归位；不能继续要求显式填写旧artifacts路径。
+        # 默认运行库随冻结输入归位；不能继续要求显式填写旧work路径。
         options = normalize_options({})
         self.assertEqual(Path(options['llama_runtime_dir']).resolve(),
                          Path('checkpoints/vocal2midi2/llama_runtime').resolve())
@@ -242,8 +341,8 @@ def run_real_gate(language='zh'):
         raise ValueError('真实自动标注门禁仅使用白名单中/日原音')
     original = original_item('asr_' + language)
     expected_group = 'opencpop:2009' if language == 'zh' else original['speaker'] + ':' + original['name']
-    output = 'artifacts/vocal2midi_real_gate' + ('/ja' if language == 'ja' else '')
-    gate_path = 'artifacts/v3_gates/auto_label' + ('_ja' if language == 'ja' else '') + '.json'
+    output = 'work/vocal2midi_real_gate' + ('/ja' if language == 'ja' else '')
+    gate_path = 'work/v3_gates/auto_label' + ('_ja' if language == 'ja' else '') + '.json'
     dataset = {'name': 'bounded_' + language + '_auto_gate', 'dataset_name': 'bounded_' + language + '_auto_gate',
         'label_mode': 'auto_vocal2midi2', 'speaker': original['speaker'], 'language': language,
         'quality_tier': 'standard', 'stages': ['pretrain'],

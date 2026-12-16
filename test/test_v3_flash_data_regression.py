@@ -122,7 +122,7 @@ class OriginalFixtureTests(unittest.TestCase):
         from preprocessing.pipeline import prepare_registered
         from test.test_v3_preprocessing_real import _real_source_fixture
         config, tables, _, origins = _real_source_fixture()
-        parent = Path('artifacts/flash_data_contract_worker/alignment_tests')
+        parent = Path('work/flash_data_contract_worker/alignment_tests')
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as directory:
             root = Path(directory).resolve().relative_to(Path.cwd())

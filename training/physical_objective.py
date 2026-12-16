@@ -59,6 +59,45 @@ def _variance_weights(batch, mask):
     return weight
 
 
+def duration_losses(log_frames, batch):
+    """Log MSE 以有效音素为单位；比例误差以完整的多音素字词为单位。
+
+    比例只在各自句内 scatter，不建 [B,N,N] 矩阵。分子为预测帧数，分母
+    必须是本组自己的预测总长；真实帧只构造监督，绝不作为模型输入。
+    """
+    mask = loss_token_mask(batch)
+    target = _aligned(batch['token_durations'], mask, 'token_durations')
+    pred = torch.where(mask, _aligned(log_frames, mask, 'log_duration'), 0.).float()
+    frames = torch.where(mask, target, 0.).float()
+    if (frames < 0.).any():
+        raise ValueError('有效音素时长不能为负数')
+    base = _weighted((pred - torch.log1p(frames)).square(), mask)
+    if 'duration_score' not in batch:
+        # 无分组证据的旧样本只计算基础项，不能假定整句话是一个字。
+        return base, base * 0.
+    score = batch['duration_score']
+    if score.shape != (*mask.shape, 5) or score.device != mask.device:
+        raise ValueError('分组谱面必须与音素轴对齐')
+    start, end = score[..., 0] == 1., score[..., 1] == 1.
+    group = start.long().cumsum(1)
+
+    def grouped(x):
+        return x.new_zeros((x.size(0), x.size(1) + 1)).scatter_add_(1, group, x)
+
+    # 单音素、无有效帧、前文、截断或部分屏蔽的组不参与比例分母。
+    count = grouped(mask.float())
+    complete = ((count >= 2) & (grouped((start & mask).float()) == 1)
+                & (grouped((end & mask).float()) == 1)
+                & (grouped(((batch['tokens'] != 0) & ~mask).float()) == 0))
+    estimate = torch.expm1(pred.clamp(0., 10.)).clamp_min(1e-4) * mask
+    actual = grouped(frames)
+    predicted = grouped(estimate)
+    delta = (estimate / predicted.gather(1, group).clamp_min(1e-4)
+             - frames / actual.gather(1, group).clamp_min(1e-8))
+    ratio = _weighted(grouped(delta.square()) / count.clamp_min(1.), complete & (actual > 0.))
+    return base, ratio
+
+
 def _weighted(values, weight):
     """按真正有效权重归一；全未知时返回有图的零，不人为增加监督帧。"""
     weight = torch.broadcast_to(weight.to(values.dtype), values.shape)
@@ -128,6 +167,59 @@ def state_coupling_difference_loss(prediction, target, weight):
     y0 = torch.where(visible, y[:, :-1], 0.).float()
     y1 = torch.where(visible, y[:, 1:], 0.).float()
     return _error(p1 - p0, y1 - y0, pair_weight)
+
+
+def _energy_trajectory_loss(state, target, weight, batch):
+    """用各组自己的物理尺度学习力度和频带轮廓，避免把契约全量程用作误差容限。
+
+    状态编码仍为 [-1,1]，连续质量仅用于归一。RMS 在 3 dB、频带在 5 dB
+    附近从二次平滑过渡为线性，限制远端静音和偶然爆音对共享干线的影响。
+    """
+    rms, ring = STATE_INDEX['dyn_log_rms'], STATE_INDEX['dyn_sf_ring']
+    axes = (rms, ring, *range(STATE_SLICES['hf_harmonic'].start, STATE_SLICES['hf_aperiodic'].stop))
+    w = weight[..., axes].float()
+    # 逐轴质量、有效标签、预测的有限性已经由原物理逐点损失验证。
+    visible = w > 0
+    e = (torch.where(visible, state[..., axes], 0.).float()
+         - torch.where(visible, target[..., axes], 0.).float())
+    # dB 尺度按状态仿射半径折算。力度为自然对数幅度，不能当成 dB 直接相减。
+    beta = e.new_tensor((3. * math.log(10.) / 160., 5. / 60., *([5. / 70.] * 8)))
+
+    def robust(delta):
+        absolute = delta.abs()
+        inner = torch.minimum(absolute, beta)
+        return (absolute - inner) + .5 * inner.square() / beta
+
+    def groups(error, quality):
+        # 直接把八个 HF 轴的质量相加；不能让某个只有极少可靠观测的频带
+        # 与覆盖整句的频带具有相同话语权。按组三路归一，不额外同步 CUDA。
+        def reduce(x):
+            sums = x.sum((0, 1))
+            return torch.cat((sums[:2], sums[2:].sum().view(1)))
+        mass = reduce(quality)
+        small = torch.where((mass > 0.) & (mass < 1.), mass, 1.)
+        divisor = torch.cat((small[:2], small[2:].expand(8)))
+        return reduce(error * (quality / divisor)) / mass.clamp_min(1.)
+
+    # 对真实清浊或音素切换赋予额外关注；上文、缺口、不同句子不产生相邻对。
+    pair = torch.minimum(w[:, 1:], w[:, :-1])
+    edge = torch.zeros_like(pair[..., 0], dtype=torch.bool)
+    if 'mel2ph' in batch:
+        phones = _aligned(batch['mel2ph'], batch['frame_mask'], 'mel2ph')
+        known = phones > 0
+        if 'phone_mask' in batch:
+            known = known & _aligned(batch['phone_mask'], known, 'phone_mask', boolean=True)
+        edge = (phones[:, 1:] != phones[:, :-1]) & known[:, 1:] & known[:, :-1]
+    if 'voiced' in batch:
+        known = weight[..., STATE_INDEX['voiced']] > 0
+        uv = _aligned(batch['voiced'], known, 'voiced', boolean=True)
+        if 'voiced_mask' in batch:
+            known = known & _aligned(batch['voiced_mask'], known, 'voiced_mask', boolean=True)
+        edge = edge | ((uv[:, 1:] != uv[:, :-1]) & known[:, 1:] & known[:, :-1])
+    point = groups(robust(e), w)
+    motion = groups(robust(e[:, 1:] - e[:, :-1]), pair * (1. + edge[..., None].float()))
+    amplitude, resonance, hf = (point + .5 * motion).unbind()
+    return .75 * amplitude + .25 * resonance, hf
 
 
 def _glide_edge_scale(batch, mask, loss):
@@ -212,6 +304,35 @@ def _pitch_trajectory_loss(state, target, weight, batch, loss, *, f0_continuous=
     return _error(p, y, w, local_scale=scale)
 
 
+def _sung_pitch_loss(frequency, target, weight, batch):
+    """在可确认谱面和录音 F0 的位置，约束实际送给声码器的总音高。
+
+    基础项保持 H.2 对去颤音轨迹的监督。这里不规定每个音符应有的颤音量；
+    先用实测 F0 合成一个相对音准目标，再让三种音分贡献自行分配梯度。
+    在对数频率上一个八度为 1，35 音分外线性计费，避免少量错八度主导。
+    """
+    known = batch['frame_mask']
+    if 'note_mask' in batch:
+        known = known & _aligned(batch['note_mask'], known, 'note_mask', boolean=True)
+    if 'note_rest' in batch:
+        known = known & ~_aligned(batch['note_rest'], known, 'note_rest', boolean=True)
+    f0 = STATE_INDEX['f0']
+    quality = torch.where(known, weight[..., f0], 0.).float()
+    # 只在去颤音分解可用时给原来的分解项补充闭环。缺谱面只沿用已有 Hz 项。
+    for name in ('base_cents', 'transition_cents'):
+        quality = torch.minimum(quality, weight[..., STATE_INDEX[name]].float())
+    visible = quality > 0.
+    field = STATE_FIELDS[f0]
+    encoded = torch.where(visible, target[..., f0], 0.).float()
+    expected = (encoded + 1.) * (.5 * (field.upper - field.lower)) + field.lower
+    hz = torch.where(visible, _aligned(frequency, known, 'f0_continuous'), 1.).float()
+    if (visible & ((expected <= 0.) | (hz <= 0.))).any():
+        raise ValueError('可信连续音高必须为正频率')
+    error = torch.log2(hz / torch.where(visible, expected, 1.))
+    point = F.smooth_l1_loss(error, torch.zeros_like(error), beta=35. / 1200., reduction='none')
+    return _weighted(point, quality)
+
+
 def oral_trajectory_loss(prediction, target, weight, window=17):
     """同句局部去均值轨迹和加权余弦；不拟合跨歌手的解剖零点。"""
     if prediction.shape != target.shape or weight.shape != target.shape:
@@ -286,8 +407,16 @@ def supervised_objectives(output, batch, config, step=0):
         weight = _variance_weights(batch, mask)
         terms = {name: _error(state[..., selection], target[..., selection], weight[..., selection])
                  for name, selection in groups.items()}
+        # 基础项保留对全量程、速度和远端异常的约束；新项共用原分支
+        # 权重，精调切换数据时不改变配方，不新增配置或模型状态字段。
+        envelope, spectrum = _energy_trajectory_loss(state, target, weight, batch)
+        terms['dynamics'] = terms['dynamics'] + envelope
+        terms['hf_energy'] = terms['hf_energy'] + spectrum
         terms['pitch'] = _pitch_trajectory_loss(state, target, weight, batch, config.loss,
                                                  f0_continuous=output.get('f0_continuous'))
+        if 'f0_continuous' in output:
+            terms['pitch'] = terms['pitch'] + _sung_pitch_loss(
+                output['f0_continuous'], target, weight, batch)
         terms['state_coupling_diff'] = state_coupling_difference_loss(state, target, weight)
         oral = STATE_SLICES['oral_projection']
         terms['oral_trajectory'] = oral_trajectory_loss(state[..., oral], target[..., oral], weight[..., oral])
@@ -321,10 +450,9 @@ def supervised_objectives(output, batch, config, step=0):
             ce = F.cross_entropy(safe_logits.reshape(-1, 3), safe_labels.reshape(-1), reduction='none').reshape_as(labels)
             terms['oral_polarity'] = _weighted(ce, oral_weight)
         if 'log_duration' in output:
-            duration_mask = loss_token_mask(batch)
-            durations = _aligned(batch['token_durations'], duration_mask, 'token_durations')
-            expected = torch.log1p(torch.where(duration_mask, durations, 0.).float())
-            terms['duration'] = _error(output['log_duration'], expected, duration_mask.float())
+            log_mse, ratio_mse = duration_losses(output['log_duration'], batch)
+            # 两个子项共用原 duration 权重；总损失仅在下方统一计权一次。
+            terms['duration'] = log_mse + ratio_mse
     elif config.task == 'acoustic':
         acoustic_mask = mask
         terms['mel'] = _error(output['mel'], batch['mel'], acoustic_mask[..., None])

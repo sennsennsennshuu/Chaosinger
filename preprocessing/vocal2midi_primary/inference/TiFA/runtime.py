@@ -9,7 +9,7 @@ import pathlib
 import onnxruntime as ort
 
 from preprocessing.vocal2midi_primary.inference.TiFA.lib.vocabulary import Vocabulary
-from preprocessing.vocal2midi_primary.inference.device_utils import resolve_onnx_providers
+from preprocessing.vocal2midi_primary.inference.device_utils import check_cuda_session, resolve_onnx_providers
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,9 @@ class TifaModel:
         provider_name, providers = resolve_onnx_providers(device, label="TiFA ONNX")
         options = ort.SessionOptions()
         options.log_severity_level = 3
+        if provider_name == "cuda":
+            # 五个会话常驻，避免每张图各自创建一组宿主机大小的线程池。
+            options.intra_op_num_threads = 1
         self.sessions: dict[str, ort.InferenceSession] = {
             name: ort.InferenceSession(
                 str(self.model_dir / f"{name}.onnx"), options, providers=providers
@@ -36,6 +39,8 @@ class TifaModel:
             for name in GRAPH_NAMES
         }
         self.provider_name = provider_name
+        for name, session in self.sessions.items():
+            check_cuda_session(session, provider_name, f"TiFA {name}")
 
     @property
     def samplerate(self) -> int:

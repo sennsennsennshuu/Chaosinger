@@ -256,11 +256,11 @@ class V3OptimizerTests(unittest.TestCase):
         from modules.neural.split import AcousticSinger, VarianceSinger
         scenarios = (
             ('reference', (500, 20, 3), {
-                'variance': (124830029, (237, 124013952), (401, 816077)),
+                'variance': (124831949, (237, 124013952), (401, 817997)),
                 'acoustic': (129226648, (260, 128462976), (392, 763672)),
             }),
             ('production', (169, 24, 4), {
-                'variance': (124704845, (237, 124013952), (401, 690893)),
+                'variance': (124706765, (237, 124013952), (401, 692813)),
                 'acoustic': (129101464, (260, 128462976), (392, 638488)),
             }),
         )
@@ -316,7 +316,7 @@ class V3OptimizerTests(unittest.TestCase):
                     }
                     print(f'META {scenario}/{filename}: parameters={report["trainable_parameters"]:,}; '
                           f'Muon={expected_muon}; AdamW={expected_adam}')
-        directory = Path('artifacts/v3_gates')
+        directory = Path('work/v3_gates')
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'optimizer_384_meta_partition.json').write_text(json.dumps({
             'schema_version': 3, 'width': 384, 'ffn_multiplier': 4, 'table_scenarios': results,

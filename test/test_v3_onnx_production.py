@@ -73,7 +73,7 @@ def validate_production_vocabulary_package(package, task):
     return directory, manifest
 
 
-def run_component(task, output_root='artifacts/v3_gates/onnx_production_384d'):
+def run_component(task, output_root='work/v3_gates/onnx_production_384d'):
     root=relative_path(output_root,output=True)
     root.mkdir(parents=True,exist_ok=True)
     torch.set_num_threads(4)
@@ -139,7 +139,7 @@ def run_component(task, output_root='artifacts/v3_gates/onnx_production_384d'):
     return status
 
 
-def finish_receipt(output_root='artifacts/v3_gates/onnx_production_384d'):
+def finish_receipt(output_root='work/v3_gates/onnx_production_384d'):
     root=relative_path(output_root,output=True)
     models={task:read_json(root/(task+'_status.json')) for task in ('variance','acoustic','vocoder')}
     if not all(value['cpu'] and value['cuda'] and value.get('external_data') == []
@@ -172,7 +172,7 @@ def finish_receipt(output_root='artifacts/v3_gates/onnx_production_384d'):
     (root/'suite.json').write_text(json.dumps(suite,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     receipt={'passed':True,'schema_version':3,'interface':'chaosinger.v3.onnx.v1','models':models,
              'scope':'random_initialized_384d_engineering_gate_only'}
-    path=relative_path('artifacts/v3_gates/onnx_production.json',output=True)
+    path=relative_path('work/v3_gates/onnx_production.json',output=True)
     path.write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     return receipt
 
@@ -192,7 +192,7 @@ class ProductionVocabularyFixtureTests(unittest.TestCase):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description='正式384d单文件导出与严格CUDA数值门禁')
     parser.add_argument('--component',choices=('variance','acoustic','vocoder','finish'),required=True)
-    parser.add_argument('--output-root',default='artifacts/v3_gates/onnx_production_384d')
+    parser.add_argument('--output-root',default='work/v3_gates/onnx_production_384d')
     arguments=parser.parse_args()
     if arguments.component=='finish':
         print(json.dumps(finish_receipt(arguments.output_root),ensure_ascii=False,indent=2))

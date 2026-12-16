@@ -512,7 +512,7 @@ def formal_cuda_gate():
         'losses': {key: float(value.detach()) for key, value in values.items()},
         'peak_allocated_bytes': torch.cuda.max_memory_allocated(),
         'peak_reserved_bytes': torch.cuda.max_memory_reserved(), 'seconds': time.perf_counter() - started}
-    path = Path('artifacts/v3_gates/coupled_384_cuda.json')
+    path = Path('work/v3_gates/coupled_384_cuda.json')
     atomic_json(path, result)
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result

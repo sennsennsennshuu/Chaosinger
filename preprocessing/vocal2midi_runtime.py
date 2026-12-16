@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 import gc
+import json
 import math
 import os
 import re
@@ -241,16 +242,16 @@ def _qwen_chunked_asr(engine, wave, language, options):
 
 
 class RealModels:
-    """每个 worker 惰性复用真实模型；只接受显式本地路径与 CPU/DML 选择。"""
+    """每个 worker 惰性复用真实模型；仅从已验签的本地运行库选择解码后端。"""
     def __init__(self, options):
         self.options = effective_auto_labeling(options)
         if self.options.get("device") in ("gpu", "cuda"):
             import onnxruntime as ort
             providers = ort.get_available_providers()
-            if "DmlExecutionProvider" in providers:
-                self.options["device"] = "dml"
-            elif "CUDAExecutionProvider" in providers:
+            if "CUDAExecutionProvider" in providers:
                 self.options["device"] = "cuda"
+            elif self.options["device"] == "gpu" and "DmlExecutionProvider" in providers:
+                self.options["device"] = "dml"
         if self.options.get("asr_engine") == "qwen3" and not self.options.get("llama_runtime_dir"):
             self.options["llama_runtime_dir"] = (Path(self.options["checkpoint_root"]) / "llama_runtime").as_posix()
         self.asr_model = self.tifa_model = self.g2p = self.game_model = None
@@ -285,13 +286,16 @@ class RealModels:
         from preprocessing.vocal2midi_primary.inference.qwen3asr_dml import llama
         if self.asr_model is None:
             runtime_dir = relative_path(o["llama_runtime_dir"]).resolve()
+            decoder = json.loads((runtime_dir / "runtime_manifest.json").read_bytes())["backend"]
+            if decoder not in ("cpu", "cuda") or (decoder == "cuda" and o["device"] != "cuda"):
+                raise RuntimeError("GGUF 解码后端与当前推理设备不匹配")
             os.environ["CHAOSINGER_VOCAL2MIDI_LLAMA_BIN"] = str(runtime_dir)
             # 上游在原生加载期间切换到项目内 DLL/so 目录；失败也必须恢复工作目录。
             cwd = Path.cwd()
             try:
                 self.asr_model = Qwen3ASRDmlModel.from_model_path(o["qwen_model_dir"],
                     device=o["device"], chunk_size=o["asr_chunk_seconds"], memory_chunks=o["asr_memory_chunks"],
-                    max_decode_tokens=o["max_decode_tokens"], llama_backend="cpu", verbose=False)
+                    max_decode_tokens=o["max_decode_tokens"], llama_backend=decoder, verbose=False)
             finally:
                 os.chdir(cwd)
         model = self.asr_model

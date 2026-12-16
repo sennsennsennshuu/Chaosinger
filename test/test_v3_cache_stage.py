@@ -1,6 +1,6 @@
 """真实落盘 small cache 的阶段绑定回归；只用内部小数组，不加载任何分析模型。
 
-顶层阶段、binding 阶段和 binding SHA 必须同时可信。所有缓存创建在 artifacts
+顶层阶段、binding 阶段和 binding SHA 必须同时可信。所有缓存创建在 work
 临时目录，篡改仅作用于本测试自己的 manifest；原音与其它门禁夹具保持原样。
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from test.test_v3_preprocessing import fixture_arrays, TABLES
 
 class CacheStageBindingTests(unittest.TestCase):
     def setUp(self):
-        parent = Path('artifacts/test_cache_stage')
+        parent = Path('work/test_cache_stage')
         parent.mkdir(parents=True, exist_ok=True)
         temporary = tempfile.TemporaryDirectory(prefix='stage_', dir=parent)
         self.addCleanup(temporary.cleanup)

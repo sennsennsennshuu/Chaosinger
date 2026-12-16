@@ -24,7 +24,7 @@ def project_path(value: str | Path, *, output: bool = False) -> Path:
 
     同时识别 Windows 和 POSIX 的绝对路径，避免 Linux 将 C:\\foo 当作相对路径。
     output=True 保留原公开 API 的项目内边界；具体生成位置还须由 artifact_path
-    限制在 artifacts，配置文件本身使用单独的 _configuration_path 检查。
+    限制在 work，配置文件本身使用单独的 _configuration_path 检查。
     """
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError('项目配置路径必须为非空相对路径')
@@ -39,18 +39,26 @@ def project_path(value: str | Path, *, output: bool = False) -> Path:
 
 
 def artifact_path(value: str | Path) -> Path:
-    """生成物必须位于当前 v3/artifacts 内，含 .. 或符号链接时也检查真实目标。"""
+    """生成物必须位于当前 v3/work 内，含 .. 或符号链接时也检查真实目标。"""
     resolved = project_path(value, output=True)
-    artifact_root = PROJECT_ROOT / 'artifacts'
-    if not resolved.is_relative_to(artifact_root):
-        raise ValueError(f'v3 产物只能写入 artifacts：{value}')
+    artifact_root = PROJECT_ROOT / 'work'
+    if resolved == artifact_root or not resolved.is_relative_to(artifact_root):
+        raise ValueError(f'v3 产物只能写入 work：{value}')
     return resolved
+
+
+def checkpoint_input(value: str | Path) -> Path:
+    """允许只读使用最终权重，不能将成品目录作为续训输出目录。"""
+    resolved = project_path(value, output=True)
+    if resolved.is_relative_to(PROJECT_ROOT / 'artifacts' / 'weights') and resolved.suffix == '.pt':
+        return resolved
+    return artifact_path(value)
 
 
 def prepared_cache_path(value: str | Path, *, allow_base: bool = False) -> Path:
     """仅解析阶段特征缓存；不扩大全局 artifact_path 的生成物权限。
 
-    旧缓存继续使用 artifacts 的独立子目录，新缓存仅允许 data/binary 下的
+    旧缓存继续使用 work 的独立子目录，新缓存仅允许 data/binary 下的
     pretrain、finetune 及其子目录。data/binary 本身只作为配置中的阶段基目录，
     写入器不得直接向该共享根发布 manifest。逐级检查未经 resolve 的路径，
     防止项目内部的链接别名绕过真实目标校验；Windows 路径规则在各平台一致。
@@ -63,13 +71,13 @@ def prepared_cache_path(value: str | Path, *, allow_base: bool = False) -> Path:
            for part in parts):
         raise ValueError(f'缓存路径不能含路径穿越或 Windows 路径别名：{value}')
     path = PROJECT_ROOT / relative
-    artifact_root = PROJECT_ROOT / 'artifacts'
+    artifact_root = PROJECT_ROOT / 'work'
     binary_root = PROJECT_ROOT / 'data' / 'binary'
     in_artifacts = path != artifact_root and path.is_relative_to(artifact_root)
     binary_parts = path.relative_to(binary_root).parts if path.is_relative_to(binary_root) else ()
     in_binary_stage = bool(binary_parts) and binary_parts[0] in ('pretrain', 'finetune')
     if not (in_artifacts or in_binary_stage or (allow_base and path == binary_root)):
-        raise ValueError('特征缓存必须位于 artifacts 独立子目录或 data/binary/<pretrain|finetune>')
+        raise ValueError('特征缓存必须位于 work 独立子目录或 data/binary/<pretrain|finetune>')
     current = PROJECT_ROOT
     for part in path.relative_to(PROJECT_ROOT).parts:
         current = current / part
@@ -161,7 +169,7 @@ class LossConfig:
 
 @dataclass
 class TrainingConfig:
-    """训练执行参数；LR 时钟与 max_steps 独立，所有可写目录均属于 artifacts。"""
+    """训练执行参数；LR 时钟与 max_steps 独立，所有可写目录均属于 work。"""
     seed: int = 20261208
     device: str = 'cuda'
     precision: str = 'bf16'
@@ -228,8 +236,8 @@ class TrainingConfig:
     compile: bool = False
     compile_mode: str = 'default'
     float32_matmul_precision: str = 'high'
-    output_dir: str = 'artifacts/checkpoints/variance'
-    prepared_dir: str = 'artifacts/data/pretrain'
+    output_dir: str = 'work/checkpoints/variance'
+    prepared_dir: str = 'work/data/pretrain'
     variance_checkpoint: str | None = None
     acoustic_condition_mode: str = 'online'
     acoustic_cache_filename: str = 'training_cache.data'
@@ -523,7 +531,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     if not 1. <= t.dynamic_range_oversample_max <= 2.:
         raise ValueError('H 动态采样倍率须在[1,2]，禁止超过2倍')
     if t.validation_acoustic_checkpoint is not None:
-        artifact_path(t.validation_acoustic_checkpoint)
+        checkpoint_input(t.validation_acoustic_checkpoint)
     for name, value in asdict(loss).items():
         if name not in ('waveform_gradient_mode', 'waveform_stft_sizes') and value < 0:
             raise ValueError(f'loss.{name} 必须为非负数')
@@ -617,7 +625,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     for name in ('init_checkpoint', 'variance_checkpoint'):
         value = getattr(t, name)
         if value is not None:
-            artifact_path(value)
+            checkpoint_input(value)
     if t.dataset_stage not in ('pretrain', 'finetune'):
         raise ValueError('dataset_stage 仅支持 pretrain/finetune，与任务 VAR/ACO 独立')
     if t.init_checkpoint and t.dataset_stage != 'finetune':
@@ -683,7 +691,7 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def load_config(path: str | Path = 'configs/base.yaml', *, overlays: list[str | Path] | None = None) -> Config:
     """继承路径和 overlay 均相对项目根；最后一个 overlay 具有最高优先级。
 
-    例如 load_config('configs/acoustic.yaml', overlays=['artifacts/overrides/runtime.yaml'])。
+    例如 load_config('configs/acoustic.yaml', overlays=['work/overrides/runtime.yaml'])。
     正式执行默认值已内聚到 base.yaml；overlay 保留为调用方显式的相对路径覆盖。
     """
     cache: dict[Path, dict[str, Any]] = {}

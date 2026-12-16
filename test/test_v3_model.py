@@ -2,7 +2,7 @@
 
 运行：env/Scripts/python.exe -B -m unittest test.test_v3_model -v
 正式GPU：env/Scripts/python.exe -B test/test_v3_model.py --formal-cuda
-全部报告仅写入artifacts/v3_gates，不创建或修改v2文件与模型权重。
+全部报告仅写入work/v3_gates，不创建或修改v2文件与模型权重。
 """
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def fixture_state(batch):
 
 
 def record(name, data):
-    directory = Path('artifacts/v3_gates')
+    directory = Path('work/v3_gates')
     directory.mkdir(parents=True, exist_ok=True)
     (directory / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
 
@@ -377,8 +377,8 @@ class ModelContractTests(unittest.TestCase):
     def test_official_384_meta_count_independent_ffn4(self):
         # 两套表都实例化同一份正式数学源码；meta 只省去存储，不替换层或调整计数。
         scenarios = (
-            ('reference', (500, 20, 3), (124830029, 129226648)),
-            ('production', (169, 24, 4), (124704845, 129101464)),
+            ('reference', (500, 20, 3), (124831949, 129226648)),
+            ('production', (169, 24, 4), (124706765, 129101464)),
         )
         results = {}
         for scenario, sizes, expected_counts in scenarios:
@@ -449,7 +449,7 @@ class ModelContractTests(unittest.TestCase):
         model_config=load_config().to_dict()['model']
         batch=fixture_batch(device='cuda',frames=16,batch_size=1)
         results={}
-        for task, cls, expected in (('variance', VarianceSinger, 124830029),
+        for task, cls, expected in (('variance', VarianceSinger, 124831949),
                                     ('acoustic', AcousticSinger, 129226648)):
             config=load_config(f'configs/{task}.yaml')
             self.assertEqual(config.to_dict()['model'],model_config)

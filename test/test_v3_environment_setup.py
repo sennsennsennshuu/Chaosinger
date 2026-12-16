@@ -12,7 +12,7 @@ from scripts import setup_env
 
 class EnvironmentSetupTests(unittest.TestCase):
     def setUp(self):
-        self.root = (Path('artifacts/test_environment_setup') / uuid4().hex).resolve()
+        self.root = (Path('work/test_environment_setup') / uuid4().hex).resolve()
         (self.root / 'env').mkdir(parents=True)
         (self.root / 'env/pyvenv.cfg').write_text('version = 3.12.3\n', encoding='utf-8')
         self.addCleanup(shutil.rmtree, self.root)

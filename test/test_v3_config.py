@@ -1,6 +1,6 @@
 """v3 配置专项门禁：严格版本、正式结构、路径隔离及跨平台 overlay。
 
-临时 YAML 只放在 artifacts/v3_gates/config_optimizer 下，并在测试结束后清理。
+临时 YAML 只放在 work/v3_gates/config_optimizer 下，并在测试结束后清理。
 测试仅读取已有数据源配置，不读取/修改原始录音，不访问云端。
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ class V3ConfigTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        root = Path('artifacts/v3_gates/config_optimizer')
+        root = Path('work/v3_gates/config_optimizer')
         root.mkdir(parents=True, exist_ok=True)
         cls.temporary = tempfile.TemporaryDirectory(prefix='test_config_', dir=root)
         cls.directory = Path(cls.temporary.name).resolve().relative_to(PROJECT_ROOT)
@@ -77,7 +77,7 @@ class V3ConfigTests(unittest.TestCase):
             'precision': 'bf16', 'pin_memory': True, 'num_workers': 4,
             'min_workers': 0, 'max_workers': 8, 'prefetch_factor': 2,
             'validation_device': 'cuda', 'teacher_device': 'cuda',
-            'prepared_dir': 'artifacts/data/pretrain',
+            'prepared_dir': 'work/data/pretrain',
         }
         configurations = {'dataclass': TrainingConfig(),
                           'minimal_dictionary': config_from_dict({'schema_version': 3}).training}
@@ -181,7 +181,7 @@ class V3ConfigTests(unittest.TestCase):
             load_config(self.write_yaml('anchor.yaml', 'schema_version: 3\nmodel: &loop {unused: *loop}\n'))
 
     def test_overlay_preserves_task_width_lr_and_retention(self):
-        # 环境覆盖仅使用 artifacts 临时夹具，不能重建已删除的正式环境 YAML。
+        # 环境覆盖仅使用 work 临时夹具，不能重建已删除的正式环境 YAML。
         overlay = self.write_yaml('runtime_overlay.yaml',
             'training:\n  device: cpu\n  devices: 1\n  distributed_backend: gloo\n'
             '  num_workers: 0\n  validation_device: cpu\n  teacher_device: cpu\n')
@@ -264,13 +264,19 @@ class V3ConfigTests(unittest.TestCase):
                          ('full_label', ['pretrain', 'finetune'], 'standard'))
 
         policy = current['_phoneme_policy']
-        self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan'})
+        self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan', 'yue'})
         self.assertEqual(policy['global_phonemes'], ['AP', 'EP', 'GS', 'SP', 'VF'])
-        self.assertEqual(len(policy['merged_phoneme_groups']), 4)
+        self.assertEqual(len(policy['merged_phoneme_groups']), 8)
         self.assertEqual({frozenset(group) for group in policy['merged_phoneme_groups']},
                          {frozenset(group) for group in (
-                             ('zh:i', 'ja:i', 'en:iy', 'nan:i'), ('zh:ai', 'en:ay'),
-                             ('zh:s', 'ja:s', 'en:s', 'nan:s'), ('zh:m', 'ja:m', 'en:m', 'nan:m'))})
+                             ('zh:i', 'ja:i', 'en:iy', 'nan:i', 'yue:i', 'ko:i'),
+                             ('zh:ai', 'en:ay'),
+                             ('zh:s', 'ja:s', 'en:s', 'nan:s', 'yue:s'),
+                             ('zh:m', 'ja:m', 'en:m', 'nan:m', 'yue:m', 'ko:m'),
+                             ('zh:f', 'en:f', 'yue:f'),
+                             ('zh:n', 'en:n', 'nan:n', 'yue:n', 'ko:n'),
+                             ('zh:l', 'nan:l', 'yue:l'),
+                             ('zh:w', 'en:w', 'yue:w', 'ko:w'))})
         self.assertEqual(current['quality_tiers'],
                          {'pretrain': ['high', 'standard'], 'finetune': ['high', 'standard']})
         self.assertEqual(current['stage_label_modes'],
@@ -294,12 +300,25 @@ class V3ConfigTests(unittest.TestCase):
         self.assertFalse(Path('configs/variance_xl.yaml').exists())
         self.assertFalse(Path('configs/acoustic_xl.yaml').exists())
 
-    def test_all_writable_paths_stay_in_artifacts(self):
+    def test_only_finished_weights_and_voicebanks_use_artifacts(self):
+        from deployment.onnx import _export_path
+        for path in ('artifacts/cache', 'artifacts/weights/var.pt', 'artifacts/export/demo'):
+            with self.assertRaises(ValueError):
+                artifact_path(path)
+            with self.assertRaises(ValueError):
+                _export_path(path,trained=False)
+        self.assertEqual(_export_path('artifacts/export/demo',trained=True),
+                         PROJECT_ROOT / 'artifacts/export/demo')
+        with self.assertRaises(ValueError):
+            _export_path('artifacts/weights/demo',trained=True)
+        config_from_dict({'schema_version':3,'training':{'variance_checkpoint':'artifacts/weights/var.pt'}})
+
+    def test_all_writable_paths_stay_in_work(self):
         for field in ('output_dir', 'prepared_dir', 'init_checkpoint', 'variance_checkpoint'):
-            for path in ('../v2/checkpoints/fail', 'checkpoints/fail', 'artifacts/../../v2/fail'):
+            for path in ('../v2/checkpoints/fail', 'checkpoints/fail', 'work/../../v2/fail'):
                 with self.subTest(field=field, path=path), self.assertRaises(ValueError):
                     config_from_dict({'schema_version': 3, 'training': {field: path}})
-        self.assertEqual(artifact_path('artifacts/v3_gates'), PROJECT_ROOT / 'artifacts/v3_gates')
+        self.assertEqual(artifact_path('work/v3_gates'), PROJECT_ROOT / 'work/v3_gates')
         self.assertEqual(project_path('../v2/data').name, 'data')
         self.assertEqual(project_path('../v2/data').parent.name, 'v2')
 
@@ -391,11 +410,11 @@ class V3ConfigTests(unittest.TestCase):
             self.assertIs(configure_stage(c,'pretrain'),c)
             self.assertEqual((c.task,c.training.dataset_stage,c.training.learning_rate,c.training.warmup_steps),
                              (task,'pretrain',1.5e-4,2500))
-            configure_stage(c,'finetune',init_checkpoint='artifacts/parent/latest.json',target_speakers=['singer_b','singer_a'])
+            configure_stage(c,'finetune',init_checkpoint='work/parent/latest.json',target_speakers=['singer_b','singer_a'])
             self.assertEqual((c.task,c.training.dataset_stage,c.training.learning_rate,c.training.warmup_steps),
                              (task,'finetune',5e-5,400))
-            self.assertEqual(c.training.output_dir,'artifacts/checkpoints/'+task+'/finetune')
-            self.assertEqual(c.training.prepared_dir,'data/binary/finetune')
+            self.assertEqual(c.training.output_dir,'work/checkpoints/'+task+'/finetune')
+            self.assertEqual(c.training.prepared_dir,'data/binary')
             self.assertEqual(c.training.target_speakers,['singer_a','singer_b'])
             self.assertEqual(config_from_dict(c.to_dict()).to_dict(),c.to_dict())
 
@@ -403,25 +422,25 @@ class V3ConfigTests(unittest.TestCase):
         from training.transfer import configure_stage
         # 历史默认根和两个阶段默认根采用相同切换语义；自定义数据路径保持优先。
         for task in ('variance', 'acoustic'):
-            for initial in ('artifacts/data', 'artifacts/data/pretrain', 'artifacts/data/finetune'):
+            for initial in ('work/data', 'work/data/pretrain', 'work/data/finetune'):
                 with self.subTest(task=task, initial=initial):
                     config = load_config(f'configs/{task}.yaml')
                     config.training.prepared_dir = initial
                     for stage in ('finetune', 'pretrain'):
                         configure_stage(config, stage)
-                        self.assertEqual(config.training.prepared_dir, f'data/binary/{stage}')
+                        self.assertEqual(config.training.prepared_dir, 'data/binary')
                         self.assertEqual(config_from_dict(config.to_dict()), config)
             config = load_config(f'configs/{task}.yaml')
-            config.training.prepared_dir = 'artifacts/custom_data'
-            config.training.output_dir = 'artifacts/custom_checkpoints'
+            config.training.prepared_dir = 'work/custom_data'
+            config.training.output_dir = 'work/custom_checkpoints'
             for stage in ('finetune', 'pretrain'):
                 configure_stage(config, stage)
-                self.assertEqual(config.training.prepared_dir, 'artifacts/custom_data')
-                self.assertEqual(config.training.output_dir, 'artifacts/custom_checkpoints')
+                self.assertEqual(config.training.prepared_dir, 'work/custom_data')
+                self.assertEqual(config.training.output_dir, 'work/custom_checkpoints')
 
     def test_invalid_stage_initialization_and_speaker_options_rejected(self):
         from training.transfer import configure_stage
-        cases=[('pretrain',{'init_checkpoint':'artifacts/parent.pt'}),
+        cases=[('pretrain',{'init_checkpoint':'work/parent.pt'}),
                ('finetune',{'target_speakers':'one_singer'}),
                ('finetune',{'target_speakers':['same','same']}),('acoustic',{})]
         for stage,options in cases:

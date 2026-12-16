@@ -601,7 +601,7 @@ class HPhysicalIntegrationTests(unittest.TestCase):
 
     def test_state_cache_and_onnx_contract_sources_match_h_section_baseline(self):
         """只读逐 SHA 检查边界源码；不能冒充已经重新导出或重跑全部缓存。"""
-        path = Path('artifacts/h_section_20261210/baseline.json')
+        path = Path('work/h_section_20261210/baseline.json')
         if not path.is_file():
             self.skipTest('当前检出未附带 H 节本地基线回执')
         baseline = json.loads(path.read_text(encoding='utf-8'))

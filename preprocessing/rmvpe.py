@@ -26,7 +26,7 @@ from modules.pe.rmvpe.utils import align_f0_to_frames,to_local_average_f0
 
 DEFAULT_PT='checkpoints/rmvpe/model.pt'
 DEFAULT_ONNX='checkpoints/vocal2midi2/RMVPE/rmvpe.onnx'
-DEFAULT_EQUIVALENCE='artifacts/v3_gates/rmvpe_onnx_equivalence.json'
+DEFAULT_EQUIVALENCE='work/v3_gates/rmvpe_onnx_equivalence.json'
 ALIGNMENT='native_10ms_nearest_voicing_linear_only_between_voiced_v1'
 _CACHE_LOCK=threading.RLock()
 

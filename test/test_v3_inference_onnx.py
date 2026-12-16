@@ -22,7 +22,7 @@ class InferenceTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
         torch.manual_seed(123)
-        cls.root=Path('artifacts')/('test_v3_inference_'+uuid4().hex)
+        cls.root=Path('work')/('test_v3_inference_'+uuid4().hex)
         cls.root.mkdir(parents=True)
         cls.tables={'vocabulary':{'<pad>':0,'SP':1,'zh:b':2,'zh:a':3,'AP':4,'BREATH':5,'ja:a':3,'en:aa':3,'nan:a':3},
                     'speakers':{'s':0},'languages':{'zh':0,'ja':1,'en':2,'nan':3}}
@@ -32,6 +32,7 @@ class InferenceTests(unittest.TestCase):
         export_model(variance,(cls.root/'variance').as_posix(),unit_fixture=True,**cls.tables)
         export_model(acoustic,(cls.root/'acoustic').as_posix(),unit_fixture=True,**cls.tables)
         vocoder=FrozenVocoder(Path(acoustic.config.vocoder_checkpoint)).eval()
+        cls.native_modules = variance, acoustic, vocoder
         export_model(acoustic,(cls.root/'vocoder').as_posix(),task='vocoder',
                      vocoder=vocoder,unit_fixture=True,**cls.tables)
         cls.paths=[(cls.root/name).as_posix() for name in ('variance','acoustic','vocoder')]
@@ -41,11 +42,23 @@ class InferenceTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        del cls.native_modules
         shutil.rmtree(cls.root)
 
     def test_random_fixture_not_accepted_as_trained_bank(self):
         with self.assertRaises(ValueError):
             SplitOnnxSinger(*self.paths)
+
+    def test_explicit_preroll_precedes_the_first_consonant_in_ort(self):
+        # 0.06 秒中有 0.04 秒真实 SP，不能让 ONNX 编码器把静音排在元音后。
+        score = {**self.score, 'pre_roll': .06}
+        with SplitOnnxSinger(*self.paths, allow_untrained_fixture=True) as singer:
+            audio, report, state = singer.synthesize(score, seed=7)
+        self.assertEqual(report['phonemes'], ['SP', 'b', 'a'])
+        self.assertEqual(report['vowel_beats_seconds'], [.06])
+        self.assertEqual(audio.shape, (round(.14 * 44100),))
+        self.assertTrue(np.isfinite(audio).all())
+        self.assertTrue(np.isfinite(state['condition_state']).all())
 
     def test_complete_score_reproducible_audio_and_actual_state(self):
         with SplitOnnxSinger(*self.paths,allow_untrained_fixture=True) as singer:
@@ -61,6 +74,32 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(state['condition_state'].shape[-1],32)
         self.assertEqual(state['source_filter'].shape[-1],12)
         self.assertEqual(state['macro_pos_env'].shape[-1],4)
+
+    def test_detail_preserves_vibrato_in_native_synthesis(self):
+        # 与导出使用完全相同的真实前向模块，在两个乐谱时值上逐帧核对颤音。
+        from inference.native import Singer
+        singer = object.__new__(Singer)
+        singer.variance, singer.acoustic, singer.vocoder = self.native_modules
+        singer.config, singer.device = singer.acoustic.config, torch.device('cpu')
+        singer.v_payload = {**self.tables, 'step': 1}
+        singer.a_payload = {'step': 1}
+        score = {**self.score, 'notes': self.score['notes'] +
+                 [{'midi': 62, 'duration': .42, 'phonemes': ['a']}]}
+        _, _, original = singer.synthesize(score, seed=7)
+        audio, report, enhanced = singer.synthesize(score, seed=7, detail=True)
+        self.assertTrue(report['aco_detail'] and np.isfinite(audio).all())
+        for key in ('vibrato_rate_hz', 'vibrato_extent_cents', 'vibrato_phase', 'vibrato_cents'):
+            np.testing.assert_array_equal(original[key], enhanced[key])
+
+    def test_detail_uses_corrected_pitch_in_ort(self):
+        # 实际完成三图推理，检查导出的音高状态与送给后两图的载波一致。
+        from basics.contract import decode_state
+        with SplitOnnxSinger(*self.paths,allow_untrained_fixture=True) as singer:
+            audio, report, state = singer.synthesize(self.score, seed=7, detail=True)
+        self.assertTrue(report['aco_detail'])
+        self.assertTrue(np.isfinite(audio).all())
+        decoded = decode_state(torch.from_numpy(state['condition_state'])[None])
+        np.testing.assert_allclose(decoded['f0'][0].numpy(), state['f0'], atol=.0004)
 
     def test_four_languages_share_global_and_merged_tokens_in_full_ort_synthesis(self):
         """实际ORT时长/VAR/ACO/声码器全执行，检查全局/共享键和语言ID同时保留。"""

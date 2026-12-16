@@ -95,11 +95,11 @@ def load_model_checkpoint(path, *, allow_untrained=False):
 
 
 def write_synthesis(score_path, output_path, synthesize, *, seed=0, overwrite=False):
-    """WAV最后提交；同目录临时文件全部位于artifacts，成功后回读PCM24几何。"""
+    """WAV最后提交；同目录临时文件全部位于work，成功后回读PCM24几何。"""
     import soundfile as sf
     output = relative_path(output_path,output=True)
     if output.suffix.lower() != '.wav':
-        raise ValueError('输出必须为artifacts内的.wav')
+        raise ValueError('输出必须为work内的.wav')
     targets = (output.with_suffix('.state.npz'),output.with_suffix('.report.json'),output)
     if not overwrite and any(path.exists() for path in targets):
         raise FileExistsError('音频或配套状态已存在，请换名或显式overwrite')
@@ -196,7 +196,7 @@ class Singer:
         return replace(plan, batch=batch, overrides=overrides, metadata=metadata), prefix_frames
 
     @torch.inference_mode()
-    def synthesize(self,score,*,seed=0,prev_score=None,context_seconds=3.):
+    def synthesize(self,score,*,seed=0,prev_score=None,context_seconds=3.,detail=False):
         from modules.neural.acoustic_waveform import render_acoustic_waveform
         plan=plan_score(score,self.variance,self.config,self.v_payload['vocabulary'],
             self.v_payload['speakers'],self.v_payload['languages'],self.device,
@@ -210,11 +210,19 @@ class Singer:
             plan, prefix_frames = self._prepend_previous(plan, previous, context_seconds=context_seconds)
             prefix_tokens = plan.batch['tokens'].shape[1] - target_tokens
         values=self.variance.infer(plan.batch,plan.overrides)
+        if detail:
+            from inference.aco_detail import score_pitch, articulate
+            values = score_pitch(values, plan.batch, plan.overrides)
         generator=torch.Generator(device=self.device).manual_seed(seed)
         batch,frames=plan.batch['frame_mask'].shape
         noise=torch.randn(batch,frames,self.config.audio['num_mels'],device=self.device,generator=generator)
         acoustic=self.acoustic.render_external(plan.batch,values['f0'],values['voiced'],
             values['condition_state'],noise=noise,steps=8)
+        if detail:
+            from inference.aco_release import release_mel
+            mel = articulate(acoustic['mel'], acoustic['voiced'], plan.batch['frame_mask'])
+            acoustic['mel'] = release_mel(mel, acoustic['voiced'], plan.batch['frame_mask'],
+                                          values['condition_state'], plan.overrides)
         vocoder_noise=torch.randn(batch,1,frames*self.vocoder.generator.upp,device=self.device,generator=generator)
         waveform=render_acoustic_waveform(self.vocoder,self.acoustic.wave_source,acoustic['source_filter'],
             acoustic['mel'],acoustic['f0'],acoustic['voiced'],plan.batch['frame_mask'],vocoder_noise)
@@ -235,12 +243,14 @@ class Singer:
             'sample_rate':self.config.audio['sample_rate'],'samples':len(audio),'seed':seed,
             'variance_step':self.v_payload['step'],'acoustic_step':self.a_payload['step'],
             'flow_steps':8,**plan.metadata}
+        if detail:
+            report['aco_detail'] = True
         return audio,report,state
 
     def synthesize_file(self,score_path,output_path,*,seed=0,overwrite=False,
-                        prev_score_path=None,context_seconds=3.):
+                        prev_score_path=None,context_seconds=3.,detail=False):
         """文件入口可选读取前句乐谱；所有路径沿用项目相对路径校验。"""
         previous = None if prev_score_path is None else load_score(prev_score_path)
         def synthesize(score, *, seed=0):
-            return self.synthesize(score,seed=seed,prev_score=previous,context_seconds=context_seconds)
+            return self.synthesize(score,seed=seed,prev_score=previous,context_seconds=context_seconds,detail=detail)
         return write_synthesis(score_path,output_path,synthesize,seed=seed,overwrite=overwrite)

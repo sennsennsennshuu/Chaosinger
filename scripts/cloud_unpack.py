@@ -20,20 +20,20 @@ from uuid import uuid4
 # 上传器和独立解包入口共用此用户确认的固定根，禁止调用参数切到旧项目。
 REMOTE_ROOT = '/root/autodl-tmp/Chaosinger-v3-flash'
 PROTECTED_PATHS = ('data/full_label', 'checkpoints', 'env')
-UPLOAD_NAME = re.compile(r'artifacts/sync/(?P<source>[0-9a-f]{16})\.(?P<nonce>[0-9a-f]{32})\.tar\.gz')
+UPLOAD_NAME = re.compile(r'work/sync/(?P<source>[0-9a-f]{16})\.(?P<nonce>[0-9a-f]{32})\.tar\.gz')
 # 只列真实旧版门禁的固定路径；不含384d专用回执、任何日志、baseline或图包内manifest。
 LEGACY_FLASH_RECEIPTS = (
-    'artifacts/v3_gates/model_768_cuda_gate.json',
-    'artifacts/v3_gates/coupled_768_cuda.json',
-    'artifacts/v3_gates/model_parameter_counts.json',
-    'artifacts/v3_gates/onnx_production.json',
-    'artifacts/v3_gates/source_replay_variance.json',
-    'artifacts/v3_gates/source_replay_acoustic.json',
-    'artifacts/v3_gates/source_replay_vocoder.json',
-    'artifacts/v3_gates/unit_summary.json',
+    'work/v3_gates/model_768_cuda_gate.json',
+    'work/v3_gates/coupled_768_cuda.json',
+    'work/v3_gates/model_parameter_counts.json',
+    'work/v3_gates/onnx_production.json',
+    'work/v3_gates/source_replay_variance.json',
+    'work/v3_gates/source_replay_acoustic.json',
+    'work/v3_gates/source_replay_vocoder.json',
+    'work/v3_gates/unit_summary.json',
 )
-FLASH_PARAMETER_COUNTS = {124830029, 129226648, 124704845, 129101464}
-LEGACY_PARAMETER_COUNTS = {588776525, 605877784}
+FLASH_PARAMETER_COUNTS = {124831949, 124706765, 124830029, 129226648, 124704845, 129101464}
+LEGACY_PARAMETER_COUNTS = {588780365, 588776525, 605877784}
 
 
 
@@ -122,7 +122,7 @@ def _directory_identity(path):
 def _upload_target(root, archive):
     """上传文件只能位于固定sync目录，且必须同时携带源码前缀和128位随机nonce。"""
     if not isinstance(archive, str) or UPLOAD_NAME.fullmatch(archive) is None:
-        raise ValueError('上传归档必须是artifacts/sync下带随机nonce的规范tar.gz文件名')
+        raise ValueError('上传归档必须是work/sync下带随机nonce的规范tar.gz文件名')
     return _member(root, archive)
 
 
@@ -245,7 +245,7 @@ def remove_obsolete_flash_state(root, expected):
     """
     root = Path(root).absolute()
     configs = {'configs/' + name for name in ('base.yaml', 'variance.yaml', 'acoustic.yaml', 'dataset.yaml')}
-    acceptance = 'artifacts/v3_gates/local_acceptance.json'
+    acceptance = 'work/v3_gates/local_acceptance.json'
     if not isinstance(expected, dict) or not configs <= expected.keys() or acceptance not in expected:
         raise ValueError('flash清理必须先提供四份配置与新验收回执的完整同步清单')
     for name, digest in expected.items():

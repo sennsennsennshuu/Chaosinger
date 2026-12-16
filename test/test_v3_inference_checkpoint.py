@@ -16,7 +16,7 @@ from deployment.speakers import validate_deployment_tables
 
 class CheckpointRootTests(unittest.TestCase):
     def setUp(self):
-        self.root=Path('artifacts')/('test_v3_inference_checkpoint_'+uuid4().hex)
+        self.root=Path('work')/('test_v3_inference_checkpoint_'+uuid4().hex)
         self.root.mkdir(parents=True)
         self.path=self.root/'loader_fixture.bin'
         self.path.write_bytes(b'loader-patched-unit-fixture; not-a-real-checkpoint')

@@ -29,7 +29,7 @@ from utils.audio import resample_audio
 from test.test_v3_runtime import ort_interpreter
 from test.test_v3_original_fixture import prepare_original_fixtures, verify_original_fixtures
 
-GATE_ROOT=Path('artifacts/v3_gates/rmvpe_cases')
+GATE_ROOT=Path('work/v3_gates/rmvpe_cases')
 
 
 def sha(path):
@@ -92,7 +92,7 @@ class RMVPETests(unittest.TestCase):
                 'frame_alignment':ALIGNMENT,'same_resample_mel_padding':True,
                 'real_recording_cases':[value['name'] for value in cls._comparisons if value.get('original_recording')],
                 'provider':'CPUExecutionProvider','cases':cls._comparisons}
-            gate_path=Path('artifacts/v3_gates/rmvpe_onnx_equivalence.json')
+            gate_path=Path('work/v3_gates/rmvpe_onnx_equivalence.json')
             gate_path.write_text(json.dumps(equivalent,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
             # 等价通过后还要真正用生产ONNX绑定执行，不能只凭一份报告开放后端。
             onnx_result=None
@@ -122,7 +122,7 @@ class RMVPETests(unittest.TestCase):
                     'cases':cls._comparisons,'production_binding_execution':onnx_result},
                 'source_audio_files':{value['path']:value['source_sha256'] for value in cls.recordings},
                 'original_models_unchanged':True,'scope':'RMVPE训练F0/voiced；pitch.onnx仅可作独立periodicity/oral gating'}
-            Path('artifacts/v3_gates/rmvpe.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+            Path('work/v3_gates/rmvpe.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
         finally:
             torch.set_num_threads(cls._old_threads)
             _cached.cache_clear()
@@ -253,12 +253,12 @@ class RMVPETests(unittest.TestCase):
 from pathlib import Path
 s=ort.SessionOptions();s.intra_op_num_threads=2;s.inter_op_num_threads=1
 session=ort.InferenceSession('checkpoints/vocal2midi2/RMVPE/rmvpe.onnx',sess_options=s,providers=['CPUExecutionProvider']);session.disable_fallback()
-with np.load('artifacts/v3_gates/rmvpe_cases/cross_reference.npz',allow_pickle=False) as arrays:
+with np.load('work/v3_gates/rmvpe_cases/cross_reference.npz',allow_pickle=False) as arrays:
  actual=session.run(['output'],{'input':arrays['mel']})[0]
  expected=arrays['pt_hidden']
  passed=bool(np.allclose(actual,expected,atol=2e-5,rtol=2e-4))
  report={'passed':passed,'provider':session.get_providers(),'max_abs':float(np.max(np.abs(actual-expected))),'same_serialized_mel':True}
- Path('artifacts/v3_gates/rmvpe_cases/cross_ort312.json').write_text(json.dumps(report)+'\\n',encoding='utf-8')
+ Path('work/v3_gates/rmvpe_cases/cross_ort312.json').write_text(json.dumps(report)+'\\n',encoding='utf-8')
 """
         result=subprocess.run([ort_interpreter(),'-B','-c',code],capture_output=True,
             env={**os.environ,'PYTHONUTF8':'1','PYTHONDONTWRITEBYTECODE':'1'},timeout=60)

@@ -16,7 +16,7 @@ from preprocessing import auto_label_contract, vocal2midi_setup
 
 class LinuxVocalRuntimeSetupTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path('artifacts/test_vocal_runtime_setup') / uuid4().hex
+        self.base = Path('work/test_vocal_runtime_setup') / uuid4().hex
         self.runtime = self.base / 'b9453'
         self.checkout = self.base / 'llama.cpp-b9453'
         self.build = self.base / 'llama.cpp-b9453-build'
@@ -42,6 +42,25 @@ class LinuxVocalRuntimeSetupTests(unittest.TestCase):
         self.assertEqual(len(report['library_files']), 3)
         manifest = json.loads((self.runtime/'runtime_manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest, report)
+
+    def test_cuda_runtime_is_separate_and_requires_the_cuda_library(self):
+        """CUDA 构建缺少设备库不能发布；补齐后应绑定目标架构和实际库摘要。"""
+        build = self.base / 'llama.cpp-b9453-build-cuda120'
+        shutil.copytree(self.build, build)
+        (build/'bin/libggml-cpu.so').write_bytes(b'host')
+        with patch.object(vocal2midi_setup.sys, 'platform', 'linux'), \
+                patch.object(vocal2midi_setup.shutil, 'which', return_value='tool'), \
+                patch.object(subprocess, 'check_output', return_value=vocal2midi_setup.CUDA_COMMIT), \
+                patch.object(subprocess, 'run') as run:
+            with self.assertRaisesRegex(FileNotFoundError, 'libggml-cuda'):
+                vocal2midi_setup.prepare_runtime(self.runtime, cuda_arch=120)
+            self.assertFalse((self.runtime/'runtime_manifest.json').exists())
+            (build/'bin/libggml-cuda.so').write_bytes(b'device')
+            report = vocal2midi_setup.prepare_runtime(self.runtime, cuda_arch=120)
+        self.assertIn('-DGGML_CUDA=ON', run.call_args_list[0].args[0])
+        self.assertEqual(report['backend'], 'cuda')
+        self.assertEqual(report['source']['cuda_arch'], 120)
+        self.assertIn('libggml-cuda.so', report['library_files'])
 
     def test_mismatched_tag_stops_before_cmake_or_library_publication(self):
         with patch.object(vocal2midi_setup.sys, 'platform', 'linux'), \
@@ -79,10 +98,10 @@ class RuntimeLocationSetupTests(unittest.TestCase):
     """所有新目标测试都在临时项目根内运行，真实运行库与模型不参与安装。"""
 
     runtime = Path('checkpoints/vocal2midi2/llama_runtime')
-    staging = Path('artifacts/vocal2midi_runtime')
+    staging = Path('work/vocal2midi_runtime')
 
     def setUp(self):
-        self.base = Path('artifacts/test_vocal_runtime_setup') / uuid4().hex
+        self.base = Path('work/test_vocal_runtime_setup') / uuid4().hex
         self.base.mkdir(parents=True)
         previous_cwd = Path.cwd()
         # 清理先恢复项目根，再按相对路径删除本次夹具；不接触并行任务的目录。
@@ -158,7 +177,7 @@ class RuntimeLocationSetupTests(unittest.TestCase):
         self.assertFalse(list(self.runtime.glob('*.tmp')))
 
     def test_legacy_windows_artifacts_target_still_works(self):
-        runtime = Path('artifacts/explicit_runtime/b9453')
+        runtime = Path('work/explicit_runtime/b9453')
         _, release = self.windows_archive(runtime)
         report = self.prepare_windows(release, runtime)
         self.assertEqual(report['backend'], 'cpu')
@@ -198,12 +217,12 @@ class RuntimeLocationSetupTests(unittest.TestCase):
                    'checkpoints/vocal2midi2', 'checkpoints/vocal2midi2/model.gguf',
                    'checkpoints/vocal2midi2/llama_runtime/nested',
                    'data/raw/llama_runtime', 'preprocessing/runtime',
-                   '../v2/artifacts/runtime', 'artifacts/../checkpoints/vocal2midi2/llama_runtime',
-                   'artifacts/child/../runtime',
+                   '../v2/work/runtime', 'work/../checkpoints/vocal2midi2/llama_runtime',
+                   'work/child/../runtime',
                    'checkpoints/vocal2midi2/../vocal2midi2/llama_runtime',
                    '/outside/runtime', r'\outside\runtime', r'\\server\share\runtime',
-                   r'C:\outside\runtime', r'C:runtime', 'artifacts/runtime:stream',
-                   'artifacts/runtime.', 'artifacts/runtime ', 'artifacts/bad\x00runtime',
+                   r'C:\outside\runtime', r'C:runtime', 'work/runtime:stream',
+                   'work/runtime.', 'work/runtime ', 'work/bad\x00runtime',
                    (Path.cwd() / self.runtime).as_posix())
         for target in targets:
             with self.subTest(target=target), self.assertRaises(ValueError):
@@ -234,9 +253,9 @@ class RuntimeLocationSetupTests(unittest.TestCase):
         cases = ((self.runtime, Path('checkpoints')),
                  (self.runtime, Path('checkpoints/vocal2midi2')),
                  (self.runtime, self.runtime),
-                 (Path('artifacts/explicit/runtime'), Path('artifacts')),
-                 (Path('artifacts/explicit/runtime'), Path('artifacts/explicit')),
-                 (Path('artifacts/explicit/runtime'), Path('artifacts/explicit/runtime')))
+                 (Path('work/explicit/runtime'), Path('work')),
+                 (Path('work/explicit/runtime'), Path('work/explicit')),
+                 (Path('work/explicit/runtime'), Path('work/explicit/runtime')))
         for runtime, linked in cases:
             for junction in (False, True):
                 with self.subTest(linked=linked, junction=junction), \
@@ -257,7 +276,7 @@ class RuntimeLocationSetupTests(unittest.TestCase):
         self.assert_no_external_calls()
 
     def test_staging_links_are_rejected_before_network_or_build(self):
-        cases = (('win32', Path('artifacts')),
+        cases = (('win32', Path('work')),
                  ('win32', self.staging),
                  ('win32', self.staging / 'llama-b9453-bin-win-cpu-x64.zip'),
                  ('linux', self.staging / 'llama.cpp-b9453'),

@@ -11,7 +11,7 @@ from test.test_v3_preprocessing import TABLES,fixture_arrays
 
 class IncrementalCacheTests(unittest.TestCase):
     def setUp(self):
-        parent=Path('artifacts/test_g_incremental');parent.mkdir(parents=True,exist_ok=True)
+        parent=Path('work/test_g_incremental');parent.mkdir(parents=True,exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=parent);self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name).resolve().relative_to(Path.cwd().resolve())
         self.tables=deepcopy(TABLES)

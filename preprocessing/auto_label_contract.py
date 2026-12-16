@@ -1,6 +1,6 @@
 """Vocal2Midi 自动标注的严格来源、原子提交与时轴合同。
 
-只在显式 artifacts 输出目录发布结果；原录音和本地模型一律只读。
+只在显式 work 输出目录发布结果；原录音和本地模型一律只读。
 SHA 是内部复现证据，不作为训练标签，也不宣称识别准确率。
 """
 from __future__ import annotations
@@ -37,21 +37,21 @@ def sha256_file(path):
 
 
 def relative_path(value, *, output=False):
-    """所有公开路径相对当前项目；写入不允许越过真实 artifacts 边界。
+    """所有公开路径相对当前项目；写入不允许越过真实 work 边界。
 
     输入允许调用者显式指定只读 ../v2 原录音以完成门禁；不存在任何自动回退。
     真实路径检查同时阻止 ..、软链接或目录联接把产物带入旧版目录。
     """
     # 与 basics.config 同源固定项目根；外部 cwd 调用明确失败，不猜写入位置。
     if Path.cwd().resolve() != PROJECT_ROOT:
-        raise RuntimeError("请从 v3 项目根调用；禁止依赖其他 cwd 写出 artifacts")
+        raise RuntimeError("请从 v3 项目根调用；禁止依赖其他 cwd 写出 work")
     raw = str(value)
     windows = PureWindowsPath(raw)
     p = Path(raw.replace("\\", "/"))
     if "\x00" in raw or p.is_absolute() or p.drive or windows.drive or windows.root:
         raise ValueError(f"必须提供项目相对路径: {value}")
-    if output and not p.resolve().is_relative_to((PROJECT_ROOT / "artifacts").resolve()):
-        raise ValueError(f"产物仅允许写入 artifacts: {value}")
+    if output and not p.resolve().is_relative_to((PROJECT_ROOT / "work").resolve()):
+        raise ValueError(f"产物仅允许写入 work: {value}")
     return p
 
 

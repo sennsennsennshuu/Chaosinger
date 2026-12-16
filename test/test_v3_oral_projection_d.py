@@ -211,7 +211,7 @@ class MouthOpeningAliasDTests(unittest.TestCase):
             vocabulary={'<pad>': 0, 'AP': 1, 'SP': 2, 'zh:a': 3},
             speakers={'s': 0}, languages={'zh': 0})
         manifest.update(phoneme_metadata(manifest['vocabulary']))
-        root = Path('artifacts/v3_oral_projection_d')
+        root = Path('work/v3_oral_projection_d')
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='test_alias_config_', dir=root) as directory:
             directory = Path(directory)
@@ -452,7 +452,7 @@ class GainDecouplingDTests(unittest.TestCase):
         with torch.device('meta'):
             variance = VarianceSinger(config, 500, 20, 3)
             acoustic = AcousticSinger(config, 500, 20, 3)
-        self.assertEqual(sum(p.numel() for p in variance.parameters()), 124830029)
+        self.assertEqual(sum(p.numel() for p in variance.parameters()), 124831949)
         self.assertEqual(sum(p.numel() for p in acoustic.parameters()), 129226648)
 
     def test_invalid_gain_config_is_rejected(self):

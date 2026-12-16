@@ -116,7 +116,7 @@ class HSamplingTests(unittest.TestCase):
                 FrameBatchSampler([8, 8], 16, 2, 31, weights=weights)
 
     def test_legacy_frozen_cache_reads_with_sampling_enabled_and_validation_stays_unweighted(self):
-        root = Path('artifacts/h_section_20261210/sampling_tests')
+        root = Path('work/h_section_20261210/sampling_tests')
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as temporary:
             temporary = Path(temporary).relative_to(Path.cwd())

@@ -22,7 +22,7 @@ import soundfile as sf
 
 from basics.config import PROJECT_ROOT
 
-FIXTURE_ROOT = Path('artifacts/v3_flash/test_only/original_recordings')
+FIXTURE_ROOT = Path('work/v3_flash/test_only/original_recordings')
 SOURCE_ROOT = Path('../v3/data/full_label')
 # 密封历史回执与原行CSV逐字节固定；frozen只改变外部源检查策略，不能改这些基线。
 ORIGIN_SHA256 = "483a58451bddd50361e6ef86c5eec4207a1842bd67d83a63b535372dc5d7d65a"
@@ -66,7 +66,7 @@ def _file_identity(path):
 
 
 def _write(path, payload):
-    """只写项目 artifacts 内的普通文件；内容一致时保留现有副本，支持安全重跑。"""
+    """只写项目 work 内的普通文件；内容一致时保留现有副本，支持安全重跑。"""
     path = Path(path)
     if path.is_absolute() or not path.is_relative_to(FIXTURE_ROOT) or '..' in path.parts:
         raise ValueError('夹具输出只能是统一 test_only 根内的相对路径')

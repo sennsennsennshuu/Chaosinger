@@ -15,13 +15,13 @@ CODE_DIRS=('basics','modules','preprocessing','training','inference','deployment
 
 def package_sources(*,include_models=False,include_auto_label_models=False):
     require_training_gates()
-    output=artifact_path('artifacts/cloud_sync');output.mkdir(parents=True,exist_ok=True)
+    output=artifact_path('work/cloud_sync');output.mkdir(parents=True,exist_ok=True)
     source_id=source_identity()
     package=output/(source_id[:16]+'.tar.gz')
     paths=[]
     for name in CODE_DIRS:
         for path in (PROJECT_ROOT/name).rglob('*'):
-            if (path.is_file() and '__pycache__' not in path.parts and 'artifacts' not in path.relative_to(PROJECT_ROOT).parts
+            if (path.is_file() and '__pycache__' not in path.parts and not {'artifacts', 'work'}.intersection(path.relative_to(PROJECT_ROOT).parts)
                     and (path.suffix in ('.py','.yaml','.txt','.json','.md','.ps1','.sh','.typed')
                          or path.name in ('LICENSE','NOTICE','COPYING'))):
                 paths.append(path)
@@ -30,7 +30,7 @@ def package_sources(*,include_models=False,include_auto_label_models=False):
         if path.is_file():paths.append(path)
     # 同步标准空根的占位文件，不把录音或任何训练工程随源码带入云端。
     # 原位flash覆盖不重写full_label或checkpoints内的占位文件，连mtime也保持。
-    for name in ('data/.gitkeep','data/no_label/.gitkeep','artifacts/.gitkeep'):
+    for name in ('data/.gitkeep','data/no_label/.gitkeep'):
         path=PROJECT_ROOT/name
         if path.is_file():paths.append(path)
     if include_models:
@@ -47,7 +47,7 @@ def package_sources(*,include_models=False,include_auto_label_models=False):
         if not model_root.is_dir():raise FileNotFoundError('缺少本项目自动标注模型目录')
         paths.extend(path for path in model_root.rglob('*')
                      if path.is_file() and '__pycache__' not in path.parts)
-    paths.append(PROJECT_ROOT/'artifacts/v3_gates/local_acceptance.json')
+    paths.append(PROJECT_ROOT/'work/v3_gates/local_acceptance.json')
     # 不仅检查末级文件，还检查父目录链接；验收回执也必须经过同一边界。
     for path in paths:
         _member(PROJECT_ROOT, path.relative_to(PROJECT_ROOT).as_posix())
@@ -121,7 +121,7 @@ def ensure_vr_assets(client, command, local_identity):
     plan=json.loads(_run(client,command+' --vr-plan --expected '+encoded))
     published=[]
     for name in plan['missing']:
-        relative='artifacts/sync/'+local_identity[:16]+'.'+uuid4().hex+'.tar.gz'
+        relative='work/sync/'+local_identity[:16]+'.'+uuid4().hex+'.tar.gz'
         reservation=json.loads(_run(client,command+' --prepare --upload '+shlex.quote(relative)))
         model=PROJECT_ROOT/name
         with client.open_sftp() as sftp:
@@ -167,7 +167,7 @@ def synchronize(args):
         vr_assets=ensure_vr_assets(client,command,local_identity)
         protected_before=json.loads(_run(client,command+' --protected-identity'))
         # 每次同步使用新nonce；不复用源码包文件名，不覆盖任何既有远端上传文件。
-        relative_archive='artifacts/sync/'+local_identity[:16]+'.'+uuid4().hex+'.tar.gz'
+        relative_archive='work/sync/'+local_identity[:16]+'.'+uuid4().hex+'.tar.gz'
         reservation=json.loads(_run(client,command+' --prepare --upload '+shlex.quote(relative_archive)))
         if not isinstance(reservation,dict) or reservation.get('archive') != relative_archive:
             raise RuntimeError('上传准备结果不属于本次随机归档名')
@@ -196,7 +196,7 @@ def synchronize(args):
         # 原位移除cloud.yaml后再由远端当前解释器独立计算，不能把本地身份复制进回执。
         identity_code=('import json; from training.runner import source_identity; '
             'from pathlib import Path; '
-            'a=json.loads(Path("artifacts/v3_gates/local_acceptance.json").read_text(encoding="utf-8")); '
+            'a=json.loads(Path("work/v3_gates/local_acceptance.json").read_text(encoding="utf-8")); '
             'print(json.dumps({"source_identity":source_identity(),"acceptance_source_identity":a["source_identity"]}))')
         remote_identity=json.loads(_run(client,'cd '+shlex.quote(REMOTE_ROOT)
             +' && ./env/bin/python -B -c '+shlex.quote(identity_code)))
@@ -214,7 +214,7 @@ def synchronize(args):
             'upload':upload,'upload_cleanup':upload_cleanup,
             'protected_assets':protected_after,'protected_assets_unchanged':True,'vr_assets':vr_assets,
             'remote_identity':remote_identity}
-        atomic_json(artifact_path('artifacts/cloud_sync/delivery.json'),result)
+        atomic_json(artifact_path('work/cloud_sync/delivery.json'),result)
         return result
     finally:client.close()
 

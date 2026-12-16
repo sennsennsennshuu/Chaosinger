@@ -35,7 +35,7 @@ class CloudValidationScopeTests(unittest.TestCase):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output',default='artifacts/cloud_sync/g20261209_validation.json')
+    parser.add_argument('--output',default='work/cloud_sync/g20261209_validation.json')
     args=parser.parse_args(argv)
     from basics.config import PROJECT_ROOT, artifact_path
     from scripts.doctor import main as doctor

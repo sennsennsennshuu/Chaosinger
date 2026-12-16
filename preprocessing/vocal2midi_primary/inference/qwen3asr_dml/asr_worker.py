@@ -29,6 +29,7 @@ def asr_helper_worker_proc(to_worker_q, from_enc_q, config: ASREngineConfig) -> 
             frontend_path=frontend_path,
             backend_path=backend_path,
             use_dml=config.use_dml,
+            device=config.encoder_device,
             warmup_sec=min(float(config.chunk_size), 5.0),
             verbose=False,
         )

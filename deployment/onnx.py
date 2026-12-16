@@ -36,7 +36,7 @@ PRODUCTION_STRUCTURE = {'hidden_size': 384, 'num_heads': 6, 'ffn_multiplier': 4,
     'encoder_layers': 6, 'state_layers': 3, 'phonator_layers': 12,
     'flow_layers': 6, 'kernel_size': 15, 'flow_steps': 8}
 # 固定500个唯一音素ID、20歌手、3语言时的结构门禁，非任意声库表规模的计数。
-PRODUCTION_BENCHMARK_COUNTS = {'variance': 124830029, 'acoustic': 129226648}
+PRODUCTION_BENCHMARK_COUNTS = {'variance': 124831949, 'acoustic': 129226648}
 
 
 def require_production_model(model):
@@ -150,6 +150,7 @@ def _example(model, *, batch_size=1, frames=9, tokens=3, seed=19):
         'speaker_id': torch.arange(batch) % model.speaker.num_embeddings,
         'language_id': torch.arange(batch) % model.language.num_embeddings,
         'speaker_strength': torch.linspace(.3, 1., batch),
+        'duration_score': torch.tensor([1., 1., .24, 64., 0.]).expand(batch, count, -1).clone(),
         'token_note_midi': torch.full((batch, count), 60.),
         'token_note_rest': torch.zeros(batch, count, dtype=torch.bool),
         'mel2ph': index * mask, 'frame_mask': mask,
@@ -182,7 +183,7 @@ def _vocoder_example(graph, audio, *, batch_size=1, frames=7, seed=51):
 
 def _dynamic_axes(module, example):
     axes = {}
-    token_fields = {'tokens', 'token_note_midi', 'token_note_rest'}
+    token_fields = {'tokens', 'token_note_midi', 'token_note_rest', 'duration_score'}
     for name in module.input_names:
         axes[name] = {0: 'batch'}
         if example[name].ndim > 1:
@@ -375,6 +376,22 @@ def _verify_graph(module, path, examples, *, atol=2e-4, rtol=2e-4, save_referenc
     return {'provider': 'CPUExecutionProvider', 'atol': atol, 'rtol': rtol, 'cases': checks}
 
 
+def _export_path(value, *, trained):
+    """只有已训练模型的正式交付可进入成品目录；验收、临时图仅写工作区。"""
+    path = relative_path(value)
+    final = ROOT / 'artifacts' / 'export'
+    if trained and path != final and path.is_relative_to(final):
+        return path
+    return relative_path(value, output=True)
+
+
+def _staging_path(output):
+    """先在工作区生成完整声库并验签，失败时成品目录中不出现半成品。"""
+    stage = relative_path('work/export_staging/' + uuid4().hex, output=True)
+    stage.mkdir(parents=True)
+    return stage
+
+
 def export_model(model, output_dir, *, vocabulary, speakers, languages, task=None,
                  vocoder=None, external_weights=False, unit_fixture=False, training_step=0,
                  vocab_size=None, global_phonemes=None, merged_phoneme_groups=None, dictionary_sha256=None,
@@ -400,9 +417,9 @@ def export_model(model, output_dir, *, vocabulary, speakers, languages, task=Non
     if (vocabulary_size(vocabulary) != model.phone.num_embeddings or len(speakers) != model.speaker.num_embeddings
             or len(languages) != model.language.num_embeddings):
         raise ValueError('词表/歌手/语言必须匹配真实模型embedding行数')
-    output = relative_path(output_dir, output=True)
+    output = _export_path(output_dir, trained=not unit_fixture and training_step > 0)
     if output.exists():
-        raise FileExistsError('导出不覆盖已有交付目录，请使用artifacts中的新目录')
+        raise FileExistsError('导出不覆盖已有交付目录，请使用新目录')
 
     original_speaker = model.speaker
     population_embeddings = None
@@ -410,8 +427,7 @@ def export_model(model, output_dir, *, vocabulary, speakers, languages, task=Non
     selected_files = None
     tables = source_tables
     output.parent.mkdir(parents=True, exist_ok=True)
-    stage = output.with_name('.' + output.name + '.' + uuid4().hex + '.staging')
-    stage.mkdir()
+    stage = _staging_path(output)
     try:
         if task == 'vocoder':
             if vocoder is None:
@@ -514,6 +530,7 @@ def export_onnx(checkpoint_path, output_dir, *, external_weights=False, validati
                 vocoder_out=None, vocoder_reference=None):
     """公开正式档导出，只接受v3已完成训练步的checkpoint或显式验收模式。"""
     from inference.native import load_model_checkpoint
+    _export_path(output_dir, trained=not validation_only)
     model, payload = load_model_checkpoint(checkpoint_path, allow_untrained=validation_only)
     try:
         if vocoder_out is not None:
@@ -521,8 +538,8 @@ def export_onnx(checkpoint_path, output_dir, *, external_weights=False, validati
                 raise ValueError('仅 Acoustic 检查点支持同时导出独立声码器目录')
             if vocoder_reference is not None:
                 raise ValueError('vocoder_out 与 vocoder_reference 不能同时指定')
-            vocoder_path = relative_path(vocoder_out, output=True)
-            output_path = relative_path(output_dir, output=True)
+            vocoder_path = _export_path(vocoder_out, trained=not validation_only)
+            output_path = _export_path(output_dir, trained=not validation_only)
             export_vocoder(checkpoint_path, vocoder_out,
                            external_weights=external_weights, validation_only=validation_only)
             relative_vocoder = os.path.relpath(vocoder_path, output_path).replace('\\', '/')
@@ -543,6 +560,7 @@ def export_onnx(checkpoint_path, output_dir, *, external_weights=False, validati
 
 
 def export_vocoder(checkpoint_path, output_dir, *, external_weights=False, validation_only=False):
+    _export_path(output_dir, trained=not validation_only)
     from inference.native import load_model_checkpoint
     from modules.neural.acoustic_waveform import FrozenVocoder
     from utils.audio import AudioSpec
@@ -559,12 +577,11 @@ def export_vocoder(checkpoint_path, output_dir, *, external_weights=False, valid
 def export_suite(variance_checkpoint, acoustic_checkpoint, output_dir, *, external_weights=False,
                  validation_only=False, export_spk=None, freeze_spk=None, emb_names=None, steps=None):
     """按 v2 声库布局（var/、aco/、vocoder/）一次原子提交完整三图包。"""
-    output = relative_path(output_dir, output=True)
+    output = _export_path(output_dir, trained=not validation_only)
     if output.exists():
-        raise FileExistsError('三图输出需要新artifacts目录')
+        raise FileExistsError('三图输出需要新目录')
     output.parent.mkdir(parents=True, exist_ok=True)
-    stage = output.with_name('.' + output.name + '.' + uuid4().hex + '.staging')
-    stage.mkdir()
+    stage = _staging_path(output)
     base_options = dict(external_weights=external_weights, validation_only=validation_only)
     speaker_options = dict(export_spk=export_spk, freeze_spk=freeze_spk, emb_names=emb_names)
     directories = {'variance': 'var', 'acoustic': 'aco', 'vocoder': 'vocoder'}

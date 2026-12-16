@@ -1,4 +1,4 @@
-"""v3 RMVPE 双轨特征缓存；只写 artifacts 或 data/binary 阶段目录。
+"""v3 RMVPE 双轨特征缓存；只写 work 或 data/binary 阶段目录。
 
 训练入口 FrozenFeatureReader 只冻结一次 complete manifest，再按每条记录的
 features.data/analysis.data 偏移读取；支持逐次审计或进程内首次验签。源音频、
@@ -30,7 +30,7 @@ from preprocessing.v3_features import ALIGNMENT_KEYS, DYNAMICS_NAMES, MACRO_NAME
 
 FORMAT = 'chaosinger.v3.features.rmvpe.dual.v1'
 STORAGE_FORMAT = 'npz_blocks_v1'
-DEFAULT_ROOT = 'artifacts/v3_features'
+DEFAULT_ROOT = 'work/v3_features'
 REQUIRED_ARRAYS = frozenset(('schema_version', 'sample_rate', 'hop_size', 'tokens', 'token_durations',
     'mel2ph', 'speaker_id', 'language_id', 'frame_mask', 'note_midi', 'note_rest',
     'note_duration', 'note_phase', 'phone_phase', 'mel', 'f0', 'voiced',
@@ -84,7 +84,7 @@ def producer_binding(*, rmvpe_model_path=None, vr_checkpoint='checkpoints/vr/mod
     """真实模型、metadata 与生成源码共同绑定；不同配置不能静默续跑。"""
     code = ('preprocessing/v3_contract.py', 'preprocessing/oral_projection.py',
             'preprocessing/v3_features.py', 'preprocessing/v3_cache.py',
-            'preprocessing/pipeline.py', 'preprocessing/dataset_registry.py',
+            'preprocessing/pipeline.py', 'preprocessing/cache_parallel.py', 'preprocessing/dataset_registry.py',
             'preprocessing/dataset_config.py', 'preprocessing/adapters.py',
             'preprocessing/rmvpe.py', 'basics/contract.py', 'basics/phonemes.py', 'utils/audio.py',
             'preprocessing/cache_incremental.py', 'preprocessing/settings.py', 'preprocessing/neighbors.py')
@@ -449,6 +449,8 @@ def _read_manifest_file(path: Path) -> dict:
         raise ValueError('tables.json SHA256 已变化')
     if json.loads(payload) != {'schema_version': 3, **tables}:
         raise ValueError('清单与 tables.json 的完整 ID 表不同')
+    if path.name in ('index_pretrain.json', 'index_finetune.json'):
+        _validate_shared_index(path, document)
     return document
 
 
@@ -508,12 +510,56 @@ def _load_payload(root: Path, entry: Mapping, *, read_part=None, verify=True):
     return arrays
 
 
-def load_manifest(path='artifacts/v3_features/manifest.json', *, verify=True, fixture_binding=None) -> dict:
+def _reader_root(path):
+    """训练只读共享根。写入器仍走 _output_path，不能直接写入共享目录。"""
+    base = path.parent.relative_to(PROJECT_ROOT)
+    if base == Path('data/binary'):
+        if path.name not in ('index_pretrain.json', 'index_finetune.json'):
+            raise ValueError('共享目录只能读取阶段索引')
+        return prepared_cache_path(base, allow_base=True)
+    return _output_path(base)
+
+
+def _reader_lock(root):
+    """共享目录的锁留在 work；旧分目录沿用原有写入器锁和事务恢复。"""
+    if root != PROJECT_ROOT / 'data/binary':
+        return FileLock(str(root / '.writer.lock'))
+    folder = prepared_cache_path('work/data/binary')
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = folder / '.publish.lock'
+    if lock.is_symlink() or lock.is_junction():
+        raise ValueError('共享缓存锁不能含链接')
+    return FileLock(str(lock))
+
+
+def _validate_shared_index(path, doc):
+    """共享存储中的精调索引必须绑定同一批次、同一 ID 表的预训练索引。"""
+    stage = doc['dataset_stage']
+    if path.name != f'index_{stage}.json' or not doc.get('complete'):
+        raise ValueError('共享缓存的索引文件名、封口或阶段不匹配')
+    if (doc.get('registry') != doc['binding'].get('registry')
+            or doc.get('tables_sha256') != doc['binding'].get('tables_sha256')
+            or doc.get('num_frames') != sum(r['num_frames'] for r in doc['items'].values())):
+        raise ValueError('索引来源、词表或帧数不匹配')
+    if stage == 'finetune':
+        parent = (doc.get('registry') or {}).get('parent_tables') or {}
+        source = path.with_name('index_pretrain.json')
+        if (parent.get('manifest') != 'data/binary/index_pretrain.json'
+                or parent.get('tables_file') != 'data/binary/tables.json'
+                or parent.get('tables_sha256') != doc['tables_sha256']
+                or source.is_symlink() or source.is_junction() or not source.is_file()
+                or sha256_file(source) != parent.get('manifest_sha256')):
+            raise ValueError('精调索引与当前预训练索引不属于同一批次')
+    _verify_storage(path.parent, doc, verify_sha=False)
+
+
+def load_manifest(path='work/v3_features/manifest.json', *, verify=True, fixture_binding=None) -> dict:
     """训练端只读 API；默认检查所有样本 SHA 与逐轴未知标签门禁。"""
     manifest_path = input_path(path)
-    root = _output_path(manifest_path.parent.relative_to(PROJECT_ROOT))
-    with FileLock(str(root / '.writer.lock')):
-        recover_transaction(root)
+    root = _reader_root(manifest_path)
+    with _reader_lock(root):
+        if root != PROJECT_ROOT / 'data/binary':
+            recover_transaction(root)
         document = _read_manifest_file(manifest_path)
         _validate_reader_binding(document, fixture_binding)
         if verify:
@@ -534,9 +580,10 @@ def load_manifest(path='artifacts/v3_features/manifest.json', *, verify=True, fi
 def load_item(manifest_path, uid: str, *, fixture_binding=None) -> dict[str, np.ndarray]:
     """训练端安全读回单个样本；不会创建或修改任何特征文件。"""
     path = input_path(manifest_path)
-    root = _output_path(path.parent.relative_to(PROJECT_ROOT))
-    with FileLock(str(root / '.writer.lock')):
-        recover_transaction(root)
+    root = _reader_root(path)
+    with _reader_lock(root):
+        if root != PROJECT_ROOT / 'data/binary':
+            recover_transaction(root)
         document = _read_manifest_file(path)
         _validate_reader_binding(document, fixture_binding)
         arrays = _load_payload(root, document['items'][uid])
@@ -631,6 +678,16 @@ def _verify_storage(root, document, *, verify_sha=True):
             raise ValueError('封口 data 文件长度已变化')
         if verify_sha and sha256_file(path) != value.get('sha256'):
             raise ValueError('封口 data 文件 SHA256 已变化')
+
+
+def _pack_blocks(arrays):
+    """沿用正式 NPZ 格式、字段顺序和压缩级别；并行仅改变计算地点。"""
+    buffers = {}
+    for role in ('features', 'analysis'):
+        buffer = io.BytesIO()
+        np.savez_compressed(buffer, **{k: v for k, v in sorted(arrays.items()) if (k in FEATURE_ARRAYS) == (role == 'features')})
+        buffers[role] = buffer.getvalue()
+    return buffers
 
 
 class V3FeatureCache(IncrementalCacheMixin):
@@ -827,11 +884,7 @@ class V3FeatureCache(IncrementalCacheMixin):
         metadata = validate_sample_identity(sample_metadata, dataset_stage=self.dataset_stage)
         summary = validate_feature_arrays(arrays)
         _validate_table_ids(arrays, self.tables)
-        buffers = {}
-        for role in ('features', 'analysis'):
-            buffer = io.BytesIO()
-            np.savez_compressed(buffer, **{k: v for k, v in sorted(arrays.items()) if (k in FEATURE_ARRAYS) == (role == 'features')})
-            buffers[role] = buffer.getvalue()
+        buffers = _pack_blocks(arrays)
         with self.lock, closing(self._db()) as db:
             self._check_db(db)
             # 上次异常可能留下尾部；新事务开始前只恢复未提交字节。
@@ -884,7 +937,7 @@ class V3FeatureCache(IncrementalCacheMixin):
                 self._commit_manifest(self._current())
             return entry
 
-    def mark_complete(self, expected_uids: Iterable[str], *, allow_empty=False):
+    def mark_complete(self, expected_uids: Iterable[str], *, allow_empty=False, verify_workers=0):
         expected = list(expected_uids)
         if (not expected and not allow_empty) or len(set(expected)) != len(expected):
             raise ValueError('输入 UID 必须非空且唯一，不能封口空阶段')
@@ -894,13 +947,17 @@ class V3FeatureCache(IncrementalCacheMixin):
             document = self._current()
             if set(document['items']) != set(expected):
                 raise ValueError('条目与输入 UID 集合不同，不能忽略多余或缺失样本')
-            coverage = _coverage_start()
-            for entry in document['items'].values():
-                validate_sample_identity(entry, dataset_stage=self.dataset_stage)
-                arrays = _load_payload(self.root, entry)
-                _validate_table_ids(arrays, self.tables)
-                _coverage_add(coverage, arrays)
-            coverage = _coverage_finish(coverage)
+            if verify_workers:
+                from preprocessing.cache_parallel import coverage_for_entries
+                coverage = coverage_for_entries(self, document, verify_workers)
+            else:
+                coverage = _coverage_start()
+                for entry in document['items'].values():
+                    validate_sample_identity(entry, dataset_stage=self.dataset_stage)
+                    arrays = _load_payload(self.root, entry)
+                    _validate_table_ids(arrays, self.tables)
+                    _coverage_add(coverage, arrays)
+                coverage = _coverage_finish(coverage)
             storage = _storage_snapshot(self.root)
             with db:
                 for key, value in (('complete', True), ('coverage', coverage), ('storage', storage)):
@@ -934,7 +991,7 @@ class FrozenFeatureReader:
     返回数组独立拥有内存，close 不影响已交付的样本。
     """
 
-    def __init__(self, manifest_path='artifacts/v3_features/manifest.json', *, verify=True, fixture_binding=None,
+    def __init__(self, manifest_path='work/v3_features/manifest.json', *, verify=True, fixture_binding=None,
                  require_core_support=True, verify_mode='every_read'):
         # 先创建可安全析构的空状态；任何启动门禁失败都不能遗留句柄。
         self._handles = {}
@@ -945,7 +1002,7 @@ class FrozenFeatureReader:
         self._closed = False
         self.verify_mode = verify_mode
         self.path = input_path(manifest_path)
-        self.root = _output_path(self.path.parent.relative_to(PROJECT_ROOT))
+        self.root = _reader_root(self.path)
         before = _file_identity(self.path)
         document = load_manifest(manifest_path, verify=verify, fixture_binding=fixture_binding)
         if not document.get('complete'):
@@ -1252,20 +1309,81 @@ def _alignment_input(value):
     return arrays, {'sha256': digest.hexdigest(), 'source': source}
 
 
+def _prepare_input(record, dataset_stage, settings, feature_settings):
+    """两条生产路径共用一次读入的原始字节、采样率、对齐、策略与样本身份。"""
+    import soundfile as sf
+    from preprocessing.settings import preprocessing_options as normalize_settings
+    item_settings = normalize_settings(settings,record.get('preprocessing',{}))
+    if item_settings['vr_checkpoint'] != settings['vr_checkpoint']:
+        raise ValueError('所选来源声明不同VR权重，禁止用未绑定的模型生成标签')
+    audio_bytes = input_path(record['audio']).read_bytes()
+    # 头信息与后续解码来自同一份已哈希字节；恢复命中也要核对实际声道与授权。
+    audio_info = sf.info(io.BytesIO(audio_bytes))
+    channel_policy = _normalize_channel_policy(record.get('channel_policy', 'reject'))
+    conversion = _channel_conversion_contract(channel_policy, audio_info.channels)
+    source_record = dict(record['source_record'])
+    actual_channels = {'channel_policy': channel_policy, 'source_channels': int(audio_info.channels),
+        'source_sample_rate': int(audio_info.samplerate), 'channel_conversion': conversion}
+    for key, value in actual_channels.items():
+        if key in source_record and source_record[key] != value:
+            raise ValueError('source_record 声道/采样率/转换契约与实际原WAV不同: ' + key)
+    source_record.update(actual_channels)
+    alignment, alignment_identity = _alignment_input(record['alignment'])
+    provenance = {'audio': str(record['audio']).replace('\\', '/'),
+        'audio_sha256': hashlib.sha256(audio_bytes).hexdigest(), 'alignment': alignment_identity,
+        'note_onsets_s': record.get('note_onsets_s'), 'vowel_onsets_s': record.get('vowel_onsets_s'),
+        'source_bandlimit_hz': record.get('source_bandlimit_hz'),
+        'segment': record.get('segment'), 'source_record': source_record,
+        'channel_policy': channel_policy, 'channel_conversion': conversion}
+    metadata = validate_sample_identity(record, dataset_stage=dataset_stage)
+    split = record.get('split', 'train')
+    # 整份CSV/registry哈希用于审计，不参与单行输入绑定；增删其它行不会重算本条。
+    item_provenance=json.loads(canonical_json(provenance))
+    stable_source=item_provenance['source_record']
+    for key in ('registry_sha256','csv_sha256','source_row','auto_label_binding_sha256','source_identity'):
+        stable_source.pop(key,None)
+    feature_identity=hashlib.sha256(canonical_json({'audio_sha256':provenance['audio_sha256'],
+        'alignment':alignment_identity,'channel_policy':channel_policy,'segment':record.get('segment'),
+        'source_sample_rate':audio_info.samplerate,'feature_settings':feature_settings}).encode('utf-8')).hexdigest()
+    identity = hashlib.sha256(canonical_json({'provenance': item_provenance,
+        'settings': item_settings, 'split': split, 'sample_metadata': metadata}).encode('utf-8')).hexdigest()
+    return (item_settings, audio_bytes, audio_info, channel_policy, conversion,
+            source_record, alignment, provenance, metadata, split, feature_identity, identity)
+
+
+def _decode_record(record, audio_bytes, audio_info, channel_policy, conversion, sr):
+    """解码、混音、重采样及切段始终发生在同一份已验签的原音上。"""
+    import soundfile as sf
+    # 用已计算 SHA 的同一份字节解码，避免文件在哈希与加载之间变化。
+    waveform, source_rate = sf.read(io.BytesIO(audio_bytes), dtype='float32', always_2d=True)
+    waveform, decoded_conversion = _mix_channels_to_mono(waveform, channel_policy)
+    if decoded_conversion != conversion or source_rate != audio_info.samplerate:
+        raise ValueError('原音频头信息与实际解码的声道/采样率不同，拒绝缓存')
+    waveform = resample_waveform(waveform, source_rate, sr)
+    segment = record.get('segment')
+    if segment is not None:
+        if segment.get('sample_rate') != sr:
+            raise ValueError('原基础对齐的 segment 网格必须与 v3 输出采样率一致')
+        start, end = segment['start_sample'], segment['end_sample']
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(waveform):
+            raise ValueError('原始 segment 超出真实波形，禁止补齐目标')
+        waveform = waveform[start:end]
+    return waveform, source_rate
+
+
 def prepare_cache(records: Iterable[Mapping], output_dir=DEFAULT_ROOT, *, dataset_stage, sample_rate=44100,
                   hop_size=512, analyzer: V3Analyzer | None = None, cpu_threads=2,
                   feature_options: Mapping | None = None, tables: Mapping | None = None,
                   tables_dir: str | None = None, rmvpe_extractor=None, rmvpe_model_path=None, registry_binding=None,
                   vr_separator=None, preprocessing_options=None, incremental=False, remove_datasets=(), remove_uids=(),
                   prune_removed=False, update_datasets=(), recompute_analysis_only=False, compact=False,
-                  progress: Callable[[Mapping], None] | None = None) -> dict:
+                  progress: Callable[[Mapping], None] | None = None, cuda_workers=0) -> dict:
     """只读音频/对齐 -> 可恢复 v3 manifest；不训练、不连接云端。
 
     records 每项：uid、audio（相对路径）、alignment（基础时轴映射/路径）、
-    可选 split/note_onsets_s/vowel_onsets_s/source_bandlimit_hz。每项成功立即提交，
+    可选 split/note_onsets_s/vowel_onsets_s/source_bandlimit_hz。串行逐项、并行逐批提交，
     任意后续异常保留先前条目；再次运行逐项验签，输入不变则不再运行 ONNX。
     """
-    import soundfile as sf
     dataset_stage = validate_stage(dataset_stage)
     sr, hop = positive_int(sample_rate, 'sample_rate'), positive_int(hop_size, 'hop_size')
     from preprocessing.settings import preprocessing_options as normalize_settings
@@ -1325,51 +1443,33 @@ def prepare_cache(records: Iterable[Mapping], output_dir=DEFAULT_ROOT, *, datase
     if rmvpe_extractor is not None:
         _validate_rmvpe_extractor(rmvpe_extractor, binding['models']['rmvpe'])
     mutation = bool(incremental or remove_datasets or remove_uids or prune_removed or update_datasets or recompute_analysis_only or compact)
+    if type(cuda_workers) is not int or not 0 <= cuda_workers <= 32:
+        raise ValueError('cuda_workers 必须为 0 至 32 之间的整数')
+    if cuda_workers:
+        if (remove_datasets or remove_uids or prune_removed or update_datasets or recompute_analysis_only
+                or compact or any(obj is not None for obj in (analyzer, rmvpe_extractor, vr_separator))
+                or binding.get('test_only')):
+            raise ValueError('CUDA 并行仅用于真实新建、续跑和追加，不支持替换、删除、紧缩或注入模型')
+        from preprocessing.cache_parallel import cuda_models, run_parallel
+        models = cuda_models(binding, settings, cpu_threads, sr, hop)
     cache = V3FeatureCache(output_dir, dataset_stage=dataset_stage, binding=binding, tables=tables,
         incremental=mutation, recompute_analysis_only=recompute_analysis_only)
     removed=cache.remove(dataset_names=remove_datasets,uids=remove_uids,keep_uids=uids if prune_removed else None) if mutation else []
     existing=set(cache._current()['items'])
     uids=[uid for uid in uids if uid not in removed]
     expected_uids=sorted(existing | set(uids)) if mutation else uids
+    if cuda_workers and not existing.issubset(uids):
+        raise ValueError('并行追加必须包含全部原有 UID；不能保留本轮未复核的旧数据')
     cache.begin_run(expected_uids)
-    generated = reused = 0
-    for record in sequence:
+    generated = reused = copied = 0
+    if cuda_workers:
+        generated, reused, copied = run_parallel(cache, sequence, settings, models, cuda_workers, progress)
+    for record in (() if cuda_workers else sequence):
         if record['uid'] in removed:
             continue
-        item_settings = normalize_settings(settings,record.get('preprocessing',{}))
-        if item_settings['vr_checkpoint'] != settings['vr_checkpoint']:
-            raise ValueError('所选来源声明不同VR权重，禁止用未绑定的模型生成标签')
-        audio_bytes = input_path(record['audio']).read_bytes()
-        # 头信息与后续解码来自同一份已哈希字节；恢复命中也要核对实际声道与授权。
-        audio_info = sf.info(io.BytesIO(audio_bytes))
-        channel_policy = _normalize_channel_policy(record.get('channel_policy', 'reject'))
-        conversion = _channel_conversion_contract(channel_policy, audio_info.channels)
-        source_record = dict(record['source_record'])
-        actual_channels = {'channel_policy': channel_policy, 'source_channels': int(audio_info.channels),
-            'source_sample_rate': int(audio_info.samplerate), 'channel_conversion': conversion}
-        for key, value in actual_channels.items():
-            if key in source_record and source_record[key] != value:
-                raise ValueError('source_record 声道/采样率/转换契约与实际原WAV不同: ' + key)
-        source_record.update(actual_channels)
-        alignment, alignment_identity = _alignment_input(record['alignment'])
-        provenance = {'audio': str(record['audio']).replace('\\', '/'),
-            'audio_sha256': hashlib.sha256(audio_bytes).hexdigest(), 'alignment': alignment_identity,
-            'note_onsets_s': record.get('note_onsets_s'), 'vowel_onsets_s': record.get('vowel_onsets_s'),
-            'source_bandlimit_hz': record.get('source_bandlimit_hz'),
-            'segment': record.get('segment'), 'source_record': source_record,
-            'channel_policy': channel_policy, 'channel_conversion': conversion}
-        metadata = validate_sample_identity(record, dataset_stage=dataset_stage)
-        split = record.get('split', 'train')
-        # 整份CSV/registry哈希用于审计，不参与单行输入绑定；增删其它行不会重算本条。
-        item_provenance=json.loads(canonical_json(provenance))
-        stable_source=item_provenance['source_record']
-        for key in ('registry_sha256','csv_sha256','source_row','auto_label_binding_sha256','source_identity'):
-            stable_source.pop(key,None)
-        feature_identity=hashlib.sha256(canonical_json({'audio_sha256':provenance['audio_sha256'],
-            'alignment':alignment_identity,'channel_policy':channel_policy,'segment':record.get('segment'),
-            'source_sample_rate':audio_info.samplerate,'feature_settings':binding['settings']}).encode('utf-8')).hexdigest()
-        identity = hashlib.sha256(canonical_json({'provenance': item_provenance,
-            'settings': item_settings, 'split': split, 'sample_metadata': metadata}).encode('utf-8')).hexdigest()
+        (item_settings, audio_bytes, audio_info, channel_policy, conversion, source_record,
+         alignment, provenance, metadata, split, feature_identity, identity) = _prepare_input(
+             record, dataset_stage, settings, binding['settings'])
         old_entry=cache.entry(record['uid']) if recompute_analysis_only else None
         force = record['dataset_name'] in update_datasets or source_record.get('registry_name') in update_datasets
         if not recompute_analysis_only and not force and cache.entry_matches(record['uid'],item_input_sha256=identity):
@@ -1380,20 +1480,8 @@ def prepare_cache(records: Iterable[Mapping], output_dir=DEFAULT_ROOT, *, datase
                 if old_entry is None or old_entry.get('feature_input_sha256')!=feature_identity:
                     raise ValueError('analysis-only基础输入/对齐变化，不能复用features')
                 old_arrays=cache.get(record['uid'])
-            # 用已计算 SHA 的同一份字节解码，避免文件在哈希与加载之间变化。
-            waveform, source_rate = sf.read(io.BytesIO(audio_bytes), dtype='float32', always_2d=True)
-            waveform, decoded_conversion = _mix_channels_to_mono(waveform, channel_policy)
-            if decoded_conversion != conversion or source_rate != audio_info.samplerate:
-                raise ValueError('原音频头信息与实际解码的声道/采样率不同，拒绝缓存')
-            waveform = resample_waveform(waveform, source_rate, sr)
-            segment = record.get('segment')
-            if segment is not None:
-                if segment.get('sample_rate') != sr:
-                    raise ValueError('原基础对齐的 segment 网格必须与 v3 输出采样率一致')
-                start, end = segment['start_sample'], segment['end_sample']
-                if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(waveform):
-                    raise ValueError('原始 segment 超出真实波形，禁止补齐目标')
-                waveform = waveform[start:end]
+            waveform, source_rate = _decode_record(
+                record, audio_bytes, audio_info, channel_policy, conversion, sr)
             if analyzer is None:
                 analyzer = V3Analyzer(cpu_threads=cpu_threads)
             if hasattr(analyzer, 'binding'):
@@ -1436,10 +1524,12 @@ def prepare_cache(records: Iterable[Mapping], output_dir=DEFAULT_ROOT, *, datase
     if any(binding.get(key) != value for key, value in current.items()):
         raise ValueError('推理期间实际 producer/模型/DSP 改变，禁止封口；请新目录重算')
     active_uids=sorted(set(cache._current()['items'])) if mutation else uids
-    manifest = cache.mark_complete(active_uids)
+    if cuda_workers and progress is not None:
+        progress({'phase': 'verify', 'total': len(active_uids)})
+    manifest = cache.mark_complete(active_uids, verify_workers=cuda_workers)
     compaction=cache.compact() if compact else None
     return {'schema_version': 3, 'manifest': (Path(output_dir) / 'manifest.json').as_posix(),
-            'generated': generated, 'reused': reused, 'removed':removed,'compaction':compaction,'num_items': manifest['num_items'],
+            'generated': generated, 'reused': reused, 'copied': copied, 'removed':removed,'compaction':compaction,'num_items': manifest['num_items'],
             'num_frames': manifest['num_frames'], 'binding_sha256': cache.binding_sha256}
 
 

@@ -22,34 +22,34 @@ from test.test_v3_preprocessing import fixture_arrays, TABLES
 class StageDefaultTests(unittest.TestCase):
     def test_official_prepared_and_checkpoint_paths_follow_both_stage_directions(self):
         for task in ('variance', 'acoustic'):
-            for prepared in ('artifacts/data', 'artifacts/data/pretrain', 'artifacts/data/finetune'):
+            for prepared in ('work/data', 'work/data/pretrain', 'work/data/finetune'):
                 with self.subTest(task=task, prepared=prepared):
                     config = Config(task=task)
                     config.training.prepared_dir = prepared
-                    config.training.output_dir = f'artifacts/checkpoints/{task}/pretrain'
+                    config.training.output_dir = f'work/checkpoints/{task}/pretrain'
                     for stage in ('finetune', 'pretrain', 'finetune'):
                         self.assertIs(configure_stage(config, stage), config)
-                        self.assertEqual(config.training.prepared_dir, f'data/binary/{stage}')
-                        self.assertEqual(config.training.output_dir, f'artifacts/checkpoints/{task}/{stage}')
+                        self.assertEqual(config.training.prepared_dir, 'data/binary')
+                        self.assertEqual(config.training.output_dir, f'work/checkpoints/{task}/{stage}')
                         expected_lr = getattr(config.training, f'{stage}_learning_rate')
                         self.assertEqual(config.training.learning_rate, expected_lr)
 
     def test_custom_paths_are_preserved(self):
         config = Config()
-        config.training.prepared_dir = 'artifacts/custom_dataset/finetune'
-        config.training.output_dir = 'artifacts/custom_checkpoints'
+        config.training.prepared_dir = 'work/custom_dataset/finetune'
+        config.training.output_dir = 'work/custom_checkpoints'
         for stage in ('finetune', 'pretrain'):
             configure_stage(config, stage)
-            self.assertEqual(config.training.prepared_dir, 'artifacts/custom_dataset/finetune')
-            self.assertEqual(config.training.output_dir, 'artifacts/custom_checkpoints')
+            self.assertEqual(config.training.prepared_dir, 'work/custom_dataset/finetune')
+            self.assertEqual(config.training.output_dir, 'work/custom_checkpoints')
 
     def test_binarize_cli_stage_defaults_custom_output_and_python_default(self):
         # 仅替换耗时准备入口；真实 argparse 与阶段/tables-dir 门槛仍完整执行。
         for stage in ('pretrain', 'finetune'):
             args = ['--stage', stage]
             if stage == 'finetune':
-                args += ['--tables-dir', 'artifacts/parent_pretrain']
-            for explicit in (None, 'artifacts/explicit_cache'):
+                args += ['--tables-dir', 'work/parent_pretrain']
+            for explicit in (None, 'work/explicit_cache'):
                 command = args if explicit is None else args + ['--output', explicit]
                 with self.subTest(stage=stage, explicit=explicit), contextlib.redirect_stdout(io.StringIO()):
                     with mock.patch('preprocessing.pipeline.prepare_registered', return_value={}) as prepare:
@@ -57,7 +57,7 @@ class StageDefaultTests(unittest.TestCase):
                     self.assertEqual(prepare.call_args.kwargs['output_dir'], explicit or f'data/binary/{stage}')
                     self.assertEqual(prepare.call_args.kwargs['stage'], stage)
         self.assertEqual(inspect.signature(prepare_registered).parameters['output_dir'].default,
-                         'artifacts/v3_features')
+                         'work/v3_features')
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             binarize_main(['--stage', 'finetune'])
 
@@ -68,12 +68,12 @@ class StageDefaultTests(unittest.TestCase):
             with mock.patch.object(train, 'load_config', return_value=config), contextlib.redirect_stdout(io.StringIO()):
                 with mock.patch.object(train, 'run_training', return_value={}) as run:
                     train.main(['--config', 'configs/variance.yaml', '--stage', stage,
-                                '--manifest', 'artifacts/explicit/manifest.json'])
-            self.assertEqual(config.training.prepared_dir, f'data/binary/{stage}')
-            self.assertEqual(run.call_args.kwargs['manifest'], 'artifacts/explicit/manifest.json')
+                                '--manifest', 'work/explicit/manifest.json'])
+            self.assertEqual(config.training.prepared_dir, 'data/binary')
+            self.assertEqual(run.call_args.kwargs['manifest'], 'work/explicit/manifest.json')
 
     def test_finetune_cache_consumers_refuse_auto_even_under_test_only(self):
-        parent = Path('artifacts/test_stage_modes')
+        parent = Path('work/test_stage_modes')
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as directory:
             root = Path(directory).resolve().relative_to(Path.cwd())

@@ -1,5 +1,7 @@
 # Chaosinger v3-flash 操作指令
 
+> Flash 目录约定：仅正式训练达到 `max_steps` 时发布 `artifacts/weights/` 下的最终 PT；声库导出到 `artifacts/export/`。续训断点、日志、门禁、验证导出和推理样音均在 `work/`，正式特征缓存位于 `data/binary/`。
+
 本文档是 Chaosinger v3 的唯一正式操作手册。所有本机命令必须在 `v3-flash` 项目根目录执行（云端原位使用现有 `Chaosinger-v3-flash`），所有输入参数与输出路径一律使用项目内相对路径（Windows 主环境使用 `./env/Scripts/python.exe`，CUDA ORT 独立验证环境使用 `./env-ort/Scripts/python.exe`，Linux 云端使用 `./env/bin/python`）。优先执行 [docs/SPEC_V3_FLASH.md](docs/SPEC_V3_FLASH.md)，基础物理契约历史见 [docs/SPEC_V3.md](docs/SPEC_V3.md)，整体说明见 [README.md](README.md)。
 
 ## 1. 版本契约、模型规格与目录边界
@@ -39,7 +41,7 @@ python3.12 -B -m scripts.setup_env --python python3.12
 
 ### 2.3 环境只读体检与本地七项总门禁封口
 
-`training/runner.py` 在正式训练和云端同步前强制校验 `artifacts/v3_gates/local_acceptance.json` 的七项门禁（`unit`、`waveform_gradient`、`onnx_cpu`、`onnx_cuda`、`external_data`、`rmvpe`、`auto_label`）及全树 `source_identity`（覆盖 `requirements.txt`、核心目录 `.py/.yaml/.ps1` 与 `dictionaries/*.txt`）。任何受控源码或词典修改后，必须重新跑通总门禁封口：
+`training/runner.py` 在正式训练和云端同步前强制校验 `work/v3_gates/local_acceptance.json` 的七项门禁（`unit`、`waveform_gradient`、`onnx_cpu`、`onnx_cuda`、`external_data`、`rmvpe`、`auto_label`）及全树 `source_identity`（覆盖 `requirements.txt`、核心目录 `.py/.yaml/.ps1` 与 `dictionaries/*.txt`）。任何受控源码或词典修改后，必须重新跑通总门禁封口：
 
 ```powershell
 # 1. 环境、32维契约、冻结声码器规格与 CUDA BF16 算力体检
@@ -62,7 +64,8 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
   - 纯音频无标签轨：`data/no_label/<dataset_name>`（配置项 `label_mode: no_label`，仅参与 `pretrain`；若目录下已自带完整 `raw/transcriptions.csv` + `raw/wavs/`，可直接复用而不触发自动标注；若为纯音频，则切片前先对整首原曲按 ITU-R BS.1770 有声段 Gated LUFS 执行纯线性标量增益对齐，默认 `loudness_norm_enabled: true`、`target_lufs: -19.0`、`peak_ceiling_dbfs: -1.0` 真峰值静态上限、`max_gain_db: 18.0`，严禁单切片级标准化或压缩限幅，100% 保持微观/宏观波形与句间动态；随后调用本地 `Slicer -> Qwen3-ASR/pinyinASR/romajiASR/kashi-g2p -> TiFA -> GAME`，按呼吸前导与长段静音灵活生成 **`12-36 s` 乐句切片**，目标合并下限 `target_min_seconds: 12.0`、灵活上限 `maximum_seconds: 36.0`、长静音隔断 `long_silence_seconds: 1.2`、呼吸前导保护 `breath_lead_seconds: 0.12`、自然短句下限 `0.25 s`，支持全局与单数据集条目级 `auto_labeling` 细粒度参数覆盖，输出二值化特征至 `binary_data_dir`（默认 `data/binary/`），`artifacts/` 仅放置训练完成的声库与权重）。
 - **音高、VR 高频谐噪分离与生理构音观测策略**：两轨的连续线性 `F0` 与基础 `voiced` 一律由 `RMVPE` 提取；32 维状态中的 8 维高频标签 `hf_harmonic_db_0..3` 与 `hf_aperiodic_db_0..3`（`6-20 kHz` 四子带，以及 150 ms 起音中的高频谐噪差）统一由 `checkpoints/vr`（`CascadedNet`）分离出的 `harmonic` 与 `aperiodic` 两轨直接按同频段 STFT 计算（接口、32 维契约哈希与导出格式保持不变）；保留 `analyzer.onnx` 负责其独有的 `egg_contact_quotient` 与 4 轴口腔相对动作投影（含双唇净开度加权及圆唇闭合扣减）及 `{-1, 0, +1}` 极性标签，`pitch.onnx` 负责周期清晰度辅助门控。原始 WAV 默认要求单声道；多声道录音仅在来源显式配置 `channel_policy: mean` 时于读入阶段等权转单声道再重采样，不改写原文件。
 - **全局音素与跨语种合并音素组**：
-  - `dictionaries` 按语种（`zh`、`ja`、`en`、`ko`、`nan`）绑定单个词典或同语种扩展词典列表（英语使用 `dictionaries/dictionary-en.txt`，韩语使用 `dictionaries/dictionary-ko.txt`，`EP/GS/VF` 作为全局符号写入 `global_phonemes: [AP, SP, EP, GS, VF]`；跨语种合并音素精简为 4 组；`ph_seq` 支持句内混写 `lang/phone` 跨语种前缀）。
+  - `dictionaries` 为 `zh`、`ja`、`en`、`ko`、`nan`、`yue` 分别绑定词典。英语、韩语和粤语分别使用 `dictionaries/dictionary-en.txt`、`dictionaries/dictionary-ko.txt` 和 `dictionaries/dictionary-yue.txt`。`ph_seq` 支持句内混写 `lang/phone`，全局符号 `[AP, SP, EP, GS, VF]` 不加前缀。
+  - `merged_phoneme_groups` 默认有 8 组。粤语共享 `i/s/m/f/n/l/w`，韩语共享 `i/m/n/w`。韩语收音 `M`、`N`、`L` 等保留大写和独立 ID。变更分组后应重新二值化，不能直接沿用旧词表的检查点。
   - `global_phonemes`（`[AP, SP, EP, GS, VF]`）在词表中不带语种前缀，全语种共享同一全局 Token ID。
   - `merged_phoneme_groups`（兼容 `lang/phone` 与 `lang:phone`）通过并查集传递闭包将跨语种等价音素映射到**同一个共享正整数 ID**，同时保留句级 `language_id` 区分语种韵律。`<pad>` 独占 `0`，模型 Embedding 行数严格按去重后的 `vocab_size = len(set(vocabulary.values()))` 构造。
 
@@ -99,7 +102,7 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 
 ```powershell
 # 小样本快速连通性核验（显式限制条数）
-./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --limit 2 --output artifacts/read_only_original_audio_gate
+./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --limit 2 --output work/read_only_original_audio_gate
 
 # 正式预训练全量二值化缓存
 ./env/Scripts/python.exe -B -m scripts.binarize --stage pretrain --output data/binary/pretrain --cpu-threads 4
@@ -116,110 +119,112 @@ $env:CHAOSINGER_V3_CUDA_ORT = '1'
 
 精调缓存强制继承预训练的 `vocabulary`、`languages`、`global_phonemes`、`merged_phoneme_groups` 与同曲目 `split_policy`，任何音素或语种 OOV 均直接拒绝；仅允许在 `speakers` 表末尾按名称追加新歌手，既有歌手行号保持不变。
 
+### 3.1 GPU 并行二值化与断点续跑
+
+在已配置 CUDA 的项目环境中，给 `scripts.binarize` 增加 `--cuda-workers 9 --cpu-threads 1`，让双图分析、RMVPE PT 和 VR 各用一份 GPU 模型。数字 9 是 CPU 后处理进程数，按机器资源调整；默认值 0 仍走原串行入口。每批数据块经落盘读回验签后统一提交，进度以 SQLite 已提交记录为准。中途的 JSON 只是快照，需等待最终 `complete: true` 及 `prepare_report.json`。同一缓存每次只启动一个写入任务。
+
+已有完整自动标注报告时，可在项目根用以下命令逐阶段复核并续作；复用要求当时的运行库设置、词典、真实原音、标注配置和模型仍一致。纯追加时只在预训练命令加 `--append`，保留原有 UID 和分组。源音或本条标注改变时会中止，不能按名称强行复用。精调逐条检查阶段许可、输入和生产绑定后，在独立缓存中写入匹配的双块并重新校验。
+
+```bash
+env/bin/python -B -u -m scripts.prepare_published --stage pretrain --cuda-workers 9
+env/bin/python -B -u -m scripts.prepare_published --stage finetune --cuda-workers 9
+```
+
 ## 4. 两阶段训练、在线教师条件与恢复
 
 ### 4.1 训练范式与默认调度契约
 
-1. **阶段与任务正交**：每个阶段（`pretrain` 或 `finetune`）均严格遵循 **先训练并验收 `Variance`，再用 `--variance-checkpoint` 绑定该阶段已验收 VAR 检查点在线训练 `Acoustic`**。`v3` 的 `Acoustic` 采用 `acoustic_condition_mode: online` 在线计算教师条件，**无需**离线回写 `features.data`。
+1. **先完成 VAR，再训练 ACO**：同一任务的预训练与精调共用优化器、EMA、随机流、学习率和监督时钟，50k 只换数据索引并重建采样器。两段 ACO 共用已验收的最终 VAR 80k EMA，在线计算条件，不回写缓存。
 2. **波形耦合与开口解耦**：`Acoustic` 固定采用 `waveform_gradient_mode: coupled`，粗 `Mel`、真实 `8` 步 Heun `Reflow` 终点与 12 维 `source_filter_revision: 3` 微观激励头（谐波残差上限 `0.25` 加有声周期锁相气声调制门，清音帧 `alpha = 0`）共同接收冻结 `PC-NSF` 声码器的反传梯度；每步抽样 `0.5-1.0 s` 中心窗施加五尺度 STFT（`256..4096`）、`2-10 kHz` F0 梳状谐波谷底抑制、高频周期包络与 `4x` 亚帧双极性宏观包络损失，并以 `25%` 概率执行上限 `3 dB` 的固定构音增益成对干预防止把音量误学成张嘴。
 3. **跨句只读短前文滑窗、`0-4 s + SP` 数据增强与 ACO 状态微高斯抖动**：
    - **相邻句 `2-4 s` 只读短前文与训练 `0-4 s + SP` 增强**：相邻乐句前拼入上一句末尾 `2-4 s` 作为只读上下文（参与自注意力编码，通过 `loss_frame_mask` / `loss_token_mask` 严格排除在一切 loss 与声码器短窗之外），低成本获取跨句呼吸与强弱情绪承接。训练期默认以 `25%` 概率取 `0 s` 前文（保底无前文推理），其余优先取相邻前句 `2-4 s` 或**同一歌手同一音色**（同 `speaker_id` 且同 `dataset_name`）样本末尾 `0.5-4 s`，并在前窗与本句间自动插入 `0.15-0.30 s` 的静音 `"SP"`（前窗与 `"SP"` 均只读不计损）。
-   - **ACO 物理状态输入微抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..5]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态轴（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与导出推理关闭）。
+   - **ACO 物理状态输入微抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..4]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态轴（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与导出推理关闭）。
 4. **优化器、学习率与断点轮换**：
    - 优化器固定 `Muon_AdamW`（内部二维矩阵走 `Muon`，所有一维参数、嵌入层、归一化与全部输出头严格走 `AdamW`）。
-   - 预训练默认 `learning_rate: 1.5e-4`、`warmup_steps: 2500`；精调默认 `learning_rate: 5.0e-5`、`warmup_steps: 400`。
+   - 两阶段连续使用同一日程，起始配置为 `learning_rate: 1.5e-4`、`warmup_steps: 2500`。仅从零启动时预热一次。
    - 调度器为 `warmup_step`：前 `20,000` 步沿固定 `100,000` 步参考余弦缓降，之后每 `5,000` 次优化器更新乘 `0.8`，渐近趋于 `0`。
-   - 默认每 `1,000` 步保存完整事务断点（含模型、EMA、优化器、采样游标与各 rank RNG），每 `2,000` 步执行同步 EMA 验证并写入 `validation_latest.json`，每 `4,000` 步生成前 5 条验证样本试听预览。断点管理器**永久保留 `10,000` 步正整数倍断点**，并**滚动保留最近 `5` 次完整提交**（含 `latest.json`）。
+   - 每 1,000 步保存完整断点，VAR 每 2,000 步、ACO 每 10,000 步全量 EMA 验证。50k 和 80k 均须验收。
 
-### 4.2 第一阶段：预训练（Pretrain）
+### 4.2 完成 VAR 的两个阶段
 
-在 Linux 云端将下方 `./env/Scripts/python.exe` 替换为 `./env/bin/python`。正式开训前先用 `--dry-run` 核验样本数、阶段学习率、输出目录与 `254.06M` 参数规模：
+在项目根执行，Linux 将 `./env/Scripts/python.exe` 改为 `./env/bin/python`。预检只核对数据与模型结构。下面演示普通训练入口；单卡 BF16 紧凑入口见 [README](README.md)。
 
 ```powershell
-# 1. 预训练 Variance 预检与正式启动（默认输出至 artifacts/checkpoints/variance/pretrain）
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json
-
-# 2. 选定已通过验证的预训练 VAR 检查点，预检并启动预训练 Acoustic（默认输出至 artifacts/checkpoints/acoustic/pretrain）
-$pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain
+# 50k 完整验收后，首次切换索引。精调仍用原始模型和原优化器，EMA 独立延续。
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --init-checkpoint work/checkpoints/variance/pretrain/latest.json
 ```
 
-也可使用任务与阶段显式分离的包装入口 `scripts.train_pipeline`（参数语义完全等价）：
+### 4.3 固定最终 VAR，依次训练 ACO 的两个阶段
+
+同一模型从 50k 到 80k 追加 30k 次更新。精调可通过重复的 `--target-speaker` 过滤样本，保留完整歌手表。使用 `scripts.train_pipeline` 时把 `--config configs/acoustic.yaml` 换为 `--task acoustic`，其他参数相同。
 
 ```powershell
-./env/Scripts/python.exe -B -m scripts.train_pipeline --task variance --stage pretrain --manifest data/binary/pretrain/manifest.json
-./env/Scripts/python.exe -B -m scripts.train_pipeline --task acoustic --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
-```
-
-### 4.3 第二阶段：精调（Finetune）
-
-精调通过 `--init-checkpoint` 从同任务预训练底模（默认取 `ema` 权重）热启动，重置优化器、步数、RNG 与学习率日程，默认输出至 `artifacts/checkpoints/<task>/finetune`。若需仅针对特定歌手曝光训练，可重复传入 `--target-speaker`（完整歌手表与旧身份行仍原样保留，不会错位重排）：
-
-```powershell
-# 1. 从预训练 VAR 底模 EMA 热启动精调 Variance
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
-
-# 2. 绑定精调后验收通过的 VAR 检查点，从预训练 ACO 底模 EMA 热启动精调 Acoustic（可选限定目标歌手）
-$finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar --target-speaker opencpop
+$finalVar = 'work/checkpoints/variance/finetune/latest.json'
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --variance-checkpoint $finalVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --init-checkpoint work/checkpoints/acoustic/pretrain/latest.json --variance-checkpoint $finalVar
 ```
 
 ### 4.4 同阶段严格续训（Resume）
 
-同阶段中断后恢复训练时：**严禁**再传 `--init-checkpoint`（跨阶段热启动与同阶段续训互斥）。当目标 `output_dir` 下已存在 `latest.json` 时，直接重跑不含 `--init-checkpoint` 和 `--dry-run` 的原阶段命令即可自动按内嵌配置恢复，或用 `--resume` 显式指定保留的检查点路径：
+同阶段中断后恢复训练时：**严禁**再传 `--init-checkpoint`（首次交接与同阶段续训互斥）。当目标 `output_dir` 下已存在 `latest.json` 时，直接重跑不含 `--init-checkpoint` 和 `--dry-run` 的原阶段命令即可自动按内嵌配置恢复，或用 `--resume` 显式指定保留的检查点路径：
 
 ```powershell
 # 预训练同阶段严格续训
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --resume artifacts/checkpoints/variance/pretrain/latest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/index_pretrain.json --resume work/checkpoints/variance/pretrain/latest.json
 
 # 精调同阶段严格续训（自动从已保存断点恢复初始父来源与 target_speakers，勿再传 --init-checkpoint）
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --variance-checkpoint $finetuneVar --resume artifacts/checkpoints/acoustic/finetune/latest.json
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/index_finetune.json --variance-checkpoint work/checkpoints/variance/finetune/latest.json --resume work/checkpoints/acoustic/finetune/latest.json
 ```
 
 | `scripts.train` 参数 | 说明 |
 | --- | --- |
 | `--config` | 必填，`configs/variance.yaml` 或 `configs/acoustic.yaml`。 |
 | `--overlay` | 可重复，按需叠加自定义硬件执行配置 YAML。 |
-| `--stage` | `pretrain` 或 `finetune`，自动切换阶段默认学习率、warmup、`prepared_dir` 与 `output_dir`。 |
-| `--manifest` | 已封口 v3 特征缓存的 `manifest.json` 相对路径。 |
+| `--stage` | `pretrain` 或 `finetune`，选择阶段索引、累计步数区间和输出目录。 |
+| `--manifest` | 已封口的阶段索引相对路径；默认读取共享目录中的对应索引。 |
 | `--resume` | 同阶段严格恢复的 `.pt` 或 `latest.json` 相对路径；与 `--init-checkpoint`、`--dry-run` 互斥。 |
 | `--init-checkpoint` | 仅 `finetune` 首次启动使用，指向同任务 `pretrain` 父检查点或 `latest.json`。 |
-| `--init-weights` | 跨阶段热启动读取 `ema`（默认）或 `model` 权重。 |
+| `--init-weights` | 正式训练省略此项，使用原始模型并延续 EMA；不能用 EMA 覆盖原始模型重新启动。 |
 | `--target-speaker` | 可重复，仅 `finetune` 可用，筛选参与曝光的目标歌手完整名称。 |
-| `--variance-checkpoint` | 仅 `acoustic` 任务可用且必需，绑定当前阶段的 `Variance` 教师检查点。 |
+| `--variance-checkpoint` | 仅 `acoustic` 任务可用且必需，两段绑定同一最终 `Variance` 教师检查点。 |
 | `--dry-run` | 只读核验阶段、数据集、目标歌手筛选与模型参数量，不加载权重、不更新参数。 |
 
 ## 5. TensorBoard 监控与预览视图
 
-各训练任务的 TensorBoard 事件默认写在 `artifacts/checkpoints/<task>/<stage>/tensorboard`。通过项目内置的 `scripts.tensorboard` 启动时，会在内存中加载增强前端（按勾选 run 自动隐藏空 Scalar 卡片、按训练步数稳定排序折线、将 `preview/sample_00..04` 的 `aux/diff/gt` 试听音频与 `mel` 图像归入可折叠样本组，不修改环境安装包或原始事件文件）：
+训练事件写在 `work/checkpoints/<task>/<stage>/tensorboard`。从项目根按下方命令启动 `scripts.tensorboard`，每个有日志的任务显示为一个 run。预训练保留原标签，精调加 `finetune/` 前缀。各阶段分别读取原始步数和断点恢复记录。分组使用默认的 Python 读取器，直接启动官方 TensorBoard 或显式切换快速读取器时使用原目录布局。
+
+- `VAR` 只显示标量和图片。默认每 4,000 步在验证时为前 5 条固定样本各画 12 张对照图，包括时长、音高、清浊和 9 组发声状态。缺测参考断线，清浊阈值取模型实际配置。旧日志中的 VAR 音频也会隐藏。
+- `ACO` 显示标量、同窗 Mel 对照图和 `gt` 原音、`diff` 精细合成、`aux` 粗谱合成。声学试听依赖 `val_with_vocoder`。只有产生可用音频事件后才显示 Audio。
+
+验证预览受 `tensorboard_media_interval` 与 `num_valid_plots` 控制。按 `preview/sample_00` 等样本编号折叠查看，历史标量日志不会自动补图。旧版 ACO 单独镜像升级后需使用新的输出目录，以便重新纳入曾被过滤的 Mel 图。
 
 ```powershell
 # 启动增强版 TensorBoard 查看全部阶段与任务曲线及试听
-./env/Scripts/python.exe -B -m scripts.tensorboard --logdir artifacts/checkpoints --port 6006
+./env/Scripts/python.exe -B -m scripts.tensorboard --logdir work/checkpoints --port 6006
 
 # 可选：将 ACO 原始事件目录增量镜像为仅保留核心 Scalar 与最新预览的轻量展示目录
-./env/Scripts/python.exe -B -m scripts.tensorboard_view --source artifacts/checkpoints/acoustic/pretrain/tensorboard --out artifacts/tensorboard_view/acoustic_pretrain --poll-seconds 5
+./env/Scripts/python.exe -B -m scripts.tensorboard_view --source work/checkpoints/acoustic/pretrain/tensorboard --out work/tensorboard_view/acoustic_pretrain --poll-seconds 5
 ```
 
 ## 6. 三图 ONNX 导出与跨解释器 ORT 验真
 
-`scripts.export` 负责将训练完成的 `Variance`、`Acoustic` 及配套冻结 `Vocoder` 导出为与 `v2` 一致的声库格式（`var/`、`aco/`、`vocoder/`，接口为 `chaosinger.v3.onnx.v1`）。输出目录必须位于 `artifacts/` 下且尚不存在（暂存校验全部通过后才原子重命名提交，绝不留下半成品目录）。正式 `384d` 三图默认采用小于 `2 GiB` 的单文件内联 `model.onnx`（`external_data: []`，可选 `--external-data`），并在导出阶段完成 PyTorch 与 CPU ORT 的多组动态形状逐值对照：`var/` 与 `aco/` 内生成 `model.onnx`、`config.yaml`、`manifest.json`、`phonemes.json`、`phonemes.meta.json`、`languages.json`、`tables.json`、`base.emb` 及各公开声线 `<speaker>.emb`；`vocoder/` 内生成 `model.onnx`、`config.yaml`、`manifest.json` 与 PC-NSF 原始署名 `LICENSE`。支持与 `v2` 相同的 `--export_spk`、`--freeze_spk`、`--emb_name`、`--steps`、`--include-vocoder`、`--vocoder_out` 选项。
+`scripts.export` 负责将训练完成的 `Variance`、`Acoustic` 及配套冻结 `Vocoder` 导出为与 `v2` 一致的声库格式（`var/`、`aco/`、`vocoder/`，接口为 `chaosinger.v3.onnx.v1`）。输出目录必须位于 `artifacts/export/` 下且尚不存在（暂存校验全部通过后才原子重命名提交，绝不留下半成品目录）。正式 `384d` 三图默认采用小于 `2 GiB` 的单文件内联 `model.onnx`（`external_data: []`，可选 `--external-data`），并在导出阶段完成 PyTorch 与 CPU ORT 的多组动态形状逐值对照：`var/` 与 `aco/` 内生成 `model.onnx`、`config.yaml`、`manifest.json`、`phonemes.json`、`phonemes.meta.json`、`languages.json`、`tables.json`、`base.emb` 及各公开声线 `<speaker>.emb`；`vocoder/` 内生成 `model.onnx`、`config.yaml`、`manifest.json` 与 PC-NSF 原始署名 `LICENSE`。支持与 `v2` 相同的 `--export_spk`、`--freeze_spk`、`--emb_name`、`--steps`、`--include-vocoder`、`--vocoder_out` 选项。
 
 ```powershell
 # 推荐：一次性导出并互验配对一致的完整声库（生成 var/、aco/、vocoder/ 与 suite.json）
-./env/Scripts/python.exe -B -m scripts.export --variance-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --out artifacts/export/suite_pretrain
+./env/Scripts/python.exe -B -m scripts.export --variance-checkpoint work/checkpoints/variance/pretrain/latest.json --acoustic-checkpoint work/checkpoints/acoustic/pretrain/latest.json --out artifacts/export/suite_pretrain
 
 # 也可分别导出单组件（声码器从 ACO 检查点导出需加 --vocoder-only；支持 --export_spk / --freeze_spk / --emb_name / --include-vocoder）
-./env/Scripts/python.exe -B -m scripts.export --checkpoint artifacts/checkpoints/variance/pretrain/latest.json --out artifacts/export/single_var
-./env/Scripts/python.exe -B -m scripts.export --checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --include-vocoder --out artifacts/export/single_aco
-./env/Scripts/python.exe -B -m scripts.export --checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --vocoder-only --out artifacts/export/single_vocoder
+./env/Scripts/python.exe -B -m scripts.export --checkpoint work/checkpoints/variance/pretrain/latest.json --out artifacts/export/single_var
+./env/Scripts/python.exe -B -m scripts.export --checkpoint work/checkpoints/acoustic/pretrain/latest.json --include-vocoder --out artifacts/export/single_aco
+./env/Scripts/python.exe -B -m scripts.export --checkpoint work/checkpoints/acoustic/pretrain/latest.json --vocoder-only --out artifacts/export/single_vocoder
 
 # 使用独立 env-ort 执行严格零 CPU 回退的 CUDAExecutionProvider 跨解释器数值与算子审计
-./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/var --output artifacts/export/suite_pretrain_variance_cuda.json --provider cuda
-./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/aco --output artifacts/export/suite_pretrain_acoustic_cuda.json --provider cuda
-./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/vocoder --output artifacts/export/suite_pretrain_vocoder_cuda.json --provider cuda
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/var --output work/reports/suite_pretrain_variance_cuda.json --provider cuda
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/aco --output work/reports/suite_pretrain_acoustic_cuda.json --provider cuda
+./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/suite_pretrain/vocoder --output work/reports/suite_pretrain_vocoder_cuda.json --provider cuda
 ```
 
 注：`--validation-only` 仅允许用于随机初始化（`step = 0`）的 `384d` 工程连通性验收，导出的包会被标记为 `random_structure_engineering_only`，正式乐谱推理入口会拒绝将其当作已训练声库加载。
@@ -228,11 +233,12 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ### 7.1 `schema_version: 3` 乐谱与物理轨迹覆盖规则
 
-参照 [samples/example_score.json](samples/example_score.json) 编写 JSON 乐谱，生成单声道 `44.1 kHz` WAV 至 `artifacts/`：
+参照 [samples/example_score.json](samples/example_score.json) 编写 JSON 乐谱，生成单声道 `44.1 kHz` WAV 至 `work/infer/`：
 
 1. **顶层字段**：`schema_version`（固定整数 `3`）、`speaker`（`speakers.json` 内歌手名）、`language`（`languages.json` 内语种名，如 `zh`/`ja`/`en`/`nan`）、`speaker_strength`（`[0.0, 1.0]`，`0.0` 使用全体训练歌手等权平均身份，`1.0` 使用指定歌手身份，默认 `1.0`）、可选 `dictionary`（项目内 UTF-8 词典相对路径，供音符 `lyric` 查表转音素）、可选 `title` 与 `pre_roll`、`notes` 音符数组及可选 `state` 物理覆盖字典。
 2. **音符（`notes`）规则**：
-   - 休止符：`midi` 设为 `null`，默认使用全局休止音素 `["SP"]`。
+   - 休止符：`midi` 设为 `null`，默认使用全局静音音素 `["SP"]`；要保留换气，请显式设置 `"phonemes": ["AP"]`。
+   - 普通话单声母加韵母时，自动前置按 DUR 的预测帧数换算秒数，延音不拉长声母。前一字末音素会保留发音空间；显式时长或前置时间优先。
    - 有声音符：`midi` 为 `[0, 127]` 数值，`duration` 为正秒数；发音通过 `lyric`（需顶层提供 `dictionary`）或显式 `phonemes` 列表二选一给出。
    - 延音音符：设置 `"tie": true`，仅保留 `midi`、`duration`、`tie` 三个字段，延续前一个有声音节而不重新触发字头辅音。
    - 拍点与时长微调：支持显式指定 `vowel_index`（0 基元音拍点索引）、`consonant_lead`（辅音前借秒数）或 `phone_durations`（逐音素时长权重/秒数）。单乐句总长不得超过声库 `max_phrase_seconds`。
@@ -248,13 +254,13 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ```powershell
 # 1. 使用导出的三图 suite 包执行 ONNX 推理（推荐）
-./env/Scripts/python.exe -B -m scripts.infer --suite artifacts/export/suite_pretrain --score samples/example_score.json --output artifacts/infer/example.wav --device cpu --overwrite
+./env/Scripts/python.exe -B -m scripts.infer --suite artifacts/export/suite_pretrain --score samples/example_score.json --output work/infer/example.wav --device cpu --overwrite
 
 # 2. 显式指定三个独立 ONNX 组件目录推理（--device 可选 cpu 或 cuda）
-./env/Scripts/python.exe -B -m scripts.infer --variance artifacts/export/single_var --acoustic artifacts/export/single_aco --vocoder artifacts/export/single_vocoder --score samples/example_score.json --output artifacts/infer/example_split.wav --device cpu --overwrite
+./env/Scripts/python.exe -B -m scripts.infer --variance artifacts/export/single_var --acoustic artifacts/export/single_aco --vocoder artifacts/export/single_vocoder --score samples/example_score.json --output work/infer/example_split.wav --device cpu --overwrite
 
 # 3. 直接读取已训练的 PyTorch 原生检查点推理（用于训练中途验证听感，无需先导出 ONNX）
-./env/Scripts/python.exe -B -m scripts.infer --variance-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --score samples/example_score.json --output artifacts/infer/example_native.wav --device cuda --overwrite
+./env/Scripts/python.exe -B -m scripts.infer --variance-checkpoint work/checkpoints/variance/pretrain/latest.json --acoustic-checkpoint work/checkpoints/acoustic/pretrain/latest.json --score samples/example_score.json --output work/infer/example_native.wav --device cuda --overwrite
 ```
 
 ## 8. 云端独立目录同步（`scripts.sync_cloud`）

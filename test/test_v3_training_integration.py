@@ -1,7 +1,7 @@
 """v3 真训练集成门禁：内部小结构、真实 PCNSF、阶段继承与逐值恢复。
 
 小模型仅为 unittest 内部 dataclass fixture，绝不创建正式小 YAML。缓存、权重和
-报告均写在 artifacts；真实预处理样本只读，不改 v2，也不启动正式长训。
+报告均写在 work；真实预处理样本只读，不改 v2，也不启动正式长训。
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ TABLES = validate_tables({'vocabulary':{'<pad>':0,'test:a':1,'test:b':2,'AP':3,'
     'speakers':{'test_singer':0},'languages':{'test':0}})
 
 
-ROOT = Path('artifacts/v3_gates/training_integration')
+ROOT = Path('work/v3_gates/training_integration')
 
 
 def small_config(output, task='variance'):
@@ -262,13 +262,26 @@ class TrainingIntegrationTests(unittest.TestCase):
         finally:trainer.close()
 
     def test_ema_validation_preserves_training_rng_raw_weights_and_mode(self):
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+        from basics.contract import STATE_SLICES
         c=small_config(self.root/'validation')
+        c.training.tensorboard = True
+        c.training.val_with_vocoder = False
+        c.training.num_valid_plots = 1
         trainer=fixture_trainer(c,self.manifest,engineering=True)
         try:
             trainer.model.train()
             before=deepcopy(trainer.model.state_dict());rng=_capture_rng(trainer.device)
             result=trainer.validate()
             self.assertEqual((result['samples'],result['weights'],result['device']),(1,'ema','cpu'))
+            trainer.writer.flush()
+            events = EventAccumulator(str(trainer.output / 'tensorboard')).Reload()
+            tags = events.Tags()
+            expected = {'duration', 'pitch', 'voicing'} | {'vocal/' + group for group in STATE_SLICES}
+            self.assertEqual(set(tags['images']), {'preview/sample_00/' + name for name in expected})
+            self.assertFalse(tags['audio'])
+            self.assertIn('valid/loss/total', tags['scalars'])
+            self.assertEqual(events.Images('preview/sample_00/pitch')[0].width, 1100)
             tree_equal(self,before,trainer.model.state_dict())
             tree_equal(self,rng,_capture_rng(trainer.device))
             self.assertTrue(trainer.model.training)
@@ -284,7 +297,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             saved=read_checkpoint(self.parent)
             self.assertEqual((trainer.step,trainer.microbatch,trainer.ema_updates),(0,0,0))
             self.assertEqual(trainer.optimizer.state_dict()['chain']['completed_steps'],0)
-            self.assertEqual((c.training.learning_rate,c.training.warmup_steps),(5e-5,400))
+            self.assertEqual((c.training.learning_rate,c.training.warmup_steps),(.00008,4))
             torch.testing.assert_close(trainer.model.speaker.weight[1].cpu(),saved['ema']['speaker.weight'][0],rtol=0,atol=0)
             self.assertEqual(trainer.initialization['added_speakers'],['new_singer'])
             self.assertEqual(trainer.sampler.state_dict()['consumed_batches'],0)
@@ -555,6 +568,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             self.assertNotEqual(digest,file_sha256(latest))
             # 此处只隔离正式384配置构造；验收路径/SHA/真实小VAR加载按正式分支执行。
             trainer.engineering=False
+            trainer.config.training.max_steps = source['step']
             with patch('training.runner.config_from_dict',return_value=deepcopy(self.parent_config)):
                 trainer._load_teacher()
             atomic_json(directory/'accepted.json',{'accepted':True,'sha256':file_sha256(latest)})
@@ -622,7 +636,7 @@ class TrainingIntegrationTests(unittest.TestCase):
         for fields,changes in (({'init_use_ema'},{'init_use_ema':True}),
                                ({'target_speakers'},{'target_speakers':[]}),
                                ({'dataset_stage'},{'dataset_stage':'pretrain'}),
-                               (set(),{'init_checkpoint':'artifacts/different_parent.pt'})):
+                               (set(),{'init_checkpoint':'work/different_parent.pt'})):
             rejected=small_config(self.root/'resume_provenance');configure_stage(rejected,'finetune')
             for name,value in changes.items():setattr(rejected.training,name,value)
             with self.subTest(changes=changes),self.assertRaises(CheckpointError):
@@ -668,7 +682,7 @@ class TrainingIntegrationTests(unittest.TestCase):
 
         def fixture_stage(config,stage,**kwargs):
             # 保留正式 configure_stage 的完整逻辑，只将固定的正式阶段目录重定向
-            # 到当前隔离夹具。测试不得创建/覆盖 artifacts/checkpoints 的正式 run。
+            # 到当前隔离夹具。测试不得创建/覆盖 work/checkpoints 的正式 run。
             result=configure_stage(config,stage,**kwargs)
             result.training.output_dir=(stage_root/stage).as_posix()
             return result
@@ -682,7 +696,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             try:
                 expected_output=(PROJECT_ROOT/stage_root/'finetune').resolve()
                 self.assertEqual(fresh.training.dataset_stage,'finetune')
-                self.assertEqual((fresh.training.learning_rate,fresh.training.warmup_steps),(5e-5,400))
+                self.assertEqual((fresh.training.learning_rate,fresh.training.warmup_steps),(.00008,4))
                 self.assertEqual(resumed.output,expected_output)
                 self.assertEqual(resumed.output,(PROJECT_ROOT/fresh.training.output_dir).resolve())
                 self.assertEqual(resumed.manager.output_dir.resolve(),expected_output)

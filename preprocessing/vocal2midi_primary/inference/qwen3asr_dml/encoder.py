@@ -6,7 +6,7 @@ import numpy as np
 import onnxruntime as ort
 import scipy.signal
 
-from preprocessing.vocal2midi_primary.inference.device_utils import resolve_onnx_providers
+from preprocessing.vocal2midi_primary.inference.device_utils import check_cuda_session, resolve_onnx_providers
 import logging
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,7 @@ class QwenAudioEncoder:
         use_dml: bool = True,
         warmup_sec: float = 5.0,
         verbose: bool = True,
+        device: str | None = None,
     ):
         self.verbose = verbose
 
@@ -128,8 +129,10 @@ class QwenAudioEncoder:
         sess_opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        requested_device = "dml" if use_dml else "cpu"
-        _, providers = resolve_onnx_providers(requested_device, label="Qwen3 Encoder ONNX")
+        requested_device = device or ("dml" if use_dml else "cpu")
+        provider, providers = resolve_onnx_providers(requested_device, label="Qwen3 Encoder ONNX")
+        if provider == "cuda":
+            sess_opts.intra_op_num_threads = 1
 
         if self.verbose:
             logger.info(f"--- [Encoder] Loading split ONNX models (DML: {use_dml}) ---")
@@ -140,11 +143,10 @@ class QwenAudioEncoder:
         self.sess_be = ort.InferenceSession(backend_path, sess_options=sess_opts, providers=providers)
         self.frontend_providers = list(self.sess_fe.get_providers())
         self.backend_providers = list(self.sess_be.get_providers())
-        self.provider_name = (
-            "dml"
-            if self.frontend_providers and self.frontend_providers[0] == "DmlExecutionProvider"
-            else "cpu"
-        )
+        check_cuda_session(self.sess_fe, provider, "Qwen3 前端")
+        check_cuda_session(self.sess_be, provider, "Qwen3 后端")
+        self.provider_name = {"DmlExecutionProvider": "dml", "CUDAExecutionProvider": "cuda"}.get(
+            self.frontend_providers[0], "cpu")
         self.mel_extractor = FastWhisperMel()
 
         try:

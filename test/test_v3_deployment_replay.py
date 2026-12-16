@@ -39,7 +39,7 @@ def replay(task):
     """用真实384d模型在CPU逐输出比较；随机结构结果不代表已训练权重或音质。"""
     before = math_sources()
     # 包目录来自正式交付回执；新合同可独立导出到新目录，不能重放旧<PAD>图。
-    delivery = read_json(PROJECT_ROOT/'artifacts/v3_gates/onnx_production.json')
+    delivery = read_json(PROJECT_ROOT/'work/v3_gates/onnx_production.json')
     directory, manifest, _ = load_package(delivery['models'][task]['package'], task)
     reference = read_json(directory/'torch_reference.json')
     if sha256_file(directory/reference['arrays']) != reference['arrays_sha256']:
@@ -86,7 +86,7 @@ def replay(task):
               'math_sources': before, 'cases': cases, 'seconds': time.perf_counter() - started,
               'device': 'cpu', 'optimizer_updates': 0,
               'scope': 'same_seed_current_source_forward_only; no_quality_or_training_claim'}
-    atomic_json(PROJECT_ROOT/'artifacts/v3_gates'/('source_replay_' + task + '.json'), report)
+    atomic_json(PROJECT_ROOT/'work/v3_gates'/('source_replay_' + task + '.json'), report)
     return report
 
 

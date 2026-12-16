@@ -1,4 +1,4 @@
-"""唯一384d v3导出入口（对齐 v2 声库格式）；只写artifacts，随机结构验收必须显式声明。"""
+"""唯一384d v3导出入口（对齐 v2 声库格式）；成品与验收分开写入，随机结构验收必须显式声明。"""
 from __future__ import annotations
 import argparse
 import json
@@ -15,7 +15,7 @@ def main(argv=None):
     parser.add_argument('--checkpoint',help='项目相对v3检查点路径；导出单组件')
     parser.add_argument('--variance-checkpoint',help='完整suite的VAR检查点')
     parser.add_argument('--acoustic-checkpoint',help='完整suite的ACO检查点')
-    parser.add_argument('--out','--output',dest='output',required=True,help='artifacts内新的相对目录')
+    parser.add_argument('--out','--output',dest='output',required=True,help='正式声库用 artifacts/export/ 下的新目录，验收使用 work/ 子目录')
     parser.add_argument('--steps',type=int,help='图内 flow 细化步数，省略时默认 8')
     parser.add_argument('--include-vocoder',action='store_true',
                         help='单组件 Acoustic 导出时同时生成同级 vocoder/ 目录')
