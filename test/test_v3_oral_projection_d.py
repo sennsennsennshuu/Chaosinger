@@ -415,7 +415,7 @@ class GainDecouplingDTests(unittest.TestCase):
         with torch.device('meta'):
             variance = VarianceSinger(config, 500, 20, 3)
             acoustic = AcousticSinger(config, 500, 20, 3)
-        self.assertEqual(sum(p.numel() for p in variance.parameters()), 588776525)
+        self.assertEqual(sum(p.numel() for p in variance.parameters()), 588780365)
         self.assertEqual(sum(p.numel() for p in acoustic.parameters()), 605877784)
 
     def test_invalid_gain_config_is_rejected(self):

@@ -359,7 +359,7 @@ class ModelContractTests(unittest.TestCase):
 
     def test_official_768_meta_count_independent_ffn4(self):
         counts={}
-        for cls,expected in ((VarianceSinger,588776525),(AcousticSinger,605877784)):
+        for cls,expected in ((VarianceSinger,588780365),(AcousticSinger,605877784)):
             with torch.device('meta'):
                 model=cls(fixture_config(formal=True),500,20,3)
             count=sum(parameter.numel() for parameter in model.parameters())

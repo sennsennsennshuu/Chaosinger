@@ -449,6 +449,8 @@ def _read_manifest_file(path: Path) -> dict:
         raise ValueError('tables.json SHA256 已变化')
     if json.loads(payload) != {'schema_version': 3, **tables}:
         raise ValueError('清单与 tables.json 的完整 ID 表不同')
+    if path.name in ('index_pretrain.json', 'index_finetune.json'):
+        _validate_shared_index(path, document)
     return document
 
 
@@ -508,12 +510,56 @@ def _load_payload(root: Path, entry: Mapping, *, read_part=None, verify=True):
     return arrays
 
 
+def _reader_root(path):
+    """训练只读共享根。写入器仍走 _output_path，不能直接写入共享目录。"""
+    base = path.parent.relative_to(PROJECT_ROOT)
+    if base == Path('data/binary'):
+        if path.name not in ('index_pretrain.json', 'index_finetune.json'):
+            raise ValueError('共享目录只能读取阶段索引')
+        return prepared_cache_path(base, allow_base=True)
+    return _output_path(base)
+
+
+def _reader_lock(root):
+    """共享目录的锁留在 work；旧分目录沿用原有写入器锁和事务恢复。"""
+    if root != PROJECT_ROOT / 'data/binary':
+        return FileLock(str(root / '.writer.lock'))
+    folder = prepared_cache_path('work/data/binary')
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = folder / '.publish.lock'
+    if lock.is_symlink() or lock.is_junction():
+        raise ValueError('共享缓存锁不能含链接')
+    return FileLock(str(lock))
+
+
+def _validate_shared_index(path, doc):
+    """共享存储中的精调索引必须绑定同一批次、同一 ID 表的预训练索引。"""
+    stage = doc['dataset_stage']
+    if path.name != f'index_{stage}.json' or not doc.get('complete'):
+        raise ValueError('共享缓存的索引文件名、封口或阶段不匹配')
+    if (doc.get('registry') != doc['binding'].get('registry')
+            or doc.get('tables_sha256') != doc['binding'].get('tables_sha256')
+            or doc.get('num_frames') != sum(r['num_frames'] for r in doc['items'].values())):
+        raise ValueError('索引来源、词表或帧数不匹配')
+    if stage == 'finetune':
+        parent = (doc.get('registry') or {}).get('parent_tables') or {}
+        source = path.with_name('index_pretrain.json')
+        if (parent.get('manifest') != 'data/binary/index_pretrain.json'
+                or parent.get('tables_file') != 'data/binary/tables.json'
+                or parent.get('tables_sha256') != doc['tables_sha256']
+                or source.is_symlink() or source.is_junction() or not source.is_file()
+                or sha256_file(source) != parent.get('manifest_sha256')):
+            raise ValueError('精调索引与当前预训练索引不属于同一批次')
+    _verify_storage(path.parent, doc, verify_sha=False)
+
+
 def load_manifest(path='artifacts/v3_features/manifest.json', *, verify=True, fixture_binding=None) -> dict:
     """训练端只读 API；默认检查所有样本 SHA 与逐轴未知标签门禁。"""
     manifest_path = input_path(path)
-    root = _output_path(manifest_path.parent.relative_to(PROJECT_ROOT))
-    with FileLock(str(root / '.writer.lock')):
-        recover_transaction(root)
+    root = _reader_root(manifest_path)
+    with _reader_lock(root):
+        if root != PROJECT_ROOT / 'data/binary':
+            recover_transaction(root)
         document = _read_manifest_file(manifest_path)
         _validate_reader_binding(document, fixture_binding)
         if verify:
@@ -534,9 +580,10 @@ def load_manifest(path='artifacts/v3_features/manifest.json', *, verify=True, fi
 def load_item(manifest_path, uid: str, *, fixture_binding=None) -> dict[str, np.ndarray]:
     """训练端安全读回单个样本；不会创建或修改任何特征文件。"""
     path = input_path(manifest_path)
-    root = _output_path(path.parent.relative_to(PROJECT_ROOT))
-    with FileLock(str(root / '.writer.lock')):
-        recover_transaction(root)
+    root = _reader_root(path)
+    with _reader_lock(root):
+        if root != PROJECT_ROOT / 'data/binary':
+            recover_transaction(root)
         document = _read_manifest_file(path)
         _validate_reader_binding(document, fixture_binding)
         arrays = _load_payload(root, document['items'][uid])
@@ -945,7 +992,7 @@ class FrozenFeatureReader:
         self._closed = False
         self.verify_mode = verify_mode
         self.path = input_path(manifest_path)
-        self.root = _output_path(self.path.parent.relative_to(PROJECT_ROOT))
+        self.root = _reader_root(self.path)
         before = _file_identity(self.path)
         document = load_manifest(manifest_path, verify=verify, fixture_binding=fixture_binding)
         if not document.get('complete'):

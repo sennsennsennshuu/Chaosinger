@@ -286,7 +286,10 @@ class VocabularyConsumerTests(unittest.TestCase):
                          {'midi':60,'duration':.05,'phonemes':['BREATH'],'vowel_index':0}]}
             plan = plan_score(score,model,model.config,vocabulary,tables['speakers'],tables['languages'],
                               global_phonemes=tables['global_phonemes'])
-            self.assertEqual(plan.batch['tokens'][0].tolist(),[vocabulary['SP'],vocabulary[resolve_phoneme_key(language,phone)],vocabulary['BREATH'],vocabulary['SP']])
+            self.assertEqual(plan.batch['tokens'][0].tolist(), [vocabulary['SP'], vocabulary['SP'],
+                vocabulary[resolve_phoneme_key(language, phone)], vocabulary['BREATH']])
+            self.assertEqual(plan.metadata['phonemes'], ['SP', 'SP', phone, 'BREATH'])
+            self.assertEqual(plan.batch['mel2ph'][0].unique_consecutive().tolist(), [1, 2, 3, 4])
             self.assertEqual(plan.batch['language_id'].item(),tables['languages'][language])
 
     def test_local_gate_identity_includes_dictionary_content_and_excludes_models(self):

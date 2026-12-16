@@ -1,11 +1,11 @@
-"""原生 v3 两阶段初始化；与完整同阶段断点恢复严格分离。
+"""原生 v3 共用调度，正式训练在数据集边界交接完整状态。
 
-预训练到精调仅复制选定 raw/EMA 网络张量。完整词表、共享策略、词典内容身份
-和语言表严格一致；仅歌手可按名称扩展。优化器、调度、RNG、采样器不继承。
+正式交接要求完整表一致；单独的权重迁移工具仍支持工程夹具和扩展歌手。
 """
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -13,52 +13,93 @@ from pathlib import Path
 import torch
 import yaml
 
-from basics.config import (artifact_path, prepared_cache_path, project_path,
-                           config_from_dict, TrainingConfig, PROJECT_ROOT)
+from basics.config import (training_path, prepared_cache_path,
+                           project_path, config_from_dict, TrainingConfig, PROJECT_ROOT)
 from basics.contract import require_contract
 from basics.phonemes import vocabulary_size, PHONEME_METADATA_FIELDS
 from preprocessing.v3_cache import validate_tables
 from utils.checkpoint import CheckpointError, read_checkpoint, resolve_checkpoint_reference, stable_hash
 
 
-def _prepared_dir_for_stage(config, stage):
-    """仅为官方默认缓存接入 dataset.yaml；显式自定义 prepared_dir 原样优先。
+# 正式 VAR / ACO 共用同一累计步轴。此分界随 _training_identity 验签。
+# 不扩展数据生产方使用的配置结构，保持已冻结的自动标注和二进制缓存可读。
+PRETRAIN_END_STEP = 50_000
 
-    校验发生在修改训练配置之前。这里只读配置，不扫描原始数据、不建目录；
-    --manifest 的更高优先级仍由现有 CLI/runner 处理。
+
+@dataclass(frozen=True)
+class StageWindow:
+    stage_start: int
+    stage_end: int
+
+    @property
+    def stage_updates(self):
+        return self.stage_end - self.stage_start
+
+
+def stage_window(training, *, engineering=False):
+    """以成功更新计数，左开右闭。旧的短单阶段工程夹具保留独立时钟。"""
+    end = training.max_steps
+    if type(end) is not int or end <= 0:
+        raise ValueError('训练累计终点必须为正整数')
+    if engineering and end < PRETRAIN_END_STEP:
+        return StageWindow(0, end)
+    if training.dataset_stage == 'pretrain':
+        return StageWindow(0, min(end, PRETRAIN_END_STEP))
+    if training.dataset_stage != 'finetune' or end <= PRETRAIN_END_STEP:
+        raise ValueError('精调累计终点必须大于预训练分界')
+    return StageWindow(PRETRAIN_END_STEP, end)
+
+
+def final_stage(training):
+    """跨模型的教师与联动验证固定看同一终点，不能随当前数据索引切换。"""
+    return 'finetune' if training.max_steps > PRETRAIN_END_STEP else 'pretrain'
+
+
+def prepared_dir_for_stage(config, stage):
+    """选择缓存目录，正式目录只切换索引，旧目录仍可显式读取。
+
+    在修改配置前校验路径。只有历史默认值需要重定位，用户经 prepared_dir
+    或顶层 binary_data_dir 指定的独立目录始终优先于 dataset.yaml。
     """
     prepared = config.training.prepared_dir
-    prepared_cache_path(prepared, allow_base=True)
-    normalized = Path(prepared.replace('\\', '/')).as_posix()
-    official = {base + suffix for base in ('artifacts/data', 'data/binary')
-                for suffix in ('', '/pretrain', '/finetune')}
-    if normalized not in official:
+    root = prepared_cache_path(prepared, allow_base=True)
+    relative = root.relative_to(PROJECT_ROOT)
+    # 默认路径不能依赖旧目录是否还在磁盘上。显式旧清单通过 --manifest 选择。
+    official = {Path(base) / suffix for base in ('data/binary', 'work/data', 'artifacts/data')
+                for suffix in ('', 'pretrain', 'finetune')}
+    # 工作区指向实际存在的清单时允许显式选择。若只存在一个阶段索引，
+    # 缺少另一阶段应由读取器报错，不能回退到另一个数据集。
+    if relative.is_relative_to('work') and any(
+            (root / name).is_file() for name in ('manifest.json', 'index_pretrain.json', 'index_finetune.json')):
         return prepared
+    if relative not in official:
+        return prepared
+
     document = yaml.safe_load(project_path(config.dataset_config, output=True).read_text(
-        encoding='utf-8-sig')) or {}
+        encoding='utf-8-sig'))
     if not isinstance(document, dict):
         raise ValueError('dataset.yaml 必须是配置映射')
-    base = document.get('binary_data_dir', 'artifacts/data')
+    base = document.get('binary_data_dir', 'data/binary')
     if not isinstance(base, str) or not base.strip():
         raise ValueError('binary_data_dir 必须为非空项目相对缓存路径')
-    prepared_cache_path(base, allow_base=True)
-    selected = (Path(base.replace('\\', '/')) / stage).as_posix()
-    prepared_cache_path(selected)
-    return selected
+    # binary_data_dir 就是索引和两份 data 所在的目录，不再拼接阶段子目录。
+    return prepared_cache_path(base, allow_base=True).relative_to(PROJECT_ROOT).as_posix()
 
 
-def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target_speakers=None):
+def configure_stage(config, stage, *, init_checkpoint=None, use_ema=None, target_speakers=None):
     """就地设置阶段并返回同一 Config；CLI 在 run_training 前调用此明确入口。
 
-    官方默认 output_dir/prepared_dir 随阶段切换；自定义目录优先。此函数不加载
-    模型、不写文件；是否首次初始化由 runner 根据 latest.json 严格决定。
+    默认检查点按阶段分开，特征目录由两个阶段共享。显式自定义目录保留。
+    此函数不加载模型、不写文件，是否首次初始化由 runner 根据 latest.json 决定。
     """
+    if use_ema is None:
+        use_ema = config.training.init_use_ema if config.training.max_steps <= PRETRAIN_END_STEP else False
     if stage not in ('pretrain', 'finetune') or type(use_ema) is not bool:
         raise ValueError('阶段仅允许 pretrain/finetune，use_ema 必须为 bool')
     t = config.training
     old_stage = t.dataset_stage
     if init_checkpoint is not None:
-        artifact_path(init_checkpoint)
+        training_path(init_checkpoint)
     if isinstance(target_speakers, (str, bytes)):
         raise ValueError('target_speakers 必须为歌手列表，不能传单个字符串')
     speakers = list(t.target_speakers if target_speakers is None else target_speakers)
@@ -67,15 +108,14 @@ def configure_stage(config, stage, *, init_checkpoint=None, use_ema=True, target
         raise ValueError('target_speakers 必须为无重复的完整歌手名列表')
     if stage == 'pretrain' and (init_checkpoint is not None or speakers):
         raise ValueError('预训练不接受跨阶段初始化或精调歌手筛选')
-    prepared_dir = _prepared_dir_for_stage(config, stage)
+    prepared_dir = prepared_dir_for_stage(config, stage)
     t.dataset_stage = stage
     t.prepared_dir = prepared_dir
-    t.learning_rate = t.pretrain_learning_rate if stage == 'pretrain' else t.finetune_learning_rate
-    t.warmup_steps = t.pretrain_warmup_steps if stage == 'pretrain' else t.finetune_warmup_steps
+    # learning_rate、warmup_steps 由同一份配置或 overlay 决定，换数据不覆盖它们。
     t.init_checkpoint = init_checkpoint if init_checkpoint is not None else (t.init_checkpoint if stage == old_stage else None)
     t.init_use_ema = use_ema
     t.target_speakers = sorted(speakers)
-    official = f'artifacts/checkpoints/{config.task}'
+    official = f'work/checkpoints/{config.task}'
     if t.output_dir in (official, official + '/pretrain', official + '/finetune'):
         t.output_dir = official + '/' + stage
     return config
@@ -100,7 +140,7 @@ def resolve_resume_provenance(config, resume=None, *, explicit_fields=()):
     if not explicit <= allowed:
         raise ValueError('未知恢复显式字段：' + ','.join(sorted(explicit - allowed)))
     if resume is None:
-        latest = artifact_path(config.training.output_dir) / 'latest.json'
+        latest = training_path(config.training.output_dir) / 'latest.json'
         if not latest.is_file():
             return None, None
         resume = latest.relative_to(PROJECT_ROOT).as_posix()
@@ -121,7 +161,7 @@ def resolve_resume_provenance(config, resume=None, *, explicit_fields=()):
             or len(set(saved['target_speakers'])) != len(saved['target_speakers'])):
         raise CheckpointError('恢复来源的阶段/EMA/歌手字段类型非法')
     if saved['init_checkpoint'] is not None:
-        artifact_path(saved['init_checkpoint'])
+        training_path(saved['init_checkpoint'])
     defaults, current = TrainingConfig(), config.training
     decisions = {}
     for name in sorted(allowed):
@@ -133,17 +173,41 @@ def resolve_resume_provenance(config, resume=None, *, explicit_fields=()):
     if decisions['dataset_stage'] not in ('pretrain', 'finetune'):
         raise CheckpointError('恢复阶段非法')
     if current.dataset_stage != decisions['dataset_stage']:
-        previous_lr, previous_warmup = current.learning_rate, current.warmup_steps
-        stage_lr = current.pretrain_learning_rate if current.dataset_stage == 'pretrain' else current.finetune_learning_rate
-        stage_warmup = current.pretrain_warmup_steps if current.dataset_stage == 'pretrain' else current.finetune_warmup_steps
         configure_stage(config, decisions['dataset_stage'], init_checkpoint=decisions['init_checkpoint'],
             use_ema=decisions['init_use_ema'], target_speakers=decisions['target_speakers'])
-        # 用户自定义的有效 LR/warmup 不因自动推断阶段而被悄悄改回默认。
-        if previous_lr != stage_lr:current.learning_rate = previous_lr
-        if previous_warmup != stage_warmup:current.warmup_steps = previous_warmup
     for name, value in decisions.items():
         setattr(current, name, value)
     return str(resume), payload
+
+
+def dataset_switch(config, payload, path, digest, start):
+    """校验正式 50k 交接。仅数据选择和文件位置可变；不改写父断点或它的来源身份。
+
+    调用方还会按同阶段恢复的标准检查源码、表、冻结教师、优化器槽、EMA 和 RNG。
+    旧采样器属于另一份索引，不能用它的游标去跳过新数据中的句子。
+    """
+    t = config.training
+    parent = payload['config']
+    if (not start or t.dataset_stage != 'finetune' or t.init_use_ema
+            or payload['step'] != start or payload['initialization'] is not None
+            or not isinstance(parent, dict) or payload['config_hash'] != _config_hash(parent)):
+        raise CheckpointError('仅可从预训练分界的完整原始状态继续，不能用 EMA 覆盖训练参数')
+    prior = parent.get('training')
+    if (not isinstance(prior, dict) or prior.get('dataset_stage') != 'pretrain'
+            or prior.get('init_checkpoint') is not None or prior.get('target_speakers') != []):
+        raise CheckpointError('切换数据集的父断点必须是同任务预训练终点')
+    expected = config.to_dict()
+    # 保留完整的网络、优化器、损失、教师、批次及学习率配置比对。
+    for key in ('dataset_stage', 'prepared_dir', 'output_dir', 'init_checkpoint', 'init_use_ema', 'target_speakers'):
+        expected['training'][key] = prior.get(key)
+    if expected != parent or expected['task'] != payload['task']:
+        raise CheckpointError('切换数据集时训练配置不同')
+    return {'schema_version': 3, 'kind': 'dataset_switch', 'source': t.init_checkpoint,
+            'resolved_source': path.relative_to(PROJECT_ROOT).as_posix(), 'source_sha256': digest,
+            'source_config_hash': payload['config_hash'], 'source_identity': payload['source_identity'],
+            'source_data_identity': payload['data_identity'], 'source_step': start,
+            'target_tables_hash': stable_hash(payload['tables']), 'initial_global_step': start,
+            'weights': 'model', 'reset': ['sampler']}
 
 
 def initialize_transfer(model, checkpoint, *, tables, use_ema=True, dry_run=False, engineering=False):
@@ -155,7 +219,7 @@ def initialize_transfer(model, checkpoint, *, tables, use_ema=True, dry_run=Fals
     target_config = model.config
     if target_config.training.dataset_stage != 'finetune':
         raise CheckpointError('权重热启动只用于 finetune 阶段')
-    artifact_path(checkpoint)
+    training_path(checkpoint)
     source_path, source_sha = resolve_checkpoint_reference(checkpoint)
     payload = read_checkpoint(source_path.relative_to(PROJECT_ROOT))
     require_contract(payload.get('state_contract'))
@@ -168,6 +232,10 @@ def initialize_transfer(model, checkpoint, *, tables, use_ema=True, dry_run=Fals
     if (values.get('task') != target_config.task or payload.get('task') != target_config.task
             or values.get('training', {}).get('dataset_stage') != 'pretrain'):
         raise CheckpointError('必须从同任务的 pretrain 初始化 finetune，阶段不能混用 VAR/ACO')
+    # 累计进度必须来自真正的同任务分界断点，不能给任意早期权重平添更新数。
+    start = stage_window(target_config.training, engineering=engineering).stage_start
+    if start and payload['step'] != start:
+        raise CheckpointError('精调父权重步数必须等于预训练分界')
     if values.get('model') != target_config.to_dict()['model'] or values.get('audio') != target_config.audio:
         raise CheckpointError('跨阶段必须保持相同完整模型结构及音频归一化合同')
     # 磁盘检查点和调用方完整表都必须显式保存策略元数据，不能让校验器的默认值
@@ -240,11 +308,12 @@ def initialize_transfer(model, checkpoint, *, tables, use_ema=True, dry_run=Fals
         'new_speaker_initializer': {'kind': 'pretrained_mean_plus_small_noise', 'seed': seed, 'relative_rms': .01},
         'source_tables_hash': stable_hash(source_tables), 'target_tables_hash': stable_hash(target_tables),
         'reset': ['optimizer', 'learning_rate', 'step', 'rng', 'sampler', 'ema_updates'],
-        'initial_step': 0, 'dry_run': dry_run}
+        'initial_step': 0, 'initial_global_step': start, 'dry_run': dry_run}
     if not dry_run:
         # 全部字段已预检，使用模型自己的严格 revision3 加载钩子。
         model.load_state_dict(prepared, strict=True)
     return report
 
 
-__all__ = ['configure_stage', 'resolve_resume_provenance', 'initialize_transfer']
+__all__ = ['stage_window', 'final_stage', 'configure_stage', 'prepared_dir_for_stage',
+           'resolve_resume_provenance', 'dataset_switch', 'initialize_transfer']

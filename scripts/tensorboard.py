@@ -62,7 +62,7 @@ def preview_sample_groups(script: str) -> str:
         raise RuntimeError('不支持当前TensorBoard媒体类别定义，未修改事件')
     # 输入和输出都是新数组/新类别对象；原元信息与run/tag身份不做改写。
     helper = r'''(function(cats){
-      const match=tag=>/^(preview\/sample_\d+)\//.exec(tag);
+      const match=tag=>/^((?:finetune\/)?preview\/sample_\d+)\//.exec(tag);
       const key=item=>item.run+"\u0000"+item.tag;
       const found=cats.find(c=>c.metadata.type===__SEARCH__);
       const wanted=n?new Set((found?found.items:[]).map(key)):null;
@@ -78,7 +78,7 @@ def preview_sample_groups(script: str) -> str:
         });
         if(category.metadata.type===__SEARCH__){
           rows=rows.filter(item=>!match(item.tag));
-        }else if(category.metadata.type===__PREFIX__&&category.name==="preview"){
+        }else if(category.metadata.type===__PREFIX__&&["preview","finetune"].includes(category.name)){
           const groups=new Map();
           const other=[];
           for(const item of rows){
@@ -208,28 +208,36 @@ def step_ordered_scalar_reader(reader):
     return ordered
 
 
-def install_step_ordered_scalar_reader():
-    """只包装本次服务进程的官方读取器，不改安装包或训练事件文件。"""
-    from tensorboard.backend.event_processing import data_provider
+def task_tensorboard(**kwargs):
+    """只包装当前服务的本地读取器，原生累加器继续按各自的阶段处理恢复。"""
+    from tensorboard import program
+    from training.tensorboard_runs import TaskDataProvider
 
-    provider = data_provider.MultiplexerDataProvider
-    provider.read_scalars = step_ordered_scalar_reader(provider.read_scalars)
+    class TaskTensorBoard(program.TensorBoard):
+        def _make_data_provider(self):
+            provider, multiplexer = super()._make_data_provider()
+            # 用户显式选择外部服务或快速读取器时，遵从官方后端的原生布局。
+            if multiplexer is not None:
+                provider = TaskDataProvider(multiplexer, self.flags.logdir or self.flags.logdir_spec)
+                provider.read_scalars = step_ordered_scalar_reader(provider.read_scalars)
+            return provider, multiplexer
+
+    return TaskTensorBoard(**kwargs)
 
 
 def main() -> None:
     """沿用官方命令参数、插件及服务器，仅提供经过守卫的前端资产。"""
     from absl import app
-    from tensorboard import assets, default, main_lib, program
+    from tensorboard import assets, default, main_lib
     from tensorboard.plugins import base_plugin
 
     main_lib.global_init()
-    install_step_ordered_scalar_reader()
     original = assets.get_default_assets_zip_provider()
     if original is None:
         raise RuntimeError('当前环境缺少 TensorBoard 官方前端资产')
     provider, report = selected_run_assets(original)
     print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
-    tensorboard = program.TensorBoard(
+    tensorboard = task_tensorboard(
         plugins=default.get_plugins(), assets_zip_provider=provider,
     )
     try:

@@ -47,6 +47,15 @@ def artifact_path(value: str | Path) -> Path:
     return resolved
 
 
+def training_path(value: str | Path) -> Path:
+    """训练运行目录在 work；兼容工程夹具和只读的旧版权重路径。"""
+    resolved = project_path(value, output=True)
+    root = PROJECT_ROOT / 'work'
+    if resolved != root and resolved.is_relative_to(root):
+        return resolved
+    return artifact_path(value)
+
+
 def prepared_cache_path(value: str | Path, *, allow_base: bool = False) -> Path:
     """仅解析阶段特征缓存；不扩大全局 artifact_path 的生成物权限。
 
@@ -65,11 +74,12 @@ def prepared_cache_path(value: str | Path, *, allow_base: bool = False) -> Path:
     path = PROJECT_ROOT / relative
     artifact_root = PROJECT_ROOT / 'artifacts'
     binary_root = PROJECT_ROOT / 'data' / 'binary'
-    in_artifacts = path != artifact_root and path.is_relative_to(artifact_root)
+    in_artifacts = any(path != base and path.is_relative_to(base)
+                       for base in (artifact_root, PROJECT_ROOT / 'work'))
     binary_parts = path.relative_to(binary_root).parts if path.is_relative_to(binary_root) else ()
     in_binary_stage = bool(binary_parts) and binary_parts[0] in ('pretrain', 'finetune')
     if not (in_artifacts or in_binary_stage or (allow_base and path == binary_root)):
-        raise ValueError('特征缓存必须位于 artifacts 独立子目录或 data/binary/<pretrain|finetune>')
+        raise ValueError('特征缓存必须位于 work、旧 artifacts 独立子目录或 data/binary/<pretrain|finetune>')
     current = PROJECT_ROOT
     for part in path.relative_to(PROJECT_ROOT).parts:
         current = current / part
@@ -159,7 +169,7 @@ class LossConfig:
 
 @dataclass
 class TrainingConfig:
-    """训练执行参数；LR 时钟与 max_steps 独立，所有可写目录均属于 artifacts。"""
+    """训练执行参数；LR 时钟与 max_steps 独立，过程目录位于 work。"""
     seed: int = 20261208
     device: str = 'cuda'
     precision: str = 'bf16'
@@ -225,7 +235,7 @@ class TrainingConfig:
     compile: bool = False
     compile_mode: str = 'default'
     float32_matmul_precision: str = 'high'
-    output_dir: str = 'artifacts/checkpoints/variance'
+    output_dir: str = 'work/checkpoints/variance'
     prepared_dir: str = 'artifacts/data'
     variance_checkpoint: str | None = None
     acoustic_condition_mode: str = 'online'
@@ -523,7 +533,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     if not 1. <= t.dynamic_range_oversample_max <= 2.:
         raise ValueError('H 动态采样倍率须在[1,2]，禁止超过2倍')
     if t.validation_acoustic_checkpoint is not None:
-        artifact_path(t.validation_acoustic_checkpoint)
+        training_path(t.validation_acoustic_checkpoint)
     for name, value in asdict(loss).items():
         if name not in ('waveform_gradient_mode', 'waveform_stft_sizes') and value < 0:
             raise ValueError(f'loss.{name} 必须为非负数')
@@ -617,7 +627,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     for name in ('init_checkpoint', 'variance_checkpoint'):
         value = getattr(t, name)
         if value is not None:
-            artifact_path(value)
+            training_path(value)
     if t.dataset_stage not in ('pretrain', 'finetune'):
         raise ValueError('dataset_stage 仅支持 pretrain/finetune，与任务 VAR/ACO 独立')
     if t.init_checkpoint and t.dataset_stage != 'finetune':
@@ -646,7 +656,7 @@ def config_from_dict(values: dict[str, Any]) -> Config:
     for value in (config.vocoder_checkpoint, config.pitch_checkpoint, analysis.analyzer_model,
                   analysis.analyzer_metadata, analysis.pitch_model, analysis.pitch_metadata, analysis.vr_checkpoint):
         project_path(value)
-    artifact_path(t.output_dir)
+    training_path(t.output_dir)
     prepared_cache_path(t.prepared_dir, allow_base=True)
     return config
 

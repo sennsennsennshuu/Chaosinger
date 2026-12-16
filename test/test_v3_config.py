@@ -231,13 +231,19 @@ class V3ConfigTests(unittest.TestCase):
                          ('full_label', ['pretrain', 'finetune'], 'standard'))
 
         policy = current['_phoneme_policy']
-        self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan'})
+        self.assertEqual(set(policy['dictionaries']), {'zh', 'ja', 'en', 'ko', 'nan', 'yue'})
         self.assertEqual(policy['global_phonemes'], ['AP', 'EP', 'GS', 'SP', 'VF'])
-        self.assertEqual(len(policy['merged_phoneme_groups']), 4)
+        self.assertEqual(len(policy['merged_phoneme_groups']), 8)
         self.assertEqual({frozenset(group) for group in policy['merged_phoneme_groups']},
                          {frozenset(group) for group in (
-                             ('zh:i', 'ja:i', 'en:iy', 'nan:i'), ('zh:ai', 'en:ay'),
-                             ('zh:s', 'ja:s', 'en:s', 'nan:s'), ('zh:m', 'ja:m', 'en:m', 'nan:m'))})
+                             ('zh:i', 'ja:i', 'en:iy', 'nan:i', 'yue:i', 'ko:i'),
+                             ('zh:ai', 'en:ay'),
+                             ('zh:s', 'ja:s', 'en:s', 'nan:s', 'yue:s'),
+                             ('zh:m', 'ja:m', 'en:m', 'nan:m', 'yue:m', 'ko:m'),
+                             ('zh:f', 'en:f', 'yue:f'),
+                             ('zh:n', 'en:n', 'nan:n', 'yue:n', 'ko:n'),
+                             ('zh:l', 'nan:l', 'yue:l'),
+                             ('zh:w', 'en:w', 'yue:w', 'ko:w'))})
         self.assertEqual(current['quality_tiers'],
                          {'pretrain': ['high', 'standard'], 'finetune': ['high', 'standard']})
         self.assertEqual(current['stage_label_modes'],
@@ -347,7 +353,7 @@ class V3ConfigTests(unittest.TestCase):
             configure_stage(c,'finetune',init_checkpoint='artifacts/parent/latest.json',target_speakers=['singer_b','singer_a'])
             self.assertEqual((c.task,c.training.dataset_stage,c.training.learning_rate,c.training.warmup_steps),
                              (task,'finetune',3e-5,500))
-            self.assertEqual(c.training.output_dir,'artifacts/checkpoints/'+task+'/finetune')
+            self.assertEqual(c.training.output_dir,'work/checkpoints/'+task+'/finetune')
             self.assertEqual(c.training.target_speakers,['singer_a','singer_b'])
             self.assertEqual(config_from_dict(c.to_dict()).to_dict(),c.to_dict())
 

@@ -298,7 +298,7 @@ class ProductionStructureTests(unittest.TestCase):
 
     def test_unique_768_independent_layers_exact_meta_counts(self):
         """meta只核对真实最终结构/别名，不把该检查冒充GPU前后向或大文件导出。"""
-        for task,cls,expected in (('variance',VarianceSinger,588776525),('acoustic',AcousticSinger,605877784)):
+        for task,cls,expected in (('variance',VarianceSinger,588780365),('acoustic',AcousticSinger,605877784)):
             config=load_config(f'configs/{task}.yaml')
             with torch.device('meta'):
                 model=cls(config,500,20,3)

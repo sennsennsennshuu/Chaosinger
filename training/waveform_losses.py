@@ -4,9 +4,20 @@
 清辅音不参与有声谐波目标，避免以降噪指标吞掉真实气口。所有计算保留VJP。
 """
 from __future__ import annotations
+from contextvars import ContextVar
 from functools import lru_cache
 import torch
 from torch.nn import functional as F
+
+# CUDA 图捕获期间不能读取主机标量。仅在构造训练专用图时收集校验结果，
+# 每次重放后按原调用顺序在返回损失前检查。其他线程与普通入口仍立即抛错。
+_capture_finite = ContextVar('aco_waveform_finite', default=None)
+
+
+def _require_finite(is_target):
+    if is_target:
+        raise ValueError('有效有声 GT 波形含 NaN/Inf，禁止填零伪造有限目标')
+    raise FloatingPointError('有效有声预测/观测波形含 NaN/Inf，禁止关闭监督')
 
 
 def macro_envelopes(waveform, subhop=128):
@@ -97,10 +108,12 @@ def _harmonic_context(waveform, f0, voiced, frame_mask, sample_rate, hop, *, is_
     if any(value.device != waveform.device for value in (f0, voiced, frame_mask)):
         raise ValueError('波形、F0 与掩码必须位于同一设备')
     declared = (voiced & frame_mask).repeat_interleave(hop, 1)
-    if not torch.isfinite(torch.where(declared, waveform.detach(), 0.)).all():
-        if is_target:
-            raise ValueError('有效有声 GT 波形含 NaN/Inf，禁止填零伪造有限目标')
-        raise FloatingPointError('有效有声预测/观测波形含 NaN/Inf，禁止关闭监督')
+    finite = torch.isfinite(torch.where(declared, waveform.detach(), 0.)).all()
+    checks = _capture_finite.get()
+    if checks is not None:
+        checks.append((is_target, finite))
+    elif not finite:
+        _require_finite(is_target)
     # 与现有声码器的 40 Hz 下限一致；超出频谱可辨识范围的标签也不外推。
     label = f0.detach().to(dtype=torch.float64 if waveform.dtype == torch.float64 else torch.float32)
     active = voiced & frame_mask & torch.isfinite(label) & (label >= 40) & (label < sample_rate / 2)
@@ -258,7 +271,8 @@ def _band_mean(values, selected):
 
 def _spectral_statistics(spectrum, fundamental, support, sample_rate, size):
     """共用谱统计，输出未作共振峰校正的声学代理，不冒认生理接触商。"""
-    db = 20 / torch.log(torch.tensor(10., device=spectrum.device, dtype=spectrum.dtype))
+    # 直接在设备上填常数，避免录图时发生从主机标量到 CUDA 的同步拷贝。
+    db = 20 / torch.log(spectrum.new_full((), 10.))
     first_two = fundamental[..., None] * torch.arange(1, 3, device=spectrum.device)
     h1, h2 = _peak_amplitudes(spectrum, first_two, fundamental, sample_rate, size).unbind(-1)
     frequency = torch.arange(spectrum.shape[-1], device=spectrum.device) * (sample_rate / size)
@@ -339,6 +353,43 @@ def glottal_tilt_loss(predicted, target, f0, voiced, frame_mask, *, sample_rate=
 def interharmonic_valley_loss(predicted, target, f0, voiced, frame_mask, *, sample_rate=44100, hop=512):
     """双带等权，只惩罚超出 GT 的谷底；GT PVR 决定 .25–1 的软门控。"""
     return _spectral_pair_losses(predicted, target, f0, voiced, frame_mask, sample_rate, hop)[1]
+
+
+def relative_waveform_level(predicted, target, frame_mask, *, sample_rate=44100, hop=512):
+    """比较真实录音与生成音频的短时响度、中高频能量及其相邻变化。
+
+    直接使用已有声码器中心窗。按完整帧独立做 FFT，缺口和只读前文不参与
+    任何频谱或差分；不按清浊筛掉字头。静音只惩罚多余能量，不要求复刻底噪。
+    """
+    if (frame_mask.dtype != torch.bool or frame_mask.ndim != 2 or predicted.shape != target.shape
+            or predicted.shape != (frame_mask.shape[0], frame_mask.shape[1] * hop)):
+        raise ValueError('相对响度要求波形严格对齐 bool [B,T] 有效帧')
+    predicted, target = _paired_audio(predicted, target)
+    window = _hann_window(hop, predicted.device, predicted.dtype)
+    # 在正式 44.1 kHz / 512 上为 [12,70) 与 [70,210)，不跨帧填补标签。
+    low, mid, top = (round(hz * hop / sample_rate) for hz in (1000, 6000, 18100))
+
+    def powers(wave):
+        blocks = torch.where(frame_mask[..., None], wave.unflatten(1, (-1, hop)), 0.)
+        spec = torch.fft.rfft(blocks * window).abs().square() / hop**2
+        return torch.stack((blocks.square().mean(-1), spec[..., mid:top].sum(-1),
+                            spec[..., low:mid].sum(-1)), -1)
+
+    x, y = powers(predicted), powers(target)
+    # 自然对数幅度差，约 2.17 dB 内用平滑二次区间。功率底限避免静音处无穷大。
+    error = .5 * (torch.log(x + 1.e-8) - torch.log(y + 1.e-8))
+    heard = frame_mask & (y[..., 0] > 1.e-6)
+    known = heard[..., None] & (y > 1.e-8)
+
+    def robust(z, mask):
+        penalty = F.smooth_l1_loss(z, torch.zeros_like(z), beta=.25, reduction='none')
+        return weighted_mean(penalty, mask)
+
+    level = robust(error[..., 0], heard)
+    spectrum = robust(error[..., 1:], known[..., 1:])
+    change = robust(error.diff(dim=1), known[:, 1:] & known[:, :-1])
+    quiet = robust(error[..., 0].relu(), frame_mask & ~heard)
+    return level + .5 * spectrum + .3 * change + .20 * quiet
 
 
 def waveform_objectives(predicted,target,f0,voiced,frame_mask,*,sample_rate=44100,hop=512):

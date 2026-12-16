@@ -193,16 +193,24 @@ class TestV3PhonemeDictionaryAndCache(unittest.TestCase):
 
     def test_real_dictionary_columns_and_core_shared_policy(self):
         inventories = load_dictionary_phonemes()
-        self.assertEqual({k: len(v) for k, v in inventories.items()}, {'zh': 62, 'ja': 38, 'en': 51, 'ko': 38, 'nan': 57})
+        self.assertEqual({k: len(v) for k, v in inventories.items()},
+                         {'zh': 62, 'ja': 38, 'en': 51, 'ko': 38, 'nan': 57, 'yue': 73})
         self.assertNotIn('ka', inventories['ja'])
         self.assertIn('k', inventories['ja'])
         self.assertIn('N', inventories['ja'])
         config = yaml.safe_load(Path('configs/dataset.yaml').read_text(encoding='utf-8'))
         policy = normalize_phoneme_policy(config)
         vocabulary = build_vocabulary(policy['phonemes_by_language'], policy['global_phonemes'], policy['merged_phoneme_groups'])
-        self.assertEqual(len(vocabulary), 250)
-        self.assertEqual(vocabulary_size(vocabulary), 240)
-        self.assertEqual(len(policy['merged_phoneme_groups']), 4)
+        self.assertEqual(config['dictionaries']['yue'], 'dictionaries/dictionary-yue.txt')
+        self.assertEqual(len(vocabulary), 323)
+        self.assertEqual(vocabulary_size(vocabulary), 297)
+        self.assertEqual(len(policy['merged_phoneme_groups']), 8)
+        for group in policy['merged_phoneme_groups']:
+            self.assertEqual(len({vocabulary[key] for key in group}), 1, group)
+        # 韩语收音、松紧音和粤语长短韵母不能因拼写相近而共享 ID。
+        for keys in [('ko:m', 'ko:M'), ('ko:n', 'ko:N'), ('ko:L', 'zh:l'),
+                     ('ko:s', 'ko:ss', 'zh:s'), ('yue:ai', 'yue:aai', 'zh:ai')]:
+            self.assertEqual(len({vocabulary[key] for key in keys}), len(keys), keys)
         self.assertEqual(vocabulary['zh:i'], vocabulary['en:iy'])
         self.assertEqual(vocabulary['zh:ai'], vocabulary['en:ay'])
         self.assertEqual(vocabulary['zh:s'], vocabulary['ja:s'])

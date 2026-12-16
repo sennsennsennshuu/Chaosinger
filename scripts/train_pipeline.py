@@ -1,4 +1,4 @@
-"""显式选择学习阶段与任务：各阶段均先VAR验收，再绑定该VAR训练ACO。"""
+"""显式选择学习阶段与任务：先验收最终VAR，ACO两段绑定同一教师。"""
 import argparse
 from scripts.train import main as train_main
 
@@ -16,7 +16,7 @@ def main(argv=None):
     parser.add_argument('--dry-run',action='store_true')
     args=parser.parse_args(argv)
     if args.task=='acoustic' and not args.variance_checkpoint:
-        parser.error('ACO任务必须显式绑定该阶段已经验收的VAR权重')
+        parser.error('ACO任务必须显式绑定已经验收的最终VAR权重（两个阶段共用）')
     if args.resume and args.init_checkpoint:
         parser.error('resume和init-checkpoint分别属于续训和跨阶段，不能同时指定')
     command=['--config','configs/'+args.task+'.yaml','--stage',args.stage]

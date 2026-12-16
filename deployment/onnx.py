@@ -148,6 +148,7 @@ def _example(model, *, batch_size=1, frames=9, tokens=3, seed=19):
         'speaker_id': torch.arange(batch) % model.speaker.num_embeddings,
         'language_id': torch.arange(batch) % model.language.num_embeddings,
         'speaker_strength': torch.linspace(.3, 1., batch),
+        'duration_score': torch.tensor([1., 1., .24, 64., 0.]).expand(batch, count, -1).clone(),
         'token_note_midi': torch.full((batch, count), 60.),
         'token_note_rest': torch.zeros(batch, count, dtype=torch.bool),
         'mel2ph': index * mask, 'frame_mask': mask,
@@ -180,7 +181,7 @@ def _vocoder_example(graph, audio, *, batch_size=1, frames=7, seed=51):
 
 def _dynamic_axes(module, example):
     axes = {}
-    token_fields = {'tokens', 'token_note_midi', 'token_note_rest'}
+    token_fields = {'tokens', 'token_note_midi', 'token_note_rest', 'duration_score'}
     for name in module.input_names:
         axes[name] = {0: 'batch'}
         if example[name].ndim > 1:

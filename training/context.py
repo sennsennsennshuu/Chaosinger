@@ -16,7 +16,7 @@ from utils.checkpoint import stable_hash
 
 
 TOKEN_FIELDS = frozenset(('tokens', 'token_durations', 'token_mask',
-                          'loss_token_mask', 'token_note_midi', 'token_note_rest'))
+                          'loss_token_mask', 'token_note_midi', 'token_note_rest', 'duration_score'))
 
 
 def loss_frame_mask(batch):
@@ -196,6 +196,9 @@ def prepend_context(target, previous, *, frames, sp_frames, sp_token_id, hop_siz
                 fill = (sp_token_id if name == 'tokens' else sp_frames if name == 'token_durations'
                         else True if name in ('token_mask', 'token_note_rest') else 0)
                 gap = value.new_full((1, *value.shape[1:]), fill)
+                if name == 'duration_score':
+                    # 前文与目标之间的静音是独立组，只作上下文，永不参与比例监督。
+                    gap[0] = value.new_tensor([1., 1., sp_frames * hop_size / sample_rate, 0., 1.])
                 result[name] = torch.cat((before, gap, value))
             else:
                 result[name] = torch.cat((before, value))

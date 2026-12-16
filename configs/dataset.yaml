@@ -7,12 +7,17 @@ dictionaries:
   en: dictionaries/dictionary-en.txt
   ko: dictionaries/dictionary-ko.txt
   nan: dictionaries/dictionary-zh-nan-tw.txt
+  yue: dictionaries/dictionary-yue.txt
 global_phonemes: [AP, SP, EP, GS, VF]
 merged_phoneme_groups:
-  - [zh/i, ja/i, en/iy, nan/i]
+  - [zh/i, ja/i, en/iy, nan/i, yue/i, ko/i]
   - [zh/ai, en/ay]
-  - [zh/s, ja/s, en/s, nan/s]
-  - [zh/m, ja/m, en/m, nan/m]
+  - [zh/s, ja/s, en/s, nan/s, yue/s]
+  - [zh/m, ja/m, en/m, nan/m, yue/m, ko/m]
+  - [zh/f, en/f, yue/f]
+  - [zh/n, en/n, nan/n, yue/n, ko/n]
+  - [zh/l, nan/l, yue/l]
+  - [zh/w, en/w, yue/w, ko/w]
 
 data_roots:
   full_label: data/full_label

@@ -54,7 +54,7 @@ def validate_production_vocabulary_package(package, task):
     required = {'config.yaml'} if task == 'vocoder' else {'phonemes.json', 'phonemes.meta.json', 'tables.json', 'config.yaml', 'base.emb'}
     if not required <= manifest['files'].keys():
         raise RuntimeError('正式门禁缺少被SHA覆盖的音素配套元数据')
-    expected_count = {'variance': 588776525, 'acoustic': 605877784}.get(task)
+    expected_count = {'variance': 588780365, 'acoustic': 605877784}.get(task)
     if expected_count is not None and manifest.get('parameter_count') != expected_count:
         raise RuntimeError('正式模型参数量不等于768d全独立FFN4参考计数')
     return directory, manifest

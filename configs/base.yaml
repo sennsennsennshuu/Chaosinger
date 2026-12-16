@@ -1,6 +1,6 @@
 # 唯一正式 768d，全层独立 FFN4；任务入口仅 variance/acoustic。
-# 基准 vocab=500/speakers=20/languages=3：VAR 588,776,525，ACO 605,877,784，总 1,194,654,309。
-# 原始数据和冻结声码器只读，所有新缓存、检查点和导出统一写入 artifacts。
+# 基准 vocab=500/speakers=20/languages=3：VAR 588,780,365，ACO 605,877,784，总 1,194,658,149。
+# 原始数据和冻结声码器只读，训练过程文件写入 work，正式终点权重写入 artifacts/weights。
 schema_version: 3
 dataset_config: configs/dataset.yaml
 
@@ -71,7 +71,7 @@ loss:
   flow_endpoint_warmup_steps: 6000
 
 training:
-  # H：预训练长句高动态补偿默认关闭，上限2倍；精调始终不启用。
+  # H：两个训练索引使用相同的长句高动态采样规则，默认关闭，上限 2 倍。
   dynamic_range_oversample: false
   dynamic_range_oversample_max: 2.0
   # VAR 可选接入验收过的同阶段 ACO 才能获得预测波形物理指标。
@@ -99,14 +99,15 @@ training:
   oral_gain_max_db: 3.0
   pretrain_learning_rate: 0.00008
   pretrain_warmup_steps: 4000
-  finetune_learning_rate: 0.00003
-  finetune_warmup_steps: 500
+  finetune_learning_rate: 0.00008
+  finetune_warmup_steps: 4000
   init_checkpoint: null
-  init_use_ema: true
+  init_use_ema: false
   target_speakers: []
   # 唯一云端规格：5090 32GB起步；无本机8GB微批兼容档。
   max_batch_frames: 6000
   max_batch_size: 6
+  # scripts.train_var 开启紧凑 VAR；普通 scripts.train 保持常规前向。0 可关闭后台读取。
   num_workers: 4
   validation_device: cuda
   teacher_device: cuda
@@ -114,7 +115,10 @@ training:
   gpu_prefetch: false
   learning_rate: 0.00008
   warmup_steps: 4000
-  max_steps: 100000
+  # VAR、ACO 各走一条 0→80k 的连续曲线。50k 只换数据索引和采样器，
+  # 接续原模型、优化器、EMA 与随机流；不把 EMA 覆写到正在学习的参数。
+  # 分界由 training/transfer.py 的 PRETRAIN_END_STEP 固定，在训练源码身份中验签。
+  max_steps: 80000
   precision: bf16
   # 20k 前沿固定 100k 参考缓降，此后每 5k 乘 0.8；延长终点不重排 LR。
   lr_scheduler: warmup_step
@@ -126,8 +130,9 @@ training:
   optimizer_cls: modules.optimizer.muon.Muon_AdamW
   muon_args: {weight_decay: 0.1, momentum: 0.95, nesterov: true, ns_steps: 5}
   adamw_args: {weight_decay: 0.0, fused: true}
-  prepared_dir: artifacts/data
-  output_dir: artifacts/checkpoints/variance/pretrain
+  # 与 dataset.yaml 共用缓存目录，按训练阶段读取对应索引。
+  prepared_dir: data/binary
+  output_dir: work/checkpoints/variance/pretrain
   # 永久点与最近提交取并集，重叠点只保存同一份文件。
   permanent_ckpt_start: 10000
   permanent_ckpt_interval: 10000

@@ -29,6 +29,61 @@ def example(config,device='cpu',frames=48):
 
 
 class CoupledEndpointTests(unittest.TestCase):
+    def test_real_pcnsf_supervised_wave_ignores_invalid_hole_content_and_uses_full_phase(self):
+        """固定模型条件，只改变无效孔洞的 GT，真实监督波形与各项损失逐值不变。"""
+        from modules.neural.acoustic_waveform import render_acoustic_waveform
+
+        from unittest.mock import patch
+        from training.waveform_training import audio_visible_mask, choose_windows, window_context
+        config = Config(task='acoustic')
+        config.training.waveform_samples = config.training.flow_endpoint_samples = 2
+        config.loss.waveform_start_step = config.loss.flow_endpoint_start_step = 0
+        config.loss.waveform_warmup_steps = config.loss.flow_endpoint_warmup_steps = 1
+        config.model.hidden_size, config.model.num_heads = 16, 2
+        config.model.encoder_layers = config.model.state_layers = 1
+        config.model.phonator_layers = config.model.flow_layers = 1
+        config.model.dropout = config.model.drop_path_rate = 0.
+        model = AcousticSinger(config, 8, 1, 1).cpu().eval()
+        vocoder = FrozenVocoder(Path(config.vocoder_checkpoint)).cpu()
+        batch = example(config, frames=240)
+        batch['audio_frame_mask'] = batch['frame_mask'].clone()
+        batch['audio_frame_mask'][:, 96:104] = False
+        visible = audio_visible_mask(batch)
+        waves, phases = [], []
+        with torch.no_grad():
+            output = model(batch)
+        # G：完整 frame_mask 下，孔洞位置的模型条件仍可通过全句 ODE 影响有效帧。
+        # 零泄漏断言只针对未监督 GT；两路复用同一 output，不篡改模型生成的条件。
+        changed_batch = {name: value.clone() for name, value in batch.items()}
+        changed_batch['mel'][:, 96:104] = 27.
+        changed_batch['waveform'][:, 96 * 512:104 * 512] = 9.
+        changed_batch['state_target'][:, 96:104] = -.8
+        plan = choose_windows(visible, config, 9, samples=2, sample_sequence=4,
+            phrase_mask=batch['frame_mask'])
+        self.assertEqual(len(plan), 1)
+        _, start, end = plan[0]
+        first, last = window_context(visible[0], start, end)
+        expected_phase = vocoder.generator.source_phase(output['f0'].float())[:, :,
+            first * vocoder.generator.upp:last * vocoder.generator.upp]
+
+        def render(*args, **kwargs):
+            self.assertTrue(args[6].all())
+            self.assertEqual(kwargs['phase'].dtype, torch.float64)
+            torch.testing.assert_close(kwargs['phase'], expected_phase, atol=0, rtol=0)
+            audio = render_acoustic_waveform(*args, **kwargs)
+            waves.append(audio[:, (start - first) * 512:(end - first) * 512].clone())
+            phases.append(kwargs['phase'].clone())
+            return audio
+
+        with torch.no_grad(), patch('training.waveform_training.render_acoustic_waveform', side_effect=render):
+            original = coupled_waveform_objectives(model, output, batch, config, vocoder, 9, sample_sequence=4)
+            changed = coupled_waveform_objectives(model, output, changed_batch, config, vocoder, 9, sample_sequence=4)
+        self.assertEqual(len(waves), 2)
+        torch.testing.assert_close(waves[0], waves[1], atol=0, rtol=0)
+        torch.testing.assert_close(phases[0], phases[1], atol=0, rtol=0)
+        for name in original:
+            torch.testing.assert_close(original[name], changed[name], atol=0, rtol=0)
+
     def test_window_is_valid_deterministic_and_within_spec(self):
         config=Config();batch=example(config,frames=95)
         batch['frame_mask'][:,45:48]=False

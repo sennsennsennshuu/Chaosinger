@@ -233,7 +233,7 @@ class V3OptimizerTests(unittest.TestCase):
                 self.assertEqual(report['trainable_tensors'], report['muon']['tensor_count'] + report['adamw']['tensor_count'])
                 self.assertTrue(all(parameter.device.type == 'meta' for parameter in model.parameters()))
                 # 唯一全层独立 FFN4 结构的精确基准。
-                expected_count = {'variance': 588776525, 'acoustic': 605877784}[filename]
+                expected_count = {'variance': 588780365, 'acoustic': 605877784}[filename]
                 self.assertEqual(report['trainable_parameters'], expected_count)
                 from modules.neural.blocks import SequenceBlock
                 blocks = [module for module in model.modules() if isinstance(module, SequenceBlock)]

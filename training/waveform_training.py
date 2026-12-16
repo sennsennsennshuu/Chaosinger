@@ -15,7 +15,8 @@ from basics.contract import STATE_INDEX, decode_state
 from modules.neural.acoustic_waveform import render_acoustic_waveform
 from training.physical_objective import ramp
 from training.context import loss_frame_mask
-from training.waveform_losses import waveform_objectives, weighted_mean
+from training.waveform_losses import relative_waveform_level, waveform_objectives, weighted_mean
+from training.aco_quality import endpoint_detail, paired_texture
 
 
 def _runs(mask):
@@ -97,8 +98,14 @@ def choose_windows(frame_mask, config, step, *, samples, rank=0, sample_sequence
     rows = frame_mask.detach().cpu()
     if phrase_mask is not None and (rows & ~phrase_mask.detach().cpu()).any():
         raise ValueError('有效音频不能越出原始乐句或覆盖其内部孔洞')
-    candidates = [(index, first, last) for index, row in enumerate(rows.tolist())
-        for first, last in _runs(row) if last - first >= minimum]
+    # 只转换布尔跳变的下标；保留 v3 的逐句、句内从左到右抽窗顺序。
+    import numpy as np
+    padded = np.pad(rows.numpy(), ((0, 0), (1, 1)))
+    candidates = []
+    for index, edges in enumerate(padded[:, 1:] != padded[:, :-1]):
+        bounds = np.flatnonzero(edges).tolist()
+        candidates.extend((index, first, last) for first, last in zip(bounds[::2], bounds[1::2])
+                          if last - first >= minimum)
     if not candidates:
         raise NoWaveformWindowError('当前批次没有0.5s连续有效波形窗；不能静默跳过coupled监督')
     generator = torch.Generator().manual_seed(
@@ -212,7 +219,7 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
         output['_validation_endpoints'] = {index: endpoints[position:position + 1, :frames].detach()
             for position, (index, _, _) in enumerate(plan) for frames in [lengths[position]]}
 
-    endpoint_losses, waveform_losses = [], {}
+    endpoint_losses, detail_losses, waveform_losses = [], [], {}
     for position, ((index, start, end), frames, generator) in enumerate(zip(plan, lengths, generators)):
         def row(value):
             # 每句损失仍按原始时轴计算，不把补齐帧计入分母或声码器上下文。
@@ -224,6 +231,13 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
         if endpoint_enabled and position < flow_samples:
             target = torch.where(supervised[..., None], row(batch['mel']), endpoint_mel.detach())
             endpoint_losses.append(weighted_mean((endpoint_mel - target).abs(), supervised))
+            # 两个数据集使用完全相同的八步边缘目标，验证仍按原口径独立计分。
+            if not collect_endpoints and getattr(model, 'training', False):
+                # 同一次真实八步生成同时检验边缘方向与局部起伏，避免仅用逐点
+                # 误差奖励平滑。验证只保留原计分，训练不再额外运行一次积分。
+                detail = endpoint_detail(endpoint_mel, target, supervised)
+                texture = paired_texture(endpoint_mel, target, supervised, endpoint=True)
+                detail_losses.append(detail + texture)
         if not wave_enabled or position >= wave_samples:
             continue
         # 声码器额外读取左右 32 帧上下文，只有中心的连续有效窗参与波形监督。
@@ -246,10 +260,18 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
             hop = config.audio['hop_size']
             audio = audio[:, (start - first) * hop:(end - first) * hop]
             target = batch['waveform'][index:index + 1, start * hop:end * hop].float()
-            losses = waveform_objectives(audio, target,
+            # 紧凑单卡 ACO 可复用固定短窗图；验证、普通训练和未安装图的实例仍用原函数。
+            objective = (waveform_objectives if collect_endpoints else
+                         getattr(vocoder, '_aco_waveform_objectives', waveform_objectives))
+            losses = objective(audio, target,
                 batch['f0'][index:index + 1, start:end], batch['voiced'][index:index + 1, start:end],
                 visible_mask[index:index + 1, start:end],
                 sample_rate=config.audio['sample_rate'], hop=hop)
+            if not collect_endpoints and getattr(model, 'training', False):
+                # 与八步终点共用同一条音频和有效中心窗；保留历史验证指标定义。
+                losses['wave_level'] = relative_waveform_level(
+                    audio, target, visible_mask[index:index + 1, start:end],
+                    sample_rate=config.audio['sample_rate'], hop=hop)
             # 接触商只使用当前句且有真实音频支持的逐轴权重，内部孔洞不补监督。
             physical = decode_state(batch['state_target'][index:index + 1, first:last])
             cq = physical['egg_contact_quotient']
@@ -261,7 +283,10 @@ def _local_coupled_objectives(model, output, batch, config, vocoder, step, *, ra
     terms = {}
     if endpoint_losses:
         terms['flow_endpoint'] = torch.stack(endpoint_losses).mean() * config.loss.flow_endpoint * endpoint_ratio
-    scales = {'wave_stft': config.loss.waveform_stft, 'wave_valley': config.loss.inter_harmonic_valley,
+        if detail_losses:
+            # 与原八步终点共用选句和渐入系数，附加项只取其权重的五分之一。
+            terms['flow_detail'] = torch.stack(detail_losses).mean() * (.2 * config.loss.flow_endpoint * endpoint_ratio)
+    scales = {'wave_level': .55, 'wave_stft': config.loss.waveform_stft, 'wave_valley': config.loss.inter_harmonic_valley,
         'wave_macro': config.loss.waveform_macro, 'wave_macro_delta': config.loss.waveform_macro_difference,
         'wave_hf_mod': config.loss.glottal_modulation,
         'lf_cycle_coherence': config.loss.lf_cycle_coherence, 'glottal_tilt': config.loss.glottal_tilt}
@@ -299,8 +324,8 @@ def coupled_waveform_objectives(model, output, batch, config, vocoder, step, *, 
             torch.distributed.all_gather_object(messages, None if error is None else str(error))
             raise ValueError(f'coupled 本地目标分布式失败：{messages}') from error
         world = torch.distributed.get_world_size()
-        terms = {name: value * (world * (flow_count if name == 'flow_endpoint' else wave_count)
-            / max(1, global_flow if name == 'flow_endpoint' else global_wave))
+        terms = {name: value * (world * (flow_count if name in ('flow_endpoint', 'flow_detail') else wave_count)
+            / max(1, global_flow if name in ('flow_endpoint', 'flow_detail') else global_wave))
             for name, value in terms.items()}
     elif error is not None:
         raise error

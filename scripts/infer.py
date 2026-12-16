@@ -16,6 +16,7 @@ def main(argv=None):
     parser.add_argument('--output',required=True,help='artifacts内.wav相对路径')
     parser.add_argument('--device',choices=('cpu','cuda'),default='cpu')
     parser.add_argument('--seed',type=int,default=0)
+    parser.add_argument('--detail', action='store_true', help='ACO 细节试听：轻调音高基线、突出字头和谱峰、柔化已减弱的句尾，保留原颤音')
     parser.add_argument('--overwrite',action='store_true')
     args=parser.parse_args(argv)
     if args.variance_checkpoint or args.acoustic_checkpoint:
@@ -23,11 +24,11 @@ def main(argv=None):
             parser.error('原生推理需要两份独立v3检查点，不能混用ONNX目录')
         from inference.native import Singer
         singer=Singer(args.variance_checkpoint,args.acoustic_checkpoint,device=args.device)
-        report=singer.synthesize_file(args.score,args.output,seed=args.seed,overwrite=args.overwrite)
+        report=singer.synthesize_file(args.score,args.output,seed=args.seed,overwrite=args.overwrite,detail=args.detail)
     else:
         from inference.split_onnx import SplitOnnxSinger
         with SplitOnnxSinger(args.variance,args.acoustic,args.vocoder,suite=args.suite,provider=args.device) as singer:
-            report=singer.synthesize_file(args.score,args.output,seed=args.seed,overwrite=args.overwrite)
+            report=singer.synthesize_file(args.score,args.output,seed=args.seed,overwrite=args.overwrite,detail=args.detail)
     print(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False))
     return 0
 

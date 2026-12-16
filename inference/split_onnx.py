@@ -117,11 +117,16 @@ class SplitOnnxSinger:
             self.close()
             raise
 
-    def predict_durations(self,tokens,speaker_id,language_id,note_midi,note_rest,speaker_strength=None):
+    def predict_durations(self,tokens,speaker_id,language_id,note_midi,note_rest,speaker_strength=None,
+                          duration_score=None):
         """显式token音符直接进VAR时长头；一帧占位只供同图其余无关输出。"""
         batch=tokens.shape[0]
         shape=(batch,1)
+        if duration_score is None:
+            blank = torch.zeros_like(note_midi)
+            duration_score = torch.stack((blank, blank, blank, note_midi, note_rest.float()), -1)
         values={'tokens':tokens.cpu().numpy(),'speaker_id':speaker_id.cpu().numpy(),
+            'duration_score':duration_score.cpu().numpy().astype(np.float32),
             'language_id':language_id.cpu().numpy(),
             'speaker_strength':np.ones(batch,np.float32) if speaker_strength is None else speaker_strength.cpu().numpy(),
             'token_note_midi':note_midi.cpu().numpy().astype(np.float32),
@@ -134,13 +139,19 @@ class SplitOnnxSinger:
             'state':np.zeros((*shape,32),np.float32),'state_mask':np.zeros((*shape,32),np.float32)}
         return torch.from_numpy(self.variance.evaluate(values)['durations'])
 
-    def synthesize(self,score,*,seed=0):
+    def synthesize(self,score,*,seed=0,detail=False):
         metadata=self.variance.metadata
         plan=plan_score(score,self,self.config,metadata['vocabulary'],metadata['speakers'],
                         metadata['languages'],torch.device('cpu'),
                         global_phonemes=metadata['global_phonemes'])
         base={name:value.cpu().numpy() for name,value in plan.batch.items()}
         conditions=self.variance.evaluate({**base,**{name:value.cpu().numpy() for name,value in plan.overrides.items()}})
+        if detail:
+            from inference.aco_detail import score_pitch, articulate
+            # 与原生入口共用处理；实际送入图的音高和最终导出的状态必须一致。
+            corrected = score_pitch({k:torch.from_numpy(v) for k,v in conditions.items()},
+                                    plan.batch, plan.overrides)
+            conditions = {k:v.numpy() for k,v in corrected.items()}
         batch,frames=base['frame_mask'].shape
         rng=np.random.default_rng(seed)
         acoustic=self.acoustic.evaluate({**base,'condition_f0':conditions['f0'],
@@ -148,6 +159,12 @@ class SplitOnnxSinger:
             'noise':rng.standard_normal((batch,frames,self.config.audio['num_mels']),dtype=np.float32)})
         if not np.array_equal(conditions['voiced'],acoustic['voiced']) or not np.array_equal(conditions['f0'],acoustic['f0']):
             raise RuntimeError('ACO使用的实际F0/清浊与VAR条件不同')
+        if detail:
+            from inference.aco_release import release_mel
+            uv = torch.from_numpy(acoustic['voiced'])
+            mel = articulate(torch.from_numpy(acoustic['mel']), uv, plan.batch['frame_mask'])
+            acoustic['mel'] = release_mel(mel, uv, plan.batch['frame_mask'],
+                                          corrected['condition_state'], plan.overrides).numpy()
         waveform=self.vocoder.evaluate({**acoustic,'frame_mask':base['frame_mask'],
             'vocoder_noise':rng.standard_normal((batch,1,frames*self.vocoder.metadata['source_upp']),dtype=np.float32)})['waveform']
         if waveform.shape!=(batch,frames*self.config.audio['hop_size']):
@@ -160,10 +177,14 @@ class SplitOnnxSinger:
             'samples':len(audio),'seed':seed,'flow_steps':self.acoustic.metadata.get('flow_steps',8),
             'manifest_sha256':{task:sha256_file(bank.directory/'manifest.json') for task,bank in
                 (('variance',self.variance),('acoustic',self.acoustic),('vocoder',self.vocoder))},**plan.metadata}
+        if detail:
+            report['aco_detail'] = True
         return audio,report,state
 
-    def synthesize_file(self,score_path,output_path,*,seed=0,overwrite=False):
-        return write_synthesis(score_path,output_path,self.synthesize,seed=seed,overwrite=overwrite)
+    def synthesize_file(self,score_path,output_path,*,seed=0,overwrite=False,detail=False):
+        from functools import partial
+        return write_synthesis(score_path,output_path,partial(self.synthesize,detail=detail),
+                               seed=seed,overwrite=overwrite)
 
     def close(self):
         for bank in (self.variance,self.acoustic,self.vocoder):

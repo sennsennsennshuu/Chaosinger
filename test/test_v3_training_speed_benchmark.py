@@ -29,7 +29,13 @@ def main(argv=None):
     parser.add_argument('--steps', type=int, default=5)
     parser.add_argument('--checkpoint', choices=('true', 'false', 'flow_only'), default='true')
     parser.add_argument('--compile', action='store_true')
+    parser.add_argument('--packed', action='store_true', help='使用正式 VAR 或 ACO 紧凑前向与动态重算')
+    parser.add_argument('--mixed-lengths', action='store_true', help='构造从整句到四分之一句的等差长度批次')
     args = parser.parse_args(argv)
+    if args.packed and args.compile:
+        parser.error('紧凑执行与 compile 不能同时开启')
+    if args.mixed_lengths and args.frames < (176 if args.task == 'acoustic' else 16):
+        parser.error('变长批次的最短句必须容纳训练窗口')
     root = Path('.').resolve()
     source = (root / args.source_root).resolve()
     if not source.is_relative_to(root):
@@ -68,12 +74,28 @@ def main(argv=None):
     cls = VarianceSinger if args.task == 'variance' else AcousticSinger
     print("benchmark: constructing model", flush=True)
     model = cls(config, 500, 20, 3).to(device).train()
-    batch = example(config, device, frames=args.frames, batch_size=args.batch_size)
+    # 两版旧夹具的批量接口不同，独立生成每句完整音频，禁止拼接时间轴。
+    import inspect
+    if 'batch_size' in inspect.signature(example).parameters:
+        batch = example(config, device, frames=args.frames, batch_size=args.batch_size)
+    else:
+        rows = [example(config, device, frames=args.frames) for _ in range(args.batch_size)]
+        batch = {k: torch.cat([row[k] for row in rows], dim=0) for k in rows[0]}
     batch.update(token_durations=torch.zeros_like(batch['tokens'], dtype=torch.float32),
         macro_env=torch.zeros(args.batch_size, args.frames, 12, device=device),
         oral_polarity=torch.zeros(args.batch_size, args.frames, 4, device=device, dtype=torch.long),
         oral_polarity_weight=torch.ones(args.batch_size, args.frames, 4, device=device))
-    batch['token_durations'].scatter_add_(1, batch['mel2ph'] - 1, torch.ones_like(batch['f0']))
+    if args.mixed_lengths:
+        # 两种执行模式读取完全一致的音素和帧长；每条有效句仍含全部四个音素。
+        frames = torch.linspace(args.frames, args.frames // 4, args.batch_size, device=device).long()[:, None]
+        index = torch.arange(args.frames, device=device)[None]
+        batch['frame_mask'] = index < frames
+        batch['mel2ph'] = (index * 4 // frames + 1).clamp_max(4)
+        batch['note_phase'] = (index / frames).clamp_max(1.)
+        batch['phone_phase'] = (index * 4 / frames) % 1.
+        batch['note_duration'] = (frames * config.audio['hop_size'] / config.audio['sample_rate']).expand_as(batch['f0'])
+        batch['state_weight'] *= batch['frame_mask'][..., None]
+    batch['token_durations'].scatter_add_(1, batch['mel2ph'] - 1, batch['frame_mask'].float())
     owner = SimpleNamespace(model=model, config=config, device=device, teacher_device=device,
         rank=0, distributed=False, step=20000, microbatch=0, teacher=None, vocoder=None)
     for name in ('_agree', '_objectives', 'condition'):
@@ -88,6 +110,13 @@ def main(argv=None):
         Trainer._configure_training_execution(owner)
     elif args.compile:
         raise RuntimeError('冻结基线尚无正式 compile 入口，不能以另一路径冒充')
+    if args.packed and args.task == 'acoustic':
+        from training.aco_fast import install_execution
+        install_execution(owner)
+    elif args.packed:
+        from training.var_fast import FastVarianceTrainer, activation_factor
+        owner.factor = activation_factor(config.model, device)
+        owner._model_forward = FastVarianceTrainer._compact.__get__(owner)
     print("benchmark: constructing optimizer/EMA", flush=True)
     optimizer = build_optimizer(model, config)
     owner.ema_device = device if getattr(t, 'ema_device', 'cpu') in ('auto', 'cuda') else torch.device('cpu')
@@ -136,6 +165,7 @@ def main(argv=None):
         'source_root': args.source_root, 'source_files': files, 'task': args.task,
         'device': torch.cuda.get_device_name(device), 'torch': torch.__version__,
         'precision': 'bf16', 'batch_size': args.batch_size, 'frames_per_phrase': args.frames,
+        'packed': args.packed, 'effective_frames': int(batch['frame_mask'].sum()),
         'parameters': sum(p.numel() for p in model.parameters()), 'waveform_samples': t.waveform_samples,
         'flow_endpoint_samples': t.flow_endpoint_samples, 'flow_steps': config.model.flow_steps,
         'gradient_checkpointing': config.model.gradient_checkpointing, 'compile': args.compile,

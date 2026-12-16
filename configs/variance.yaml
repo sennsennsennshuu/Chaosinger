@@ -2,4 +2,4 @@
 base_config: [configs/base.yaml]
 task: variance
 training:
-  output_dir: artifacts/checkpoints/variance/pretrain
+  output_dir: work/checkpoints/variance/pretrain

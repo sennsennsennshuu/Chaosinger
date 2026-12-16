@@ -15,10 +15,20 @@ _GIT_DEC10 = 'e91058f27b89b248efd5d08d43a1c7b87b75b9a1675136ebd925a9f2cc2603f5'
 _GIT_DEC13 = 'e931c7c5b1d3b0a539786720200fc2058476d7b38f6a36761d1eff43af10e9c6'
 
 
+# 这两对分别固定项目原始换行和 Git LF。只变动了 v3_cache 的只读索引校验，
+# 不改生成端、模型、词表、特征计算或两份 data；绝不按版本号通配放行。
+_SHARED_READER_PAIRS = {
+    ('dc8d4e4d0bfbeb48189e442935db15ed9e29c3707a3e2feaaf6aa3653cd7fa44',
+     'cbfdd3a438ed3468db2470ce99193e7045777f961c5d3c95b1910a89b734b5d9'),
+    ('ba58fb95dc179b66a4f6dd5cb37561cc3343c51480d3324542178c6f0c1af7b2',
+     '0c83319d25b68ccd716c212d4a781b7d60d023e129b9cc233298fe20529c86f9'),
+}
+
+
 def is_dec10_reader_pair(saved, current):
     """同时锁定写入端和读取端的完整 SHA 映射，拒绝混搭任意历史文件。"""
     if not isinstance(saved, dict) or saved == current:
         return False
     pair = tuple(hashlib.sha256(canonical_json(files).encode('utf-8')).hexdigest()
                  for files in (saved, current))
-    return pair in {(_DEC10, _DEC13), (_GIT_DEC10, _GIT_DEC13)}
+    return pair in _SHARED_READER_PAIRS or pair in {(_DEC10, _DEC13), (_GIT_DEC10, _GIT_DEC13)}

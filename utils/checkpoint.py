@@ -170,3 +170,36 @@ class CheckpointManager:
         return {'path':target.relative_to(ROOT).as_posix(),'sha256':digest,'step':payload['step'],'cleanup_errors':errors}
     def load(self,path):return read_checkpoint(path)
 
+    def publish_final(self, task, stage, step):
+        """仅复制已提交且可验签的最终检查点，不发布日志、索引或临时文件。"""
+        import shutil
+        if task not in ('variance','acoustic') or stage not in ('pretrain','finetune') or step <= 0:
+            raise CheckpointError('最终模型的任务、阶段或步数不合法')
+        index = (self.output_dir / 'latest.json').relative_to(ROOT)
+        source, digest = resolve_checkpoint_reference(index)
+        if source.parent != self.output_dir or json.loads((ROOT/index).read_bytes())['step'] != step:
+            raise CheckpointError('最终步数或检查点目录与已提交索引不一致')
+        folder = ROOT / 'artifacts' / 'weights' / task / stage
+        if folder.resolve() != folder:
+            raise CheckpointError('最终权重路径禁止经过链接')
+        folder.mkdir(parents=True,exist_ok=True)
+        target = folder / f'step_{step:09d}_{digest[:16]}.pt'
+        if target.is_symlink():
+            raise CheckpointError('最终权重不能是链接')
+        if not target.exists():
+            # 在工作区完成拷贝和校验；跨设备时拒绝退化为非原子发布。
+            temporary = self.output_dir / (uuid.uuid4().hex + '.publishing')
+            try:
+                with source.open('rb') as src, temporary.open('xb') as dst:
+                    shutil.copyfileobj(src, dst, length=2**20)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if file_sha256(temporary) != digest:
+                    raise CheckpointError('最终权重复制后校验失败')
+                os.replace(temporary,target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        elif file_sha256(target) != digest:
+            raise CheckpointError('已有同名成品的内容不同，拒绝覆盖')
+        return target.relative_to(ROOT).as_posix()
+

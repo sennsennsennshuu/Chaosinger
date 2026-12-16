@@ -136,7 +136,7 @@ Chaosinger v3 是一个面向物理耦合发声建模与跨语种预训练的歌
 
 ### 3. 全局音素与跨语种合并音素组
 
-`configs/dataset.yaml` 顶层显式声明各语种词典（`zh`、`ja`、`en`、`ko`、`nan`，其中英语使用 `dictionaries/dictionary-en.txt`，韩语使用 `dictionaries/dictionary-ko.txt`）、`global_phonemes`（`[AP, SP, EP, GS, VF]`，不加语种前缀，全语种共享同一全局 ID）与 4 组 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`ph_seq` 支持在同一条标注中显式混写 `lang/phone`（如 `en/iy`）跨语种前缀，未加前缀的裸音素默认归属当前句 `language`；全局音素禁止加前缀。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
+`configs/dataset.yaml` 顶层显式声明各语种词典（`zh`、`ja`、`en`、`ko`、`nan`、`yue`，其中英语使用 `dictionaries/dictionary-en.txt`，韩语使用 `dictionaries/dictionary-ko.txt`，粤语使用 `dictionaries/dictionary-yue.txt`）、`global_phonemes`（`[AP, SP, EP, GS, VF]`，不加语种前缀，全语种共享同一全局 ID）与 8 组 `merged_phoneme_groups`（基于词典真实音素通过并查集传递闭包将跨语种等价音素映射到同一共享正整数 Token ID，同时保留句级 `language_id` 区分语种韵律）。`ph_seq` 支持在同一条标注中显式混写 `lang/phone`（如 `en/iy`）跨语种前缀，未加前缀的裸音素默认归属当前句 `language`；全局音素禁止加前缀。`<pad>` 独占 `0`，模型 Embedding 维度严格按去重后的唯一 ID 数 `vocab_size` 构造，并在缓存、检查点与导出声库包（`phonemes.json`、`phonemes.meta.json`、`tables.json`）间双向校验。
 
 ## 歌手身份与身份强度
 
@@ -215,36 +215,62 @@ python -B -m scripts.setup_env --python <cpython312路径> --ort-gpu-only
 
 ## 两阶段训练、恢复与可视化
 
-- **跨句情绪衔接短前文滑窗与 `0-4 s` 只读增强**：相邻乐句可拼入上一句末尾 `2-4 s` 作为只读上下文（参与自注意力编码，通过 `loss_frame_mask` / `loss_token_mask` 完全排除在 loss 之外），获取跨句呼吸与强弱情绪承接而避免整曲自注意力算力灾难。训练期启用 `0-4 s` 只读前窗数据增强（默认 `25%` 概率 `0 s` 保底无前文推理，其余优先取真实相邻前句 `2-4 s` 或**同一歌手同一音色**样本末尾 `0.5-4 s`），并在前窗与本句之间自动插入 `0.15-0.30 s` 的全局静音 `"SP"`（前窗与 `"SP"` 均只读不计损）。
-- **ACO 物理状态输入微高斯抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..5]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态输入（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与推理关闭），提升 `ACO` 对上游 `VAR` 预测微小偏差的鲁棒性与气声细腻度。
+VAR 和 ACO **各自累计 80,000 步**：0→50,000 为预训练，50,000→80,000 为精调。分界后只更新 30,000 次。切换数据索引并重建采样器，保留原模型、优化器动量、EMA、随机流及累计步；学习率和各项损失不再预热。无标签数据只进预训练。过程断点保存在 `work/checkpoints/`，验证通过的阶段终点权重发布到 `artifacts/weights/`。
 
-### 1. 第一阶段：底模预训练（Pretrain）
+### 单卡 BF16 VAR 紧凑训练
 
-每个阶段均先训练并验收 `VAR`，再将已验收的 `VAR` 检查点通过 `--variance-checkpoint` 在线绑定给 `ACO`（无需离线重写 `features.data`）：
+从当前版本根目录运行。先用 `--check` 实测变长注意力的前反向并核对入口、索引是否存在和训练门禁。该检查不加载语料或正式权重，不判断完整批次能否放入显存。
 
 ```powershell
-# 预训练 Variance（先 --dry-run 核验样本数与参数规模，再正式启动）
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --dry-run
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json
-
-# 绑定已验收 VAR 检查点，启动预训练 Acoustic
-$pretrainVar = 'artifacts/checkpoints/variance/pretrain/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --manifest data/binary/pretrain/manifest.json --variance-checkpoint $pretrainVar
+./env/Scripts/python.exe -B -m scripts.train_var --stage both --check
+# 确认数据、显存与门禁就绪后才运行下一行；只跑一段时用 pretrain 或 finetune。
+./env/Scripts/python.exe -B -u -m scripts.train_var --stage both
 ```
 
-### 2. 第二阶段：优质子集精调（Finetune）与同阶段续训（Resume）
+- 使用共享目录的 `index_pretrain.json`、`index_finetune.json`。没有共享索引时兼容旧版阶段目录；只有一个共享索引时，缺少的阶段会报错。
+- 仅独立 VAR、同卡验证、`compile: false`。PyTorch 提供变长 Flash Attention；可选 Triton 融合 RoPE、SwiGLU。Windows 以有界线程队列读取，`num_workers: 0` 可关闭后台读取。首次自动测量真实录音参考，之后按身份复用，仍逐句评估完整验证集并记录预览。
+- 空目录从零开始；同阶段自动严格恢复 `latest.json`。从当前源码、同配置的本阶段普通断点首次切换时加 `--from-dense`，产生紧凑断点后去掉。不能将历史云端专用的迁移点当成本地通用断点。
+- `both` 会核验预训练终点和 EMA 后继续精调。DDP、编译或带 ACO 联动的 VAR 验证仍走普通入口。
 
-精调通过 `--init-checkpoint` 从同任务预训练底模（默认读取 `ema` 权重）热启动，重置优化器与学习率日程（默认预训练 `lr=8e-5, warmup=4000`，精调 `lr=3e-5, warmup=500`；前 `20k` 步按固定参考缓降，此后每 `5k` 步乘 `0.8`），可选 `--target-speaker` 仅曝光指定歌手并完整保留原歌手表行号。同阶段中断恢复使用 `--resume`（与 `--init-checkpoint` 严格互斥）。两任务均永久保留 `10k` 整数倍检查点并滚动保留最近 `5` 次完整提交。
+### 单卡 BF16 ACO 紧凑训练
+
+在项目根执行。先备好已验收的 VAR 80k 终点（实际 PT、最新指针和绑定其摘要的 `accepted.json`）。预检会读取索引路径、训练门禁与教师文件摘要，实测变长注意力前反向；完整数据身份与优化器状态由启动时的 Trainer 再验。
 
 ```powershell
-# 从预训练底模 EMA 热启动精调 Variance 与 Acoustic
-./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/variance/pretrain/latest.json --init-weights ema
+./env/Scripts/python.exe -B -m scripts.train_aco --stage both --check
+./env/Scripts/python.exe -B -u -m scripts.train_aco --stage both
+```
 
-$finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
-./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --manifest data/binary/finetune/manifest.json --init-checkpoint artifacts/checkpoints/acoustic/pretrain/latest.json --init-weights ema --variance-checkpoint $finetuneVar
+- 全程固定同一已验收的 80k VAR EMA。50k 验收 ACO 后继续 30k；原始参数与 EMA 各自延续。单独执行时将 `both` 换成 `pretrain` 或 `finetune`。
+- ACO 每 1,000 步保存，按累计步数在 10k、20k、30k、40k、50k、60k、70k、80k 进行全量 EMA 验证。50k 与 80k 必须通过阶段验收。`--check` 会列出两阶段的验证与保存间隔。VAR 仍每 2,000 步验证。
+- 验证频率属于断点配置。已有旧频率的运行应先用原配置严格恢复，再显式迁移；`--from-dense` 只切换执行方式，不会放宽配置校验。
+- 加速入口在后台锁页预取启动前录制 CUDA 图。训练短窗的 7 项波形损失按真实掩码计权，反向重放时为两句分别恢复输入；物理指标和全量验证沿用独立评估路径。只在 384d、至少 30 GiB 且有足够激活预算时，才从帧级预算中拨出空间以保留短音素序列的激活，32 GiB 档两个阶段统一采用 3,000 帧主干、600 帧终点、1,200 个音素位置的免重算上限。
+- 当前阶段从**普通完整断点**首次切换时加 `--from-dense`，下一次从紧凑断点恢复时去掉。若正在精调，使用 `--stage finetune`。同一运行目录同时只能有一个训练器。
+- 单卡同设备验证，`compile: false`。保留整句八步积分、coupled 波形梯度和全验证集逐句统计。仅跳过尾部补齐计算；遇到句内空洞按原时轴执行。显存充足时双句积分自动使用 CUDA 图，其余情况按预算重算，实际参数记录在阶段目录的 `aco_packed_*.json`。
+- 用 `test.test_v3_training_speed_benchmark --task acoustic --frames 192 --mixed-lengths` 配合 `--output work/aco_speed/dense.json` 做合成短批对照；加上 `--packed` 并另选输出文件测紧凑路径。测速不启动正式训练。
 
-# 启动增强版 TensorBoard（自动按勾选 run 隐藏空卡片、按步数稳定排序并折叠 preview/sample 组）
-./env/Scripts/python.exe -B -m scripts.tensorboard --logdir artifacts/checkpoints --port 6006
+- **跨句情绪衔接短前文滑窗与 `0-4 s` 只读增强**：相邻乐句可拼入上一句末尾 `2-4 s` 作为只读上下文（参与自注意力编码，通过 `loss_frame_mask` / `loss_token_mask` 完全排除在 loss 之外），获取跨句呼吸与强弱情绪承接而避免整曲自注意力算力灾难。训练期启用 `0-4 s` 只读前窗数据增强（默认 `25%` 概率 `0 s` 保底无前文推理，其余优先取真实相邻前句 `2-4 s` 或**同一歌手同一音色**样本末尾 `0.5-4 s`），并在前窗与本句之间自动插入 `0.15-0.30 s` 的全局静音 `"SP"`（前窗与 `"SP"` 均只读不计损）。
+- **ACO 物理状态输入微高斯抖动**：在 `ACO` 训练前向时，保持目标音频、目标 `Mel`、宏观包络目标与主 `f0` / `voiced`（含 `state[0..4]`）100% 纯净不动，仅对喂给 `ACO` 的其余物理状态输入（如 `hf_*`、`egg`、`dynamics`、`oral_projection` 等）在编码空间 `[-1, 1]` 内施加 `std = 0.01-0.02` 的极轻微高斯抖动并夹回 `[-1, 1]`（验证与推理关闭），提升 `ACO` 对上游 `VAR` 预测微小偏差的鲁棒性与气声细腻度。
+
+### 普通训练入口与恢复
+
+同一任务两个阶段只换数据。两版保留各自的基础学习率与预热设置，本版为 8e-5 / 4,000 步。预热仅在整条曲线开始时执行。50k 切换时完整接续，不能把旧版重置过时钟的断点当作连续训练断点。精调可用 `--target-speaker` 收窄数据，完整身份表必须相同。同阶段续训用 `--resume`，不与首次换库的 `--init-checkpoint` 同时指定。
+
+VAR 额外按实唱音分、力度和高频轨迹学习。ACO 两阶段采用相同的逐句随机选择：录音条件比例降到 20% 后，约 40% 使用教师状态配可靠录音音高，约 40% 保留全部预测。未测轴和前窗回退教师预测。粗 Mel 监督整帧谱能与 16 带谱形，单步外推复用流匹配速度，八步终点与波形仍独立反传。验证、试听和推理只使用预测条件。
+
+```powershell
+# VAR：两个数据集顺序训练，各自验收，累计至 80k。
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain --dry-run
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage pretrain
+./env/Scripts/python.exe -B -m scripts.train --config configs/variance.yaml --stage finetune --init-checkpoint work/checkpoints/variance/pretrain/latest.json
+
+# ACO：确认 VAR 最终 EMA 已验收后，两段使用同一个教师。
+$finalVar = 'work/checkpoints/variance/finetune/latest.json'
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage pretrain --variance-checkpoint $finalVar
+./env/Scripts/python.exe -B -m scripts.train --config configs/acoustic.yaml --stage finetune --init-checkpoint work/checkpoints/acoustic/pretrain/latest.json --variance-checkpoint $finalVar
+
+# VAR 与 ACO 各一个 run。VAR 只显示标量和图像，ACO 另有 GT、DIFF、AUX 音频。
+./env/Scripts/python.exe -B -m scripts.tensorboard --logdir work/checkpoints --port 6006
 ```
 
 ## 三图 ONNX 导出与乐谱合成推理
@@ -255,7 +281,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 
 ```powershell
 # 一次性导出配对核验后的完整声库（对齐 v2 格式：var/、aco/、vocoder/、config.yaml、.emb/base.emb 与 suite.json）
-./env/Scripts/python.exe -B -m scripts.export --variance-checkpoint artifacts/checkpoints/variance/finetune/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/finetune/latest.json --out artifacts/export/YourSinger_suite
+./env/Scripts/python.exe -B -m scripts.export --variance-checkpoint work/checkpoints/variance/finetune/latest.json --acoustic-checkpoint work/checkpoints/acoustic/finetune/latest.json --out artifacts/export/YourSinger_suite
 
 # 可选：跨解释器验证 CUDAExecutionProvider 零计算节点回退与数值等价
 ./env-ort/Scripts/python.exe -B -m deployment.ort_validate --package artifacts/export/YourSinger_suite/var --output artifacts/export/variance_cuda_report.json --provider cuda
@@ -272,7 +298,7 @@ $finetuneVar = 'artifacts/checkpoints/variance/finetune/latest.json'
 ./env/Scripts/python.exe -B -m scripts.infer --suite artifacts/export/YourSinger_suite --score samples/example_score.json --output artifacts/infer/example.wav --device cpu --overwrite
 
 # 或直接读取已训练的原生 PyTorch 检查点推理
-./env/Scripts/python.exe -B -m scripts.infer --variance-checkpoint artifacts/checkpoints/variance/finetune/latest.json --acoustic-checkpoint artifacts/checkpoints/acoustic/finetune/latest.json --score samples/example_score.json --output artifacts/infer/example_native.wav --device cuda --overwrite
+./env/Scripts/python.exe -B -m scripts.infer --variance-checkpoint work/checkpoints/variance/finetune/latest.json --acoustic-checkpoint work/checkpoints/acoustic/finetune/latest.json --score samples/example_score.json --output artifacts/infer/example_native.wav --device cuda --overwrite
 ```
 
 更多详细命令行参数表与状态编辑细则见 [use.md](use.md)。
