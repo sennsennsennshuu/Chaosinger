@@ -99,6 +99,8 @@ class SplitOnnxSinger:
             self.acoustic=_Voicebank(acoustic,'acoustic',provider=provider,allow_untrained_fixture=allow_untrained_fixture)
             self.vocoder=_Voicebank(vocoder,'vocoder',provider=provider,allow_untrained_fixture=allow_untrained_fixture)
             v,a,c=(bank.metadata for bank in (self.variance,self.acoustic,self.vocoder))
+            if v.get('performance_sha256') != a.get('performance_sha256'):
+                raise ValueError('VAR 与 ACO 演唱层不配套')
             for key in ('audio','vocabulary','languages','speakers','vocab_size','global_phonemes',
                         'merged_phoneme_groups','dictionary_sha256','state_contract_sha256'):
                 if v[key]!=a[key]:
@@ -141,6 +143,8 @@ class SplitOnnxSinger:
 
     def synthesize(self,score,*,seed=0,detail=False):
         metadata=self.variance.metadata
+        if detail and metadata.get('performance_sha256'):
+            raise ValueError('演唱层已内置，不叠加旧版手工细节处理')
         plan=plan_score(score,self,self.config,metadata['vocabulary'],metadata['speakers'],
                         metadata['languages'],torch.device('cpu'),
                         global_phonemes=metadata['global_phonemes'])
@@ -177,6 +181,9 @@ class SplitOnnxSinger:
             'samples':len(audio),'seed':seed,'flow_steps':self.acoustic.metadata.get('flow_steps',8),
             'manifest_sha256':{task:sha256_file(bank.directory/'manifest.json') for task,bank in
                 (('variance',self.variance),('acoustic',self.acoustic),('vocoder',self.vocoder))},**plan.metadata}
+        if metadata.get('performance_sha256'):
+            report.update({name:self.acoustic.metadata[name]
+                           for name in ('performance_sha256','decoder','residual_scale')})
         if detail:
             report['aco_detail'] = True
         return audio,report,state

@@ -18,9 +18,19 @@ from inference.native_score import load_score, plan_score
 
 def read_inference_checkpoint(path, *, allow_untrained=False):
     """使用weights_only且先验证schema/revision；不迁移或重新标记旧状态。"""
-    from utils.checkpoint import read_checkpoint
+    from utils.checkpoint import read_checkpoint, resolve_checkpoint_reference
     resolved = relative_path(path)
+    # 索引可能在读取权重期间切到下一步。固定本次验过的 PT，避免旧参数绑定新摘要。
+    if resolved.suffix == '.json':
+        index = json.loads(resolved.read_bytes())
+        resolved, digest = resolve_checkpoint_reference(path)
+        if index.get('sha256') != digest:
+            raise ValueError('读取期间检查点索引已变化，请重试')
+    else:
+        index, digest = None, sha256_file(resolved)
     payload = read_checkpoint(resolved.relative_to(Path(__file__).resolve().parents[1]).as_posix())
+    if index is not None and payload.get('step') != index.get('step'):
+        raise ValueError('检查点索引步数与实际 PT 不同')
     if type(payload.get('step')) is not int or payload['step'] < (0 if allow_untrained else 1):
         raise ValueError('推理需要已完成训练步的v3检查点；随机结构仅用于显式验收')
     raw = payload.get('config')
@@ -49,7 +59,7 @@ def read_inference_checkpoint(path, *, allow_untrained=False):
         if value.layout != torch.strided or not torch.isfinite(value).all():
             raise ValueError(f'权重数值/布局无效：{name}')
     return {**payload,**result,'resolved_config':config,'weights':state,
-            'resolved_path':path,'checkpoint_sha256':sha256_file(resolved)}
+            'resolved_path':path,'checkpoint_sha256':digest}
 
 
 def load_model_checkpoint(path, *, allow_untrained=False):
@@ -155,6 +165,8 @@ class Singer:
         # 两个独立384d模型合计约1.02GB参考FP32权重；显式设备选择由调用者负责协调。
         self.variance.to(self.device)
         self.acoustic.to(self.device)
+        from inference.performance_renderer import load_performance
+        self.performance = load_performance(self)
         from modules.neural.acoustic_waveform import FrozenVocoder
         from utils.audio import AudioSpec
         self.vocoder=FrozenVocoder(relative_path(self.acoustic.config.vocoder_checkpoint),
@@ -209,15 +221,21 @@ class Singer:
             target_tokens = plan.batch['tokens'].shape[1]
             plan, prefix_frames = self._prepend_previous(plan, previous, context_seconds=context_seconds)
             prefix_tokens = plan.batch['tokens'].shape[1] - target_tokens
-        values=self.variance.infer(plan.batch,plan.overrides)
+        if self.performance is not None and detail:
+            raise ValueError('修复包不叠加旧版手工细节处理')
+        values=(self.variance.infer(plan.batch,plan.overrides) if self.performance is None
+                else self.performance.predict(self,plan))
         if detail:
             from inference.aco_detail import score_pitch, articulate
             values = score_pitch(values, plan.batch, plan.overrides)
         generator=torch.Generator(device=self.device).manual_seed(seed)
         batch,frames=plan.batch['frame_mask'].shape
         noise=torch.randn(batch,frames,self.config.audio['num_mels'],device=self.device,generator=generator)
-        acoustic=self.acoustic.render_external(plan.batch,values['f0'],values['voiced'],
-            values['condition_state'],noise=noise,steps=8)
+        if self.performance is None:
+            acoustic=self.acoustic.render_external(plan.batch,values['f0'],values['voiced'],
+                values['condition_state'],noise=noise,steps=8)
+        else:
+            acoustic=self.performance.render(self.acoustic,plan.batch,values,noise)
         if detail:
             from inference.aco_release import release_mel
             mel = articulate(acoustic['mel'], acoustic['voiced'], plan.batch['frame_mask'])
@@ -245,6 +263,9 @@ class Singer:
             'flow_steps':8,**plan.metadata}
         if detail:
             report['aco_detail'] = True
+        if self.performance is not None:
+            report.update(performance_sha256=self.performance.sha,
+                          decoder='residual_rotation', residual_scale=self.performance.scale)
         return audio,report,state
 
     def synthesize_file(self,score_path,output_path,*,seed=0,overwrite=False,

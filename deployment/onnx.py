@@ -225,6 +225,8 @@ def _export_graph(module, path, example, *, external_weights=False, tables=None)
             'chaosinger.state_contract_sha256': contract_hash(),
             'chaosinger.source_filter_revision': '3'}.items():
         graph.metadata_props.add(key=key, value=value)
+    if hasattr(module, 'performance_sha256'):
+        graph.metadata_props.add(key='chaosinger.performance_sha256', value=module.performance_sha256)
     if tables is not None:
         # 在序列化真实图时绑定音素/身份表，禁止事后仅重写 JSON 给旧图补签。
         for key, value in {'tables_sha256': canonical_hash(tables),
@@ -395,7 +397,8 @@ def _staging_path(output):
 def export_model(model, output_dir, *, vocabulary, speakers, languages, task=None,
                  vocoder=None, external_weights=False, unit_fixture=False, training_step=0,
                  vocab_size=None, global_phonemes=None, merged_phoneme_groups=None, dictionary_sha256=None,
-                 export_spk=None, freeze_spk=None, emb_names=None, steps=None, vocoder_reference=None):
+                 export_spk=None, freeze_spk=None, emb_names=None, steps=None, vocoder_reference=None,
+                 performance=None):
     """可审计单组件导出。unit_fixture只供test调用，正式入口不能启用小模型。"""
     task = task or model.config.task
     if task not in ('variance', 'acoustic', 'vocoder'):
@@ -447,11 +450,18 @@ def export_model(model, output_dir, *, vocabulary, speakers, languages, task=Non
                 population_embeddings.detach().to(device='cpu', dtype=torch.float64).mean(dim=0).to(torch.float32)
             )
             if task == 'variance':
-                graph = VarianceGraph(model, frozen_speaker=selection.frozen_id).eval()
+                graph = VarianceGraph(model, frozen_speaker=selection.frozen_id,
+                    transition=performance.transition if performance is not None else None).eval()
             else:
-                graph = AcousticGraph(model, frozen_speaker=selection.frozen_id, steps=steps).eval()
+                graph = AcousticGraph(model, frozen_speaker=selection.frozen_id, steps=steps,
+                                      performance=performance, source_ids=selection.source_ids).eval()
             examples = [_example(model, batch_size=b, frames=t, tokens=n)
                         for b, t, n in ((1, 9, 3), (2, 13, 2), (1, 1, 1))]
+        if performance is not None:
+            graph.performance_sha256 = performance.sha
+            # 默认样本锁定了清浊编辑，另验无手工编辑时实际使用的转音路径。
+            if task == 'variance':
+                examples[1]['state_mask'].zero_()
         geometry = _export_graph(graph, stage / 'model.onnx', examples[0],
                                  external_weights=external_weights, tables=tables)
         validation = _verify_graph(graph, stage / 'model.onnx', examples, save_reference=True)
@@ -470,6 +480,10 @@ def export_model(model, output_dir, *, vocabulary, speakers, languages, task=Non
             'files': {path.relative_to(stage).as_posix(): sha256_file(path)
                       for path in stage.rglob('*') if path.is_file()}}
         if task in ('variance', 'acoustic'):
+            if performance is not None:
+                manifest['performance_sha256'] = performance.sha
+                if task == 'acoustic':
+                    manifest.update(decoder='residual_rotation', residual_scale=performance.scale)
             # 对齐 v2 声库资产：写出每个公开声线的 float32 .emb 与全训练群体均值 base.emb。
             written_embs = {}
             for name, index in selection.speakers.items():
@@ -547,7 +561,13 @@ def export_onnx(checkpoint_path, output_dir, *, external_weights=False, validati
                 'directory': relative_vocoder,
                 'manifest_sha256': sha256_file(vocoder_path / 'manifest.json'),
             }
-        result = export_model(model, output_dir, vocabulary=payload['vocabulary'],
+        from inference.performance_renderer import load_bound_performance
+        digest = payload['checkpoint_sha256']
+        performance = load_bound_performance(
+            digest if model.config.task == 'variance' else None,
+            digest if model.config.task == 'acoustic' else None,
+            model.config.model.hidden_size, payload['speakers'], 'cpu')
+        result = export_model(model, output_dir, vocabulary=payload['vocabulary'], performance=performance,
             speakers=payload['speakers'], languages=payload['languages'],
             external_weights=external_weights, training_step=payload['step'],
             export_spk=export_spk, freeze_spk=freeze_spk, emb_names=emb_names,
@@ -603,6 +623,8 @@ def export_suite(variance_checkpoint, acoustic_checkpoint, output_dir, *, extern
             **base_options, **speaker_options, steps=steps, vocoder_reference=vocoder_reference)
         if result['acoustic']['task'] != 'acoustic':
             raise ValueError('VAR/ACO检查点位置或task配对错误')
+        if result['variance'].get('performance_sha256') != result['acoustic'].get('performance_sha256'):
+            raise ValueError('导出的 VAR 和 ACO 未配套使用同一演唱层')
         for key in ('audio', 'vocabulary', 'speakers', 'languages', 'vocab_size', 'global_phonemes',
                     'merged_phoneme_groups', 'dictionary_sha256', 'tables_sha256', 'state_contract_sha256',
                     'speaker_mode', 'frozen_speaker_id'):

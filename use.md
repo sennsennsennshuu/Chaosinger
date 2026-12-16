@@ -252,6 +252,8 @@ $finalVar = 'work/checkpoints/variance/finetune/latest.json'
 
 ### 7.2 执行合成推理（`scripts.infer`）
 
+正式演唱层由 `configs/performance.json` 的 `var`、`aco`、`file`、`sha256` 绑定两份实际 PT 和配套演唱层。使用配套权重时，原生推理与 `scripts.export` 自动使用同一套转音预测、八步频谱残差解码和适用歌手的频带校正。导出声线改名、重排或冻结时，校正跟随原训练身份。演唱层内置到 VAR/ACO 图，加载导出包不需要 PT，也不叠加 `--detail`。未绑定的权重走原有模型。两图的 `performance_sha256` 必须一致；旧 ONNX 需重新导出才会包含演唱层。公开源码不随附训练权重。
+
 ```powershell
 # 1. 使用导出的三图 suite 包执行 ONNX 推理（推荐）
 ./env/Scripts/python.exe -B -m scripts.infer --suite artifacts/export/suite_pretrain --score samples/example_score.json --output work/infer/example.wav --device cpu --overwrite

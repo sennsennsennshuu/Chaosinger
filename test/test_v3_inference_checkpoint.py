@@ -35,6 +35,25 @@ class CheckpointRootTests(unittest.TestCase):
         with patch('utils.checkpoint.read_checkpoint',return_value=payload):
             return read_inference_checkpoint(self.path.as_posix())
 
+    def test_index_binds_pt_not_json(self):
+        # 转音头和解码器以实际 PT 的内容作为身份，latest.json 改排版不能使二者失效。
+        import hashlib
+        import json
+        pt = self.path.with_suffix('.pt')
+        pt.write_bytes(self.path.read_bytes())
+        sha = hashlib.sha256(pt.read_bytes()).hexdigest()
+        ref = self.root / 'latest.json'
+        info = dict(schema_version=3, step=1, checkpoint=pt.name, sha256=sha)
+        ref.write_text(json.dumps(info), encoding='utf-8')
+        with patch('utils.checkpoint.read_checkpoint', return_value=self.payload) as loader:
+            result = read_inference_checkpoint(ref.as_posix())
+            loader.assert_called_once_with(pt.as_posix())
+            self.assertEqual(result['checkpoint_sha256'], sha)
+            info['step'] = 2
+            ref.write_text(json.dumps(info), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '索引步数'):
+                read_inference_checkpoint(ref.as_posix())
+
     def test_valid_root_hash_contract_and_tables_accepted_before_model_build(self):
         observed=self.read(self.payload)
         self.assertEqual(observed['resolved_config'].model.hidden_size,384)
