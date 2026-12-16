@@ -32,6 +32,8 @@ class SpeakerExport:
     speakers: dict[str, int]
     frozen_id: int | None
     mode: str
+    # 公开别名和导出行号都可能改变，必须另存来源。混合声线不套用单人校正。
+    source_ids: tuple[int | None, ...]
 
 
 def validate_table(table, name, *, padding=False, global_phonemes=None):
@@ -220,6 +222,7 @@ def build_speaker_export(
     names: set[str] = set()
     identities: set[tuple[tuple[int, float], ...]] = set()
     rows: list = []
+    source_ids = []
     with torch.no_grad():
         for row_number, (alias, mix) in enumerate(selections):
             name = alias if alias is not None else f'voice_{row_number:04d}'
@@ -230,6 +233,7 @@ def build_speaker_export(
                 raise ValueError('不能重复导出同一歌手或相同比例的混合')
             names.add(name.casefold())
             identities.add(identity)
+            source_ids.append(identity[0][0] if len(identity) == 1 else None)
             public[name] = row_number
             if len(identity) == 1:
                 row = embeddings[identity[0][0]].detach().clone()
@@ -248,4 +252,5 @@ def build_speaker_export(
         speakers=public,
         frozen_id=0 if freeze_spk is not None else None,
         mode='frozen' if freeze_spk is not None else 'runtime_id',
+        source_ids=tuple(source_ids),
     )

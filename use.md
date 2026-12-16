@@ -211,6 +211,8 @@ $finalVar = 'work/checkpoints/variance/finetune/latest.json'
 
 注：`--validation-only` 仅允许用于随机初始化（`step = 0`）的 `768d` 工程连通性验收，导出的包会被标记为 `random_structure_engineering_only`，正式乐谱推理入口会拒绝将其当作已训练声库加载。
 
+正式演唱层由 `configs/performance.json` 的 `var`、`aco`、`file`、`sha256` 绑定两份实际 PT 和配套演唱层。使用配套权重时，原生推理与 `scripts.export` 自动使用同一套转音预测、八步频谱残差解码和适用歌手的频带校正。导出声线改名、重排或冻结时，校正跟随原训练身份。演唱层内置到 VAR/ACO 图，加载导出包不需要 PT，也不叠加 `--detail`。未绑定的权重走原有模型。两图的 `performance_sha256` 必须一致；旧 ONNX 需重新导出才会包含演唱层。公开源码不随附训练权重。
+
 ## 7. 乐谱编写、物理状态编辑与歌声合成推理
 
 ### 7.1 `schema_version: 3` 乐谱与物理轨迹覆盖规则

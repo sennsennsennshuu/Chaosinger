@@ -284,7 +284,8 @@ class VarianceSinger(ScoreEncoder):
             'onset_logits': apply_mask(onset[..., 4:], mask),
             'oral_polarity_logits': raw['oral_polarity_logits'] * mask[..., None, None]}
 
-    def predict(self, batch, overrides=None):
+    def predict_with_hidden(self, batch, overrides=None):
+        """公开同一次前向的末层特征，避免额外演唱层复制 VAR 的规划和编辑逻辑。"""
         content, duration = self.encode_score(batch)
         mask = batch['frame_mask']
         seed_hidden = self.prior.encode(content, mask)
@@ -294,7 +295,10 @@ class VarianceSinger(ScoreEncoder):
         result = self._realize(self.prior.project(hidden, mask), batch, overrides)
         result.update(log_duration=duration, duration_logits=duration,
             durations=torch.expm1(duration.float().clamp(0., 10.)).clamp_min(1e-4) * (batch['tokens'] != 0))
-        return result
+        return result, hidden
+
+    def predict(self, batch, overrides=None):
+        return self.predict_with_hidden(batch, overrides)[0]
 
     def forward(self, batch, overrides=None):
         self._validate(batch)

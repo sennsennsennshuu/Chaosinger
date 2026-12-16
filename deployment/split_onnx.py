@@ -20,9 +20,10 @@ class VarianceGraph(nn.Module):
         name for name in STATE_NAMES if name not in ('f0', 'voiced')) + (
         'vibrato_phase', 'oral_polarity_logits')
 
-    def __init__(self, model, frozen_speaker: int | None = None):
+    def __init__(self, model, frozen_speaker: int | None = None, *, transition=None):
         super().__init__()
         self.model = model
+        self.transition = transition
         self.frozen_speaker = frozen_speaker
         batch_fields = tuple(name for name in BATCH_FIELDS if frozen_speaker is None or name != 'speaker_id')
         self.input_names = batch_fields + ('duration_score',) + OVERRIDE_FIELDS
@@ -35,7 +36,12 @@ class VarianceGraph(nn.Module):
             batch['speaker_id'] = torch.full((inputs['tokens'].shape[0],), self.frozen_speaker,
                                              dtype=torch.long, device=inputs['tokens'].device)
         batch['duration_score'] = inputs['duration_score']
-        result = self.model.predict(batch, {name: inputs[name] for name in OVERRIDE_FIELDS})
+        overrides = {name: inputs[name] for name in OVERRIDE_FIELDS}
+        if self.transition is None:
+            result = self.model.predict(batch, overrides)
+        else:
+            from inference.performance import apply_transition
+            result = apply_transition(self.model, self.transition, batch, overrides)
         # 不重编码、不重新归一化，condition_state就是模型本次最终状态。
         return tuple(result[name] for name in self.output_names)
 
@@ -45,13 +51,27 @@ class AcousticGraph(nn.Module):
     output_names = ('mel', 'f0', 'voiced', 'source_filter',
                     'macro_pos_env', 'macro_neg_env', 'macro_rms_env')
 
-    def __init__(self, model, frozen_speaker: int | None = None, *, steps: int | None = None):
+    def __init__(self, model, frozen_speaker: int | None = None, *, steps: int | None = None,
+                 performance=None, source_ids=()):
         super().__init__()
         self.model = model
         self.frozen_speaker = frozen_speaker
         if model.config.model.flow_steps != 8 or model.config.model.source_filter_revision != 3:
             raise ValueError('v3导出要求真实八步Flow与声门revision3')
         self.steps = 8 if steps is None else int(steps)
+        self.decoder = None
+        self.envelope = None
+        if performance is not None:
+            from copy import deepcopy
+            if self.steps != 8 or len(source_ids) != model.speaker.num_embeddings:
+                raise ValueError('演唱层要求八步解码及逐行来源映射')
+            self.decoder = performance.decoder
+            self.scale = performance.scale
+            # 音色修正跟随来源身份，不能把训练时的行号直接用在重新编号的公开声库上。
+            original = performance.envelope.speaker
+            if original in source_ids:
+                self.envelope = deepcopy(performance.envelope)
+                self.envelope.speaker = source_ids.index(original)
         if type(self.steps) is not int or not 1 <= self.steps <= 64:
             raise ValueError('ONNX 固定 flow 积分步数 steps 必须为 1..64 的整数')
         batch_fields = tuple(name for name in BATCH_FIELDS if frozen_speaker is None or name != 'speaker_id')
@@ -63,9 +83,16 @@ class AcousticGraph(nn.Module):
         if self.frozen_speaker is not None:
             batch['speaker_id'] = torch.full((inputs['tokens'].shape[0],), self.frozen_speaker,
                                              dtype=torch.long, device=inputs['tokens'].device)
-        result = self.model.render_external(batch,
-            inputs['condition_f0'], inputs['condition_voiced'], inputs['condition_state'],
-            noise=inputs['noise'], steps=self.steps)
+        if self.decoder is None:
+            result = self.model.render_external(batch,
+                inputs['condition_f0'], inputs['condition_voiced'], inputs['condition_state'],
+                noise=inputs['noise'], steps=self.steps)
+        else:
+            from inference.performance_renderer import render_performance
+            conditions = dict(f0=inputs['condition_f0'], voiced=inputs['condition_voiced'],
+                              condition_state=inputs['condition_state'])
+            result = render_performance(self.model, batch, conditions, inputs['noise'],
+                                        self.decoder, self.scale, self.envelope)
         return tuple(result[name] for name in self.output_names)
 
 

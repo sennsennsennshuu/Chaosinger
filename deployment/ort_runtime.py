@@ -18,6 +18,8 @@ def load_package(path, task=None, *, exact_contract=True):
     graph=onnx.load(str(graph_path),load_external_data=False)
     validate_external_data(directory,graph,manifest['files'])
     metadata={item.key:item.value for item in graph.metadata_props}
+    if metadata.get('chaosinger.performance_sha256') != manifest.get('performance_sha256'):
+        raise ValueError('图内演唱层与声库清单不匹配')
     # 图本身必须在真实导出时携带同一组音素元数据，JSON重标无法替代新图导出。
     import json
     expected = {'tables_sha256': manifest['tables_sha256'], 'vocab_size': str(manifest['vocab_size']),
